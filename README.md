@@ -35,6 +35,14 @@ zsh scripts/check.sh
 
 应用输出到 `build/Inktray.app`。构建复用项目外钥匙串中的签名身份，使本机截图权限可跨构建继续使用。公开分发需另行签名和公证。
 
+## 自动打包与发布
+
+推送与 `Resources/Info.plist` 版本一致的标签（例如 `v0.0.1`），GitHub Actions 会分别构建 Apple 芯片和 Intel 版 DMG。两包验证通过后，工作流会把它们上传到同一个 GitHub Release。
+
+也可以在 Actions 里手动运行 **macOS DMG** 验证打包，从运行结束后的 Artifacts 下载两包。手动运行只生成供验证的产物。
+
+工作流通过仓库的 `INKTRAY_CI_SIGNING_P12` 和 `INKTRAY_CI_SIGNING_PASSWORD` Actions 密钥使用独立的固定开发签名。DMG 内的应用尚未经过 Apple 公证，下载后可能被 macOS 拦截。
+
 ## 设计与资源
 
 - 本地界面采用 SwiftUI 和 AppKit。协作规范见 [AGENTS.md](AGENTS.md)。
