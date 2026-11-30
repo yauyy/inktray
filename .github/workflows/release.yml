@@ -18,6 +18,8 @@ jobs:
     name: Build ${{ matrix.arch }} DMG
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     strategy:
       fail-fast: false
       matrix:
