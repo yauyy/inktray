@@ -1,0 +1,45 @@
+import AppKit
+import Combine
+
+/// Per-capture appearance and activity; never shared with translation windows.
+@MainActor final class CapturePresentation: ObservableObject {
+    @Published var cornerRadius: CGFloat = 0
+    @Published var isRefreshing = false
+    @Published var isRadiusPopoverPresented = false
+    @Published var isTranslating = false
+    @Published var hasTranslationOverlay = false
+    @Published var isTranslationOverlayVisible = false
+}
+
+enum CaptureImageOutput {
+    /// The crop and all annotations are clipped together, in final asset pixels.
+    static func rounded(_ image: CGImage, radius: CGFloat) -> CGImage? {
+        let r = min(max(0, radius), CGFloat(min(image.width, image.height)) / 2)
+        guard r > 0 else { return image }
+        guard let c = CGContext(data: nil, width: image.width, height: image.height,
+                                bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        c.addPath(CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil))
+        c.clip(); c.draw(image, in: bounds)
+        return c.makeImage()
+    }
+}
+
+enum ImageExport {
+    static func encoded(_ image: CGImage, jpeg: Bool) -> Data? {
+        var source = image
+        if jpeg {
+            // JPEG has no alpha: round corners use a white matte rather than black.
+            guard let c = CGContext(data: nil, width: image.width, height: image.height,
+                                    bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            c.setFillColor(CGColor(gray: 1, alpha: 1)); c.fill(bounds); c.draw(image, in: bounds)
+            guard let opaque = c.makeImage() else { return nil }; source = opaque
+        }
+        return NSBitmapImageRep(cgImage: source).representation(using: jpeg ? .jpeg : .png, properties: [.compressionFactor: 0.94])
+    }
+}

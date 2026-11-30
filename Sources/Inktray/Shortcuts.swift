@@ -1,0 +1,126 @@
+import AppKit
+import Carbon
+import SwiftUI
+import InktrayCore
+
+enum ShortcutAction: String, CaseIterable, Identifiable {
+    case capture, translation, captureOCR, captureTranslation, display
+    var id: String { rawValue }
+    var number: UInt32 { UInt32(Self.allCases.firstIndex(of: self)! + 1) }
+    var title: String { switch self { case .capture: "截图"; case .translation: "文字翻译"; case .captureOCR: "截图取字"; case .captureTranslation: "截图翻译"; case .display: "显示器截图" } }
+    var detail: String { switch self { case .capture: "框选后直接标注、复制或保存"; case .translation: "唤出独立翻译窗口"; case .captureOCR: "框选完成后识别文字"; case .captureTranslation: "框选完成后识别并翻译"; case .display: "截取鼠标所在显示器" } }
+}
+struct ShortcutBinding: Codable, Equatable, Hashable {
+    var keyCode: UInt32
+    var modifiers: UInt32
+    var key: String
+    var display: String {
+        (modifiers & UInt32(controlKey) != 0 ? "⌃" : "") + (modifiers & UInt32(optionKey) != 0 ? "⌥" : "") + (modifiers & UInt32(shiftKey) != 0 ? "⇧" : "") + (modifiers & UInt32(cmdKey) != 0 ? "⌘" : "") + key
+    }
+    static let defaults: [String: Self] = ["capture": .init(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(cmdKey|shiftKey), key: "1"), "translation": .init(keyCode: UInt32(kVK_ANSI_2), modifiers: UInt32(cmdKey|shiftKey), key: "2")]
+    static func validate(_ bindings: [String: Self]) throws {
+        var used = Set<String>()
+        for action in ShortcutAction.allCases {
+            guard let b = bindings[action.rawValue] else { continue }
+            let id = "\(b.keyCode):\(b.modifiers)"
+            guard used.insert(id).inserted else { throw CoreError.message("同一个组合键不能用于两个动作。") }
+        }
+    }
+}
+
+@MainActor final class GlobalShortcuts {
+    var onAction: ((ShortcutAction) -> Void)?
+    var onFailure: ((String) -> Void)?
+    var registeredCount: Int { references.count }
+    private var references: [String: EventHotKeyRef] = [:]
+    private var handler: EventHandlerRef?
+    private(set) var bindings: [String: ShortcutBinding] = [:]
+    private var suspended = false
+    func install() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr else { return OSStatus(eventNotHandledErr) }
+            let owner = Unmanaged<GlobalShortcuts>.fromOpaque(context).takeUnretainedValue()
+            Task { @MainActor in if let action = ShortcutAction.allCases.first(where: { $0.number == id.id }) { owner.onAction?(action) } }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+    }
+    func apply(_ proposed: [String: ShortcutBinding]) throws {
+        try ShortcutBinding.validate(proposed)
+        guard handler != nil else { throw CoreError.message("无法安装全局快捷键监听，请重新打开应用。") }
+        let previous = bindings
+        clear(); bindings = proposed
+        do { try registerAll(); suspended = false }
+        catch { clear(); bindings = previous; do { try registerAll() } catch { onFailure?("原快捷键恢复失败：\(error.localizedDescription)") }; throw error }
+    }
+    private func registerAll() throws {
+        for action in ShortcutAction.allCases {
+            guard let b = bindings[action.rawValue] else { continue }
+            var reference: EventHotKeyRef?
+            let result = RegisterEventHotKey(b.keyCode, b.modifiers, EventHotKeyID(signature: 0x494E4B54, id: action.number), GetApplicationEventTarget(), 0, &reference)
+            guard result == noErr, let reference else { throw CoreError.message("\(b.display) 已被其他应用占用，未保存更改。请换一个组合键。") }
+            references[action.rawValue] = reference
+        }
+    }
+    func suspend(_ flag: Bool) {
+        if flag && !suspended { clear(); suspended = true }
+        else if !flag && suspended { suspended = false; do { try registerAll() } catch { onFailure?(error.localizedDescription) } }
+    }
+    func stop() { clear(); if let handler { RemoveEventHandler(handler) }; handler = nil }
+    private func clear() { references.values.forEach { UnregisterEventHotKey($0) }; references.removeAll() }
+}
+
+struct ShortcutRecorder: NSViewRepresentable {
+    let binding: ShortcutBinding?
+    let onRecord: (ShortcutBinding) -> Void
+    let onRecording: (Bool) -> Void
+    @Environment(\.isEnabled) private var enabled
+    func makeNSView(context: Context) -> ShortcutRecorderControl { let v = ShortcutRecorderControl(); v.onRecord = onRecord; v.onRecording = onRecording; return v }
+    func updateNSView(_ v: ShortcutRecorderControl, context: Context) {
+        v.value = binding?.display ?? "点击录制快捷键"; v.enabled = enabled; v.needsDisplay = true
+        v.window?.invalidateCursorRects(for: v)
+    }
+    static func dismantleNSView(_ view: ShortcutRecorderControl, coordinator: ()) { view.finish() }
+}
+@MainActor final class ShortcutRecorderControl: NSView {
+    var enabled = true { didSet { if !enabled { finish() }; setAccessibilityEnabled(enabled) } }
+    var value = "点击录制快捷键"
+    var onRecord: ((ShortcutBinding) -> Void)?
+    var onRecording: ((Bool) -> Void)?
+    private var recording = false
+    private var warning = ""
+    override var acceptsFirstResponder: Bool { enabled }
+    override func resetCursorRects() { super.resetCursorRects(); if enabled { addCursorRect(bounds, cursor: .pointingHand) } }
+    override init(frame frameRect: NSRect) { super.init(frame:frameRect); setAccessibilityElement(true); setAccessibilityRole(.button) }
+    required init?(coder: NSCoder) { nil }
+    override func mouseDown(with event: NSEvent) { guard enabled else { return }; window?.makeFirstResponder(self); recording = true; warning = ""; onRecording?(true); needsDisplay = true }
+    override func resignFirstResponder() -> Bool { finish(); return true }
+    func finish() { if recording { recording = false; onRecording?(false); needsDisplay = true } }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { if recording { keyDown(with: event); return true }; return false }
+    override func keyDown(with event: NSEvent) {
+        guard recording else { super.keyDown(with: event); return }
+        if event.keyCode == 53 { finish(); return }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let functionNames: [UInt16: String] = [122:"F1",120:"F2",99:"F3",118:"F4",96:"F5",97:"F6",98:"F7",100:"F8",101:"F9",109:"F10",103:"F11",111:"F12",105:"F13",107:"F14",113:"F15",106:"F16",64:"F17",79:"F18",80:"F19",90:"F20"]
+        guard !flags.intersection([.command,.control,.option]).isEmpty || functionNames[event.keyCode] != nil else { warning = "请加上 ⌘ / ⌃ / ⌥"; needsDisplay = true; return }
+        var carbon: UInt32 = 0
+        if flags.contains(.command) { carbon |= UInt32(cmdKey) }; if flags.contains(.control) { carbon |= UInt32(controlKey) }; if flags.contains(.option) { carbon |= UInt32(optionKey) }; if flags.contains(.shift) { carbon |= UInt32(shiftKey) }
+        let special: [UInt16: String] = [36:"↩",48:"⇥",49:"Space",51:"⌫",123:"←",124:"→",125:"↓",126:"↑"]
+        let key = functionNames[event.keyCode] ?? special[event.keyCode] ?? event.characters(byApplyingModifiers: [])?.uppercased() ?? ""
+        guard !key.isEmpty else { return }
+        finish(); onRecord?(.init(keyCode: UInt32(event.keyCode), modifiers: carbon, key: key)); window?.makeFirstResponder(nil)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 1, dy: 1), path = NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7)
+        (recording ? NSColor.controlAccentColor.withAlphaComponent(0.08) : NSColor.controlBackgroundColor).setFill(); path.fill()
+        (recording ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke(); path.lineWidth = recording ? 1.5 : 1; path.stroke()
+        let text = recording ? (warning.isEmpty ? "按下快捷键 · Esc 取消" : warning) : value
+        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor: recording ? NSColor.controlAccentColor : NSColor.labelColor]
+        let size = (text as NSString).size(withAttributes: attrs)
+        (text as NSString).draw(at: CGPoint(x:(bounds.width-size.width)/2,y:(bounds.height-size.height)/2),withAttributes:attrs)
+        setAccessibilityRole(.button); setAccessibilityLabel("快捷键：\(value)"); setAccessibilityHelp("点击后按下组合键，Escape 取消")
+    }
+    override func accessibilityPerformPress() -> Bool { guard enabled else { return false }; window?.makeFirstResponder(self); recording = true; onRecording?(true); needsDisplay = true; return true }
+}

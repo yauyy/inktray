@@ -1,0 +1,560 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import ImageIO
+import CoreImage
+import InktrayCore
+
+enum WorkspacePage: String, CaseIterable, Identifiable {
+    case home = "工作台", image = "图片编辑", translation = "文字翻译", settings = "引擎设置"
+    var id: String { rawValue }
+    var symbol: String { switch self { case .home: "square.grid.2x2"; case .image: "crop.rotate"; case .translation: "character.bubble"; case .settings: "slider.horizontal.3" } }
+}
+
+@MainActor final class AppModel: ObservableObject {
+    let updates = AppUpdateModel()
+    @Published var page = WorkspacePage.translation { didSet { if oldValue != page { speech.stop(); onNavigate?() } } }
+    @Published var settingsSection = SettingsSection.general
+    @Published var translationDomain = "通用领域"
+    @Published var translationPinned = false { didSet { onPinChanged?(translationPinned) } }
+    @Published var showSourceImage = false
+    @Published var shortcutMessage = ""
+    @Published var shortcutFailure = false
+    @Published var document: ImageDocument?
+    @Published var settings = UserSettings() { didSet {
+        modelConnectionSettingsChanged(from: oldValue)
+        if oldValue.speech.normalized != settings.speech.normalized {
+            if speech.activeTarget != nil { speech.stop() }
+            if speech.error != nil { speech.clearError() }
+        }
+    } }
+    @Published var sourceText = "" { didSet {
+        if oldValue != sourceText, speech.activeTarget == .source { speech.stop() }
+        inputRevision += 1; translatedText = ""; if taskKind == "translation" { task?.cancel() }
+    } }
+    @Published var translatedText = "" { didSet { if oldValue != translatedText, speech.activeTarget == .translation { speech.stop() } } }
+    @Published var sourceLanguage = "auto" { didSet {
+        guard oldValue != sourceLanguage else { return }
+        if speech.activeTarget == .source { speech.stop() }
+        translationInputsChanged()
+    } }
+    @Published var targetLanguage = "auto" { didSet {
+        guard oldValue != targetLanguage else { return }
+        if speech.activeTarget == .translation { speech.stop() }
+        translationInputsChanged()
+    } }
+    @Published var status = "就绪"
+    @Published var error: String? { didSet { screenCapturePermissionIssue = false } }
+    @Published private(set) var screenCapturePermissionIssue = false
+    @Published var isBusy = false
+    @Published var isCapturing = false
+    @Published private(set) var mediaActive = false
+    @Published var hotkeyStatus = ""
+    @Published var modelLists: [String: [String]] = [:]
+    @Published var probeStatus: [String: String] = [:]
+    @Published private(set) var modelLoading: Set<String> = []
+    let speech: TranslationSpeechController
+    private(set) var store: SettingsStore?
+    private let client: EngineClient
+    private let modelCredential: (String) throws -> String
+    private struct ModelConnection: Hashable {
+        let mode: String
+        let endpoint: String
+        let localOnly: Bool
+        init(_ config: EngineConfig, localOnly: Bool) {
+            mode = config.mode.rawValue
+            endpoint = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.localOnly = localOnly
+        }
+    }
+    private var modelTasks: [String: Task<Void, Never>] = [:]
+    private var modelRequests: [String: UUID] = [:]
+    private var modelCache: [ModelConnection: [String]] = [:]
+    private var task: Task<Void, Never>?
+    private var taskKind = ""
+    private var inputRevision = 0
+    private var coordinator: CaptureCoordinator?
+    private var scrollSession: ScrollCaptureSession?
+    private var previousFrontmostApp: NSRunningApplication?
+    private(set) var recordingController: RecordingController?
+    private var pinnedRecordings: [RecordingController] = []
+    var pinImage: ((CGImage, CGRect) -> PinnedImageController?)?
+    var onNavigate: (() -> Void)?
+    var onPinChanged: ((Bool) -> Void)?
+    var applyShortcuts: (([String: ShortcutBinding]) throws -> Void)?
+    var suspendShortcuts: ((Bool) -> Void)?
+    var onSettingsChanged: (() -> Void)?
+    var showWindow: (() -> Void)?
+    var onCaptureFailure: ((String, Bool) -> Void)?
+
+    init(storeDirectory: URL? = nil, client: EngineClient = EngineClient(), modelCredential: @escaping (String) throws -> String = Credentials.read,
+         speech: TranslationSpeechController? = nil) {
+        self.client = client
+        self.modelCredential = modelCredential
+        self.speech = speech ?? TranslationSpeechController()
+        do { let store = try SettingsStore(directory: storeDirectory); self.store = store; settings = try store.load() }
+        catch { self.error = error.localizedDescription }
+    }
+    func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false) {
+        if focusMediaCapture() { return }
+        if let coordinator { coordinator.focus(); return }
+        guard !isBusy, !isCapturing else { error = "请先完成或取消当前任务。"; return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        previousFrontmostApp = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : frontmost
+        isCapturing = true
+        // A stale preflight must not block ScreenCaptureKit or trigger a request
+        // on every shortcut press. The process makes this request at most once.
+        ScreenCapturePermission.shared.requestOnceIfNeeded()
+        if screenCapturePermissionIssue { error = nil }
+        let display = selectDisplay ? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }).map { ScreenCaptureService.screenID($0) } : nil
+        let capture = prepareCaptureSession(intent:intent, display:display)
+        do { try capture.prepare() }
+        catch { captureFailed(error, session:capture); return }
+        // Keep existing application windows on the desktop. The capture layer
+        // covers them temporarily and excludes only its own input surface.
+        Task { do {
+                guard self.coordinator === capture else { return }
+                try await capture.start()
+            } catch { self.captureFailed(error, session:capture) }
+        }
+    }
+    /// Shared session wiring also supports controlled lifecycle checks without TCC or desktop capture.
+    func prepareCaptureSession(intent:CaptureAction = .edit, display:CGDirectDisplayID? = nil) -> CaptureCoordinator {
+        isCapturing = true
+        let capture = CaptureCoordinator(settings: settings, primaryAction: intent, initialDisplayID: display); coordinator = capture
+        capture.onAnnotationDefaultsChange = { [weak self] defaults in self?.rememberAnnotationDefaults(defaults) }
+        capture.onTranslateInPlace = { [weak self] image in
+            guard let self else { throw CancellationError() }
+            return try await self.translateImageInPlace(image)
+        }
+        capture.onOpenTranslationInWindow = { [weak self, weak capture] doc, source, translated in
+            guard let self, let capture, self.coordinator === capture else { return }
+            self.coordinator = nil; self.isCapturing = false; self.previousFrontmostApp = nil; self.flushAnnotationDefaults()
+            self.setDocument(doc, navigate: false)
+            self.sourceText = source
+            self.translatedText = translated
+            self.showSourceImage = true
+            self.page = .translation
+            self.status = "已从截图导入译文"
+            self.showWindow?()
+        }
+        capture.onCancel = { [weak self, weak capture] in
+            guard let self, let capture, self.coordinator === capture else { return }
+            self.coordinator = nil; self.isCapturing = false; self.previousFrontmostApp = nil; self.flushAnnotationDefaults()
+        }
+        capture.onFinish = { [weak self, weak capture] image, action, frame in
+            guard let self, let capture, self.coordinator === capture else { return }
+            self.coordinator = nil; self.isCapturing = false; self.flushAnnotationDefaults()
+            if action == .copy { self.copyImage(image) }
+            else if action == .pin, let snapshot = image.flattened() { _ = self.pinImage?(snapshot, frame) }
+            else if action == .save { self.saveImage(image) }
+            else if action == .ocr || action == .translate {
+                self.setDocument(image, navigate: false)
+                self.page = .translation; self.showSourceImage = true; self.showWindow?(); self.recognize(thenTranslate: action == .translate)
+            }
+            else if action == .edit { self.setDocument(image, navigate: false); self.page = .image; self.showWindow?() }
+            else if action == .scrollCapture || action == .recording { self.beginMediaCapture(image: image, action: action, frame: frame) }
+        }
+        return capture
+    }
+
+    @discardableResult func focusMediaCapture() -> Bool {
+        if let scrollSession { scrollSession.focus(); return true }
+        if let recordingController { recordingController.focus(); return true }
+        return false
+    }
+
+    private func beginMediaCapture(image: ImageDocument, action: CaptureAction, frame: CGRect) {
+        let targetApp = previousFrontmostApp
+        previousFrontmostApp = nil
+        do {
+            let region = try CaptureMediaRegion(globalFrame: frame)
+            speech.stop()
+            mediaActive = true
+            if action == .scrollCapture {
+                let session = ScrollCaptureSession(
+                    region: region,
+                    initialImage: image.image,
+                    defaultAxis: settings.scrollCaptureAxis,
+                    automaticCrop: false,
+                    targetApplication: targetApp,
+                    captureRegion: { currentRegion in try await ScreenCaptureService.capture(region: currentRegion) }
+                )
+                scrollSession = session
+                session.onCancel = { [weak self, weak session] in
+                    guard let self, let session, self.scrollSession === session else { return }
+                    self.scrollSession = nil; self.mediaActive = self.recordingController != nil
+                }
+                session.onFinish = { [weak self, weak session] result in
+                    guard let self, let session, self.scrollSession === session else { return }
+                    self.scrollSession = nil; self.mediaActive = self.recordingController != nil
+                    let finalRegion = session.region
+                    switch session.completionAction {
+                    case .preview, .pin: self.presentLongCaptureResult(result, region: finalRegion)
+                    case .edit:
+                        self.setDocument(ImageDocument(image: result), navigate: false); self.page = .image; self.showWindow?()
+                    case .copy: self.copyImage(ImageDocument(image: result))
+                    case .save: self.presentLongCaptureResult(result, region: finalRegion)?.saveImage()
+                    case .ocr:
+                        self.setDocument(ImageDocument(image: result), navigate: false)
+                        self.page = .translation; self.showSourceImage = true; self.showWindow?(); self.recognize()
+                    }
+                }
+                session.show(); session.start()
+            } else {
+                if let targetApp, !targetApp.isTerminated,
+                   targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    if #available(macOS 14.0, *) { NSApp.yieldActivation(to: targetApp) }
+                    targetApp.activate()
+                }
+                image.applyAnnotationDefaults(settings.annotationDefaults)
+                image.onAnnotationDefaultsChange = { [weak self, weak image] in
+                    if let image { self?.rememberAnnotationDefaults(image.annotationDefaults) }
+                }
+                let controller = RecordingController(region: region, annotationDocument: image)
+                recordingController = controller
+                controller.onClose = { [weak self, weak controller] in
+                    guard let self, let controller else { return }
+                    if self.recordingController === controller {
+                        self.recordingController = nil; self.mediaActive = self.scrollSession != nil
+                        self.flushAnnotationDefaults()
+                    }
+                    self.pinnedRecordings.removeAll { $0 === controller }
+                }
+                controller.onPin = { [weak self, weak controller] in
+                    guard let self, let controller, self.recordingController === controller else { return }
+                    self.pinnedRecordings.append(controller)
+                    self.recordingController = nil; self.mediaActive = self.scrollSession != nil
+                    self.flushAnnotationDefaults()
+                }
+                controller.onReselect = { [weak self] in self?.captureRegion(intent: .recording) }
+                controller.show()
+            }
+        } catch {
+            mediaActive = false; self.error = error.localizedDescription
+            onCaptureFailure?(error.localizedDescription, false)
+        }
+    }
+
+    @discardableResult func presentLongCaptureResult(_ image: CGImage, region: CaptureMediaRegion) -> PinnedImageController? {
+        let frame = region.resultFrame(pixelSize: CGSize(width: image.width, height: image.height),
+                                       visibleFrame: region.screen?.visibleFrame ?? region.screenFrame)
+        let pin = pinImage?(image, frame)
+        pin?.onEdit = { [weak self] image in
+            guard let self, !self.isBusy, !self.isCapturing, !self.mediaActive else { return false }
+            self.setDocument(ImageDocument(image: image), navigate: false); self.page = .image; self.showWindow?()
+            return true
+        }
+        return pin
+    }
+
+    func stopRecording() { recordingController?.requestStop() }
+    func pauseOrResumeRecording() { recordingController?.pauseOrResume() }
+
+    func recordingPreview(for window: NSWindow?) -> RecordingController? {
+        if let recordingController, recordingController.ownsPreview(window) { return recordingController }
+        return pinnedRecordings.first { $0.ownsPreview(window) }
+    }
+
+    var pinnedRecordingRequiringAttention: RecordingController? {
+        pinnedRecordings.first { $0.isExporting || $0.hasUnsavedArtifact }
+    }
+
+    func closePinnedRecordings() {
+        for recording in pinnedRecordings { recording.closeSafely() }
+    }
+
+    func captureFailed(_ failure:Error, session:CaptureCoordinator) {
+        // A canceled/older capture must not reopen UI or overwrite a newer session.
+        guard coordinator === session else { return }
+        session.cancel()
+        let e = failure as NSError
+        let permissionIssue = ScreenCapturePermission.isAccessFailure(e)
+        let message = permissionIssue ? ScreenCapturePermission.accessFailureMessage : "截图失败（\(e.domain) \(e.code)）：\(e.localizedDescription)"
+        error = message; screenCapturePermissionIssue = permissionIssue
+        status = permissionIssue ? "屏幕权限尚未生效" : "截图失败"
+        onCaptureFailure?(message, permissionIssue)
+    }
+    func openScreenCaptureSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else { return }
+        NSWorkspace.shared.open(url)
+    }
+    func revealCurrentApplication() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+    func captureDisplay() { captureRegion(selectDisplay: true) }
+    func setImage(_ image: CGImage) {
+        setDocument(ImageDocument(image: image))
+    }
+    private var annotationSaveTask: Task<Void, Never>?
+    /// Keeps the last chosen widths as the defaults for every later capture and
+    /// edit. Saved after the slider settles, so a drag writes the store once.
+    func rememberAnnotationDefaults(_ defaults: AnnotationDefaults) {
+        settings.annotationDefaults = defaults
+        annotationSaveTask?.cancel()
+        annotationSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled else { return }
+            self.flushAnnotationDefaults()
+        }
+    }
+    func flushAnnotationDefaults() {
+        guard annotationSaveTask != nil else { return }
+        annotationSaveTask?.cancel(); annotationSaveTask = nil
+        guard let store else { return }
+        do { try store.save(settings) } catch { self.error = error.localizedDescription }
+    }
+    func setDocument(_ doc: ImageDocument, navigate: Bool = true) {
+        doc.applyAnnotationDefaults(settings.annotationDefaults)
+        doc.onAnnotationDefaultsChange = { [weak self, weak doc] in
+            guard let doc else { return }
+            self?.rememberAnnotationDefaults(doc.annotationDefaults)
+        }
+        task?.cancel(); translatedText = ""; sourceText = ""
+        doc.onMutation = { [weak self] in
+            self?.task?.cancel(); self?.translatedText = ""; self?.sourceText = ""
+            self?.status = "图片已修改，请重新识别当前内容"
+        }
+        document = doc; if navigate { page = .image }; status = "\(doc.image.width) × \(doc.image.height) px"
+    }
+    @discardableResult func openImage(showFailure: Bool = false) -> Bool {
+        let focus = DialogFocus()
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic]; panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { focus.restore(); return false }
+        do {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
+                  width > 0, height > 0, width <= 50_000, height <= 50_000, width * height <= 100_000_000 else { throw CoreError.message("图片不能超过 100 MP 或最长边 50,000 px。") }
+            guard let raw = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw CoreError.message("无法读取该图片。") }
+            let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+            if orientation == 1 { setImage(raw) }
+            else {
+                let oriented = CIImage(cgImage: raw).oriented(forExifOrientation: orientation)
+                guard let image = CIContext().createCGImage(oriented, from: oriented.extent) else { throw CoreError.message("图片方向转换失败。") }; setImage(image)
+            }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            if showFailure {
+                let alert = NSAlert(error: error)
+                alert.messageText = "无法打开图片"
+                alert.runModal()
+            }
+            focus.restore()
+            return false
+        }
+    }
+    func copyImage(_ snapshot: ImageDocument? = nil) {
+        guard let document = snapshot ?? document else { return }
+        document.commitPendingText?()
+        guard let image = document.flattened() else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: document.size)]) { status = "图片已复制" } else { error = "写入剪贴板失败。" }
+    }
+    func saveImage(_ snapshot: ImageDocument? = nil) {
+        guard let document = snapshot ?? document else { return }
+        document.commitPendingText?()
+        guard let image = document.flattened() else { return }
+        let panel = NSSavePanel(); panel.allowedContentTypes = [.png, .jpeg]; panel.nameFieldStringValue = "映译-\(Int(Date().timeIntervalSince1970)).\(settings.imageFormat)"; panel.canCreateDirectories = true
+        let focus = DialogFocus()
+        let response = panel.runModal()
+        focus.restore()
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            let isJPEG = ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
+            guard let data = ImageExport.encoded(image, jpeg: isJPEG) else { throw CoreError.message("图片编码失败。") }
+            try data.write(to: url, options: .atomic); status = "已保存：\(url.lastPathComponent)"
+        } catch { self.error = error.localizedDescription }
+    }
+    func recognize(thenTranslate: Bool = false) {
+        document?.commitPendingText?()
+        guard !mediaActive else { error = "请先完成长截图或停止录制，再识别文字。"; return }
+        guard !isBusy, let doc = document else { return }
+        let config = settings.ocr
+        guard config.mode != .remoteAPI else { error = EngineMode.remoteUnavailableMessage; return }
+        guard let image = doc.flattened() else { return }
+        let revision = doc.revision, inputVersion = inputRevision, localOnly = settings.localOnly
+        let languageHint = sourceLanguage
+        error = nil; isBusy = true; taskKind = "ocr"; status = "正在识别当前图片…"
+        task = Task {
+            defer { if taskKind == "ocr" { isBusy = false; taskKind = "" } }
+            do {
+                let key = config.mode == .systemOCR ? "" : try modelCredential("ocr")
+                let result = try await client.recognize(image, config: config, credential: key, localOnly: localOnly, languageHint: languageHint)
+                try Task.checkCancellation()
+                guard document === doc, doc.revision == revision, inputRevision == inputVersion else { return }
+                sourceText = result; translatedText = ""; showSourceImage = true; page = .translation
+                status = result.isEmpty ? "图片中没有检测到文字" : "已识别 \(result.count) 字符 · \(config.mode == .systemOCR ? "系统 OCR" : config.model)"
+                if thenTranslate && !result.isEmpty { isBusy = false; taskKind = ""; translate(); return }
+            } catch is CancellationError { status = "已取消识别" }
+            catch { if Task.isCancelled { status = "已取消识别" } else { self.error = error.localizedDescription; status = "识别失败" } }
+        }
+    }
+    func translateImageInPlace(_ image: CGImage) async throws -> CaptureTranslationOverlay {
+        guard translationReady else { throw CoreError.message("请先连接翻译引擎并选择模型。") }
+        let ocrConfig = settings.ocr
+        guard ocrConfig.mode != .remoteAPI else { throw CoreError.message(EngineMode.remoteUnavailableMessage) }
+        let translationConfig = settings.translation
+        let localOnly = settings.localOnly
+        let source = sourceLanguage
+        let target = targetLanguage
+        let domain = translationDomain
+        let translationKey = try modelCredential("translation")
+
+        if ocrConfig.mode == .systemOCR {
+            let recognition = Task.detached(priority: .userInitiated) {
+                try SystemOCR.recognizeBlocks(image, languageHint: source, mergeParagraphs: true)
+            }
+            let blocks = try await withTaskCancellationHandler(
+                operation: { try await recognition.value },
+                onCancel: { recognition.cancel() }
+            )
+            try Task.checkCancellation()
+            guard !blocks.isEmpty else {
+                return CaptureTranslationOverlay(blocks: [], sourceText: "", translatedText: "")
+            }
+            if let translatedBlocks = try await client.translateBlocks(
+                blocks.map(\.text),
+                source: source, target: target,
+                config: translationConfig, credential: translationKey,
+                localOnly: localOnly, domain: domain
+            ) {
+                try Task.checkCancellation()
+                return CaptureTranslationOverlay.make(image: image, blocks: blocks, translatedBlocks: translatedBlocks)
+            }
+            let joined = blocks.map(\.text).joined(separator: "\n")
+            let fallback = try await client.translate(
+                joined, source: source, target: target,
+                config: translationConfig, credential: translationKey,
+                localOnly: localOnly, domain: domain
+            )
+            try Task.checkCancellation()
+            return CaptureTranslationOverlay.fallback(sourceText: joined, translatedText: fallback)
+        }
+
+        let ocrKey = try modelCredential("ocr")
+        let recognized = try await client.recognize(image, config: ocrConfig, credential: ocrKey, localOnly: localOnly, languageHint: source)
+        try Task.checkCancellation()
+        let trimmed = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return CaptureTranslationOverlay(blocks: [], sourceText: "", translatedText: "")
+        }
+        let translated = try await client.translate(
+            trimmed, source: source, target: target,
+            config: translationConfig, credential: translationKey,
+            localOnly: localOnly, domain: domain
+        )
+        try Task.checkCancellation()
+        return CaptureTranslationOverlay.fallback(sourceText: trimmed, translatedText: translated)
+    }
+
+    func translate() {
+        guard !mediaActive else { error = "请先完成长截图或停止录制，再开始翻译。"; return }
+        guard !isBusy, !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard translationReady else { error = "请先连接翻译引擎并选择模型。"; return }
+        let revision = inputRevision, input = sourceText, config = settings.translation, localOnly = settings.localOnly
+        let source = sourceLanguage, target = targetLanguage, domain = translationDomain
+        error = nil; isBusy = true; taskKind = "translation"; status = "正在翻译…"; translatedText = ""
+        task = Task {
+            defer { isBusy = false; taskKind = "" }
+            do {
+                let key = try modelCredential("translation")
+                let result = try await client.translate(input, source: source, target: target, config: config, credential: key, localOnly: localOnly, domain: domain)
+                try Task.checkCancellation(); guard inputRevision == revision else { return }
+                translatedText = result; status = "翻译完成 · \(config.model)"
+            } catch is CancellationError { status = "已取消翻译" }
+            catch { if Task.isCancelled { status = "输入已变化，旧翻译已取消" } else { self.error = error.localizedDescription; status = "翻译失败" } }
+        }
+    }
+    func cancelTask() { task?.cancel(); status = "正在取消，等待当前运行器结束…" }
+    func translationInputsChanged() { inputRevision += 1; if taskKind == "translation" { task?.cancel() }; translatedText = "" }
+    func saveSettings() {
+        do { guard let store else { throw StoreError.database }; try store.save(settings); onSettingsChanged?(); status = "设置已保存" }
+        catch { self.error = error.localizedDescription }
+    }
+    func loadModels(for key: String) {
+        guard key == "ocr" || key == "translation" else { return }
+        let config = key == "ocr" ? settings.ocr : settings.translation, localOnly = settings.localOnly
+        guard config.mode != .systemOCR else { return }
+        guard config.mode != .remoteAPI else { probeStatus[key] = EngineMode.remoteUnavailableMessage; return }
+        modelTasks[key]?.cancel()
+        let requestID = UUID(), connection = ModelConnection(config, localOnly: localOnly)
+        modelRequests[key] = requestID
+        modelLoading.insert(key)
+        probeStatus[key] = "正在读取模型列表…"
+        modelTasks[key] = Task {
+            defer {
+                if modelRequests[key] == requestID {
+                    modelRequests[key] = nil; modelTasks[key] = nil; modelLoading.remove(key)
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let models = try await client.models(config: config, localOnly: localOnly, credential: modelCredential(key))
+                try Task.checkCancellation()
+                guard modelRequestIsCurrent(key, id: requestID, connection: connection) else { return }
+                modelCache[connection] = models
+                modelLists[key] = models
+                if self.error != nil { self.error = nil }
+                // Listing an ID does not prove that the model accepts images.
+                // Keep model selection explicit for both OCR and translation.
+                probeStatus[key] = models.isEmpty
+                    ? "已连接，但服务未返回可选模型。请在 LM Studio 中检查模型是否可用。"
+                    : "已连接 · \(models.count) 个模型"
+            } catch {
+                guard modelRequestIsCurrent(key, id: requestID, connection: connection) else { return }
+                probeStatus[key] = Task.isCancelled || error is CancellationError ? "已取消读取模型列表" : error.localizedDescription
+            }
+        }
+    }
+    func cancelModelLoading(for key: String) {
+        guard modelRequests[key] != nil else { return }
+        modelTasks[key]?.cancel(); modelTasks[key] = nil; modelRequests[key] = nil; modelLoading.remove(key)
+        probeStatus[key] = "已取消读取模型列表"
+    }
+    private func modelRequestIsCurrent(_ key: String, id: UUID, connection: ModelConnection) -> Bool {
+        let current = key == "ocr" ? settings.ocr : settings.translation
+        return modelRequests[key] == id && ModelConnection(current, localOnly: settings.localOnly) == connection
+    }
+    private func modelConnectionSettingsChanged(from old: UserSettings) {
+        for key in ["ocr", "translation"] {
+            let before = key == "ocr" ? old.ocr : old.translation
+            let after = key == "ocr" ? settings.ocr : settings.translation
+            let connection = ModelConnection(after, localOnly: settings.localOnly)
+            guard ModelConnection(before, localOnly: old.localOnly) != connection else { continue }
+            cancelModelLoading(for: key)
+            modelLists[key] = modelCache[connection] ?? []
+            probeStatus[key] = nil
+        }
+    }
+    var translationReady: Bool {
+        settings.translation.mode != .remoteAPI && !settings.translation.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var effectiveTargetLanguage: String {
+        EngineClient.resolvedTargetLanguage(for: sourceText, source: sourceLanguage, selectedTarget: targetLanguage)
+    }
+    func openSettings(_ section: SettingsSection = .general) { settingsSection = section; page = .settings; showWindow?() }
+    func updateShortcut(_ action: ShortcutAction, binding: ShortcutBinding?) {
+        let old = settings.shortcuts
+        var proposed = old; proposed[action.rawValue] = binding
+        do {
+            try ShortcutBinding.validate(proposed)
+            guard let applyShortcuts else { throw CoreError.message("全局快捷键服务尚未就绪。") }
+            try applyShortcuts(proposed)
+            guard let store else { throw StoreError.database }
+            var updated = settings; updated.shortcuts = proposed
+            try store.save(updated); settings = updated
+            shortcutFailure = false; shortcutMessage = "\(action.title)：\(binding == nil ? "已清除" : "已注册并保存")"
+        } catch {
+            try? applyShortcuts?(old); shortcutFailure = true; shortcutMessage = error.localizedDescription
+        }
+    }
+    func swapLanguages() {
+        guard sourceLanguage != "auto" else { return }
+        let source = sourceLanguage, target = effectiveTargetLanguage, result = translatedText
+        sourceLanguage = target; targetLanguage = source
+        if !result.isEmpty { sourceText = result }
+    }
+    func copyText(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string); status = "文字已复制" }
+}

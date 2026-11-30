@@ -1,0 +1,380 @@
+import AppKit
+import SwiftUI
+import Combine
+
+enum AppVersion {
+    static var number: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1" }
+}
+
+@main struct InktrayApp {
+    @MainActor static func main() {
+        let app = NSApplication.shared; app.setActivationPolicy(.regular)
+        if CommandLine.arguments.contains("--check-auto-scroll-access") {
+            print(CGPreflightPostEventAccess() ? "granted" : "not-granted"); return
+        }
+        if CommandLine.arguments.contains("--self-test") { SelfCheck.run(); return }
+        if CommandLine.arguments.contains("--capture-appearance-source") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-appearance-source"
+            do { try CaptureAppearanceChecks.runSource(directory: URL(fileURLWithPath: path, isDirectory: true)) }
+            catch { fputs("Appearance source failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-capture-appearance") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-capture-appearance"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    let report = try await CaptureAppearanceChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Capture appearance check passed: \(path)"); exit(0)
+                } catch { fputs("Capture appearance check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-scroll-keyboard") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-scroll-keyboard"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await ScrollCaptureKeyboardChecks.run()
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Scroll keyboard check passed: \(path)"); exit(0)
+                } catch { fputs("Scroll keyboard check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-scroll-capture") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-scroll-capture"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let geometry = try CaptureMediaChecks.run()
+                    let engine = try await ScrollCaptureChecks.run(directory: directory.appendingPathComponent("engine"))
+                    let driver = try ScrollCaptureAutoScrollChecks.run()
+                    let session = try await ScrollCaptureSessionChecks.run(directory: directory.appendingPathComponent("session"))
+                    let report: [String: Any] = ["geometryAndHandoff": geometry, "engine": engine, "autoScrollDriver": driver, "sessionAndLayout": session]
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Scroll capture check passed: \(path)"); exit(0)
+                } catch { fputs("Scroll capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-live-scroll") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-live-scroll-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await MediaLiveCaptureChecks.runLiveScroll(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Live scroll capture check passed: \(path)"); exit(0)
+                } catch { fputs("Live scroll capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-live-media") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-live-media-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    let report = try await MediaLiveCaptureChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Live media capture check passed: \(path)"); exit(0)
+                } catch { fputs("Live media capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-media-capture") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-media-capture-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let geometry = try CaptureMediaChecks.run()
+                    let scroll = try await ScrollCaptureChecks.run(directory: directory.appendingPathComponent("scroll"))
+                    let autoScroll = try ScrollCaptureAutoScrollChecks.run()
+                    let recording = try await RecordingPipelineChecks.run(directory: directory.appendingPathComponent("recording"))
+                    let report: [String: Any] = ["geometryAndHandoff": geometry, "scrollStitching": scroll, "autoScrollDriver": autoScroll, "recordingEncoder": recording,
+                                               "realCapture": "not executed by generated fixtures"]
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Media capture check passed: \(path)"); exit(0)
+                } catch { fputs("Media capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-translation-reading") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-translation-reading-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await TranslationReadingChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Translation reading check passed: \(path)"); exit(0)
+                } catch { fputs("Translation reading check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-model-catalog") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-model-catalog-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await LocalModelCatalogChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Model catalog check passed: \(path)"); exit(0)
+                } catch { fputs("Model catalog check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-capture-refresh") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of:"--output").flatMap { $0+1 < args.count ? args[$0+1] : nil } ?? NSTemporaryDirectory()+"inktray-refresh-check"
+            Task { @MainActor in
+                do {
+                    let report = try await CaptureReviewChecks.refresh()
+                    let directory = URL(fileURLWithPath:path,isDirectory:true)
+                    try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+                    try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("report.json"))
+                    print("Capture refresh check passed: \(path)"); exit(0)
+                } catch { fputs("Capture refresh check failed: \(error.localizedDescription)\n",stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-pin-capture") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-real-pin-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await RealPinCaptureCheck.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Real pin capture check passed: \(path)")
+                    exit(0)
+                } catch { fputs("Real pin capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-window-detection") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-window-detection-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await CaptureWindowDetectionChecks.verifyReal()
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Window detection check passed: \(path)"); exit(0)
+                } catch { fputs("Window detection check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        let delegate = AppDelegate(); app.delegate = delegate; app.run(); withExtendedLifetime(delegate) {}
+    }
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
+    let model = AppModel()
+    private var translationWindow: NSWindow!
+    private var preferencesWindow: NSWindow!
+    private var editorWindow: NSWindow!
+    private var statusItem: NSStatusItem!
+    private let shortcuts = GlobalShortcuts()
+    private var editorObservation: AnyCancellable?
+    private let pins = PinnedImageStore()
+    private var quitPolicy = ApplicationQuitPolicy()
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420))
+        translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
+        translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
+        preferencesWindow = makeWindow(title:"映译设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
+        preferencesWindow.contentView = NSHostingView(rootView:PreferencesView(model:model))
+        editorWindow = makeWindow(title:"映译 · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
+        editorWindow.acceptsMouseMovedEvents = true
+        editorObservation = model.$document.sink { [weak self] document in
+            guard let self, let document else { return }; editorWindow.contentView = NSHostingView(rootView:EditorView(model:model,document:document).tint(AppStyle.accent))
+        }
+        pins.updateAppearance(model.settings.pinAppearance)
+        pins.onOpenSettings = { [weak self] in self?.model.openSettings(.pin) }
+        model.pinImage = { [weak self] image, frame in self?.pins.pin(image, at: frame) }
+        pins.onRecognize = { [weak self] image, translate in
+            guard let self else { return }
+            guard !model.isBusy, !model.isCapturing, !model.mediaActive else { NSSound.beep(); return }
+            model.setDocument(ImageDocument(image: image), navigate: false)
+            model.page = .translation; model.showSourceImage = true; show()
+            model.recognize(thenTranslate: translate)
+        }
+        model.onNavigate = { [weak self] in self?.show() }
+        model.showWindow = { [weak self] in self?.show() }
+        model.onCaptureFailure = { [weak self] message, permissionIssue in
+            let alert = NSAlert(); alert.messageText = "截图失败"; alert.informativeText = message
+            alert.alertStyle = .warning; alert.addButton(withTitle:"知道了")
+            if permissionIssue { alert.addButton(withTitle:"打开系统设置") }
+            let focus = DialogFocus()
+            let response = alert.runModal()
+            focus.restore()
+            if response == .alertSecondButtonReturn { self?.model.openScreenCaptureSettings() }
+        }
+        model.onPinChanged = { [weak self] flag in self?.translationWindow.level = flag ? .floating : .normal }
+        model.applyShortcuts = { [weak self] bindings in try self?.shortcuts.apply(bindings) }
+        model.suspendShortcuts = { [weak self] in self?.shortcuts.suspend($0) }
+        model.onSettingsChanged = { [weak self] in
+            guard let self else { return }
+            self.applyAppearance(); self.pins.updateAppearance(self.model.settings.pinAppearance)
+        }
+        makeMenus(); applyAppearance()
+        shortcuts.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action { case .capture:model.captureRegion(); case .translation:translate(); case .captureOCR:model.captureRegion(intent:.ocr); case .captureTranslation:model.captureRegion(intent:.translate); case .display:model.captureDisplay() }
+        }
+        shortcuts.onFailure = { [weak self] message in self?.model.shortcutFailure = true; self?.model.shortcutMessage = message }
+        shortcuts.install()
+        do { try shortcuts.apply(model.settings.shortcuts); model.hotkeyStatus = "已注册的快捷键可在其他应用中使用。" }
+        catch { model.hotkeyStatus = error.localizedDescription; model.shortcutFailure = true; model.shortcutMessage = error.localizedDescription }
+        if CommandLine.arguments.contains("--background") {
+            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
+        } else {
+            show()
+        }
+    }
+    private func makeWindow(title: String, size: CGSize, minimum: CGSize) -> NSWindow {
+        let w = NSWindow(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        w.title = title; w.minSize = minimum; w.center(); w.delegate = self; w.isReleasedWhenClosed = false
+        w.titlebarAppearsTransparent = true; w.backgroundColor = .windowBackgroundColor
+        return w
+    }
+    private func applyAppearance() {
+        let appearance = model.settings.appearance == "dark" ? NSAppearance(named:.darkAqua) : model.settings.appearance == "light" ? NSAppearance(named:.aqua) : nil
+        for window in [translationWindow,preferencesWindow,editorWindow] { window?.appearance = appearance }
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !model.isCapturing, !model.mediaActive else { return false }
+        translate(); return true
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard quitPolicy.consumeTerminationRequest(event: NSAppleEventManager.shared().currentAppleEvent) else {
+            model.speech.stop()
+            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
+            return .terminateCancel
+        }
+        if let recording = model.recordingController {
+            if recording.isExporting { recording.focus(); return .terminateCancel }
+            if recording.countdownRemaining != nil || (!recording.hasActiveRecording && !recording.hasUnsavedArtifact) {
+                recording.closeSafely()
+            } else {
+                recording.focus()
+                if recording.hasActiveRecording { recording.requestStop() }
+                else { recording.closeSafely() }
+                return .terminateCancel
+            }
+        }
+        if model.mediaActive { model.focusMediaCapture(); return .terminateCancel }
+        if let recording = model.pinnedRecordingRequiringAttention {
+            recording.focus(); recording.closeSafely()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === translationWindow { model.speech.stop() }
+        sender.orderOut(nil)
+        let ordinaryWindows = [translationWindow, preferencesWindow, editorWindow].compactMap { $0 }
+        if !ordinaryWindows.contains(where: \.isVisible) {
+            ApplicationBackgroundMode.enter(windows: [])
+        }
+        return false
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        model.speech.stop(); model.flushAnnotationDefaults(); shortcuts.stop(); pins.closeAll(); model.closePinnedRecordings()
+    }
+    @objc func quitApplication() {
+        quitPolicy.requestExplicitQuit()
+        NSApp.terminate(nil)
+    }
+    @objc func show() {
+        ApplicationBackgroundMode.restore()
+        let window = model.page == .settings ? preferencesWindow : model.page == .image ? editorWindow : translationWindow
+        window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+    }
+    @objc func capture() { model.captureRegion() }
+    @objc func captureOCR() { model.captureRegion(intent:.ocr) }
+    @objc func captureTranslation() { model.captureRegion(intent:.translate) }
+    @objc func displayCapture() { model.captureDisplay() }
+    @objc func scrollCapture() { model.captureRegion(intent: .scrollCapture) }
+    @objc func videoCapture() { model.captureRegion(intent: .recording) }
+    @objc func stopRecording() { model.stopRecording() }
+    @objc func pauseRecording() { model.pauseOrResumeRecording() }
+    @objc func translate() { model.page = .translation; show() }
+    @objc func openImage() {
+        let workspaceVisible = [translationWindow, preferencesWindow, editorWindow].contains { $0?.isVisible == true }
+        if model.openImage(showFailure: !workspaceVisible) { show() }
+    }
+    @objc func saveImage() {
+        if let recording = model.recordingPreview(for: NSApp.keyWindow) { recording.saveArtifact() }
+        else if let panel = NSApp.keyWindow as? PinnedImagePanel { panel.pin?.saveImage() }
+        else { model.saveImage() }
+    }
+    @objc func settings() { model.openSettings(model.mediaActive ? model.settingsSection : .general) }
+    @objc private func checkForUpdates() {
+        model.openSettings(.about)
+        model.updates.check()
+    }
+    @objc func undoImage() { model.document?.undo() }
+    @objc func redoImage() { model.document?.redo() }
+    private func makeMenus() {
+        let main = NSMenu(), appMenu = NSMenu(), appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
+        appMenu.addItem(item("关于映译",action:#selector(about),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出映译",action:#selector(quitApplication),key:"q"))
+        let file = NSMenu(title:"文件"), fileItem = NSMenuItem(title:"文件",action:nil,keyEquivalent:""); fileItem.submenu = file; main.addItem(fileItem)
+        file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片…",action:#selector(openImage),key:"o")); file.addItem(item("保存图片…",action:#selector(saveImage),key:"s"))
+        file.insertItem(item("长截图…", action:#selector(scrollCapture), key:""), at:3)
+        file.insertItem(item("视频录制…", action:#selector(videoCapture), key:""), at:4)
+        file.addItem(.separator())
+        file.addItem(item("暂停录制", action:#selector(pauseRecording), key:""))
+        file.addItem(item("结束录制并预览", action:#selector(stopRecording), key:""))
+        file.delegate = self
+        let edit = NSMenu(title:"编辑"), editItem = NSMenuItem(title:"编辑",action:nil,keyEquivalent:""); editItem.submenu = edit; main.addItem(editItem)
+        for (title,selector,key) in [("撤销",#selector(CanvasView.undo(_:)),"z"),("重做",#selector(CanvasView.redo(_:)),"Z"),("剪切",#selector(NSText.cut(_:)),"x"),("复制",#selector(NSText.copy(_:)),"c"),("粘贴",#selector(NSText.paste(_:)),"v"),("全选",#selector(NSText.selectAll(_:)),"a")] { edit.addItem(NSMenuItem(title:title,action:selector,keyEquivalent:key)) }
+        NSApp.mainMenu = main
+        statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength); statusItem.button?.image = InterfaceIcons.statusItemImage(); statusItem.button?.setAccessibilityLabel("映译")
+        let tray = NSMenu(); tray.addItem(item("截图",action:#selector(capture),key:"")); tray.addItem(item("截图取字",action:#selector(captureOCR),key:"")); tray.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); tray.addItem(item("显示器截图",action:#selector(displayCapture),key:"")); tray.addItem(item("长截图",action:#selector(scrollCapture),key:"")); tray.addItem(item("视频录制",action:#selector(videoCapture),key:"")); tray.addItem(item("暂停录制",action:#selector(pauseRecording),key:"")); tray.addItem(item("结束录制并预览",action:#selector(stopRecording),key:"")); tray.addItem(.separator()); tray.addItem(item("文字翻译",action:#selector(translate),key:"")); tray.addItem(item("打开图片",action:#selector(openImage),key:"")); tray.addItem(item("设置",action:#selector(settings),key:"")); tray.addItem(item("检查更新",action:#selector(checkForUpdates),key:"")); tray.addItem(.separator()); tray.addItem(item("退出",action:#selector(quitApplication),key:"")); tray.delegate = self; statusItem.menu = tray
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let recording = model.recordingController
+        let state = recording?.session.state
+        for entry in menu.items {
+            if entry.action == #selector(pauseRecording) {
+                entry.title = state == .paused ? "继续录制" : "暂停录制"
+                entry.isEnabled = state == .recording || state == .paused
+            } else if entry.action == #selector(stopRecording) {
+                entry.title = recording?.countdownRemaining != nil ? "取消倒计时" : "结束录制并预览"
+                entry.isEnabled = recording?.countdownRemaining != nil || state == .recording || state == .paused
+            } else if entry.action == #selector(saveImage) {
+                entry.title = model.recordingPreview(for: NSApp.keyWindow) != nil ? "保存录制…" : "保存图片…"
+            }
+        }
+    }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(pauseRecording) || menuItem.action == #selector(stopRecording) {
+            let recording = model.recordingController
+            if menuItem.action == #selector(stopRecording), recording?.countdownRemaining != nil { return true }
+            let state = recording?.session.state
+            return state == .recording || state == .paused
+        }
+        return true
+    }
+    @objc private func about() { model.openSettings(.about) }
+    private func item(_ title: String, action: Selector, key: String) -> NSMenuItem { let item = NSMenuItem(title:title,action:action,keyEquivalent:key); item.target = self; return item }
+}

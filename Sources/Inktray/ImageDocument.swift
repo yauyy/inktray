@@ -1,0 +1,462 @@
+import AppKit
+import CoreImage
+import Combine
+
+enum MarkTool: String, CaseIterable, Identifiable {
+    case select, rectangle, ellipse, pen, arrow, text, number, redact, mosaic, crop
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .select: "选择"; case .rectangle: "矩形"; case .ellipse: "椭圆"; case .pen: "画笔"; case .arrow: "箭头"; case .text: "文字"; case .number: "序号"; case .redact: "遮挡"; case .mosaic: "涂抹"; case .crop: "裁剪" }
+    }
+    var symbol: String {
+        switch self { case .select: "cursorarrow"; case .rectangle: "rectangle"; case .ellipse: "circle"; case .pen: "pencil"; case .arrow: "arrow.up.right"; case .text: "textformat"; case .number: "1.circle"; case .redact: "square.fill"; case .mosaic: "paintbrush.pointed.fill"; case .crop: "crop" }
+    }
+}
+
+enum ObscureStyle: String, CaseIterable, Identifiable, Sendable {
+    case mosaic, blur, solid
+    var id: String { rawValue }
+    var title: String { switch self { case .mosaic: "马赛克"; case .blur: "模糊"; case .solid: "实色" } }
+}
+enum ObscureShape: String, CaseIterable, Identifiable {
+    case brush, rectangle
+    var id: String { rawValue }
+    var title: String { self == .brush ? "画笔" : "矩形" }
+}
+
+struct ImageMark {
+    let id = UUID()
+    let tool: MarkTool
+    var points: [CGPoint]
+    var color: NSColor
+    var width: CGFloat
+    var text: String = ""
+    var fontSize: CGFloat? = nil
+    var textBoxWidth: CGFloat? = nil
+    var textBoxHeight: CGFloat? = nil // Minimum height; text is never truncated to fit.
+    var textBoxMaxWidth: CGFloat? = nil // Automatic wrapping limit in asset pixels.
+    var textAutoSize = false // Existing marks retain their established wrapping width.
+    var textBold = false
+    var textScale: CGFloat = 1
+    var textRotation: CGFloat = 0 // Clockwise degrees in flipped image coordinates.
+    var numberDiameter: CGFloat? = nil
+    var obscureStyle: ObscureStyle = .mosaic
+    var obscureShape: ObscureShape = .rectangle
+    var strength: CGFloat = 50
+    /// Asset pixels per control point when the mark was drawn, so a later
+    /// width change uses the same scale as the original stroke.
+    var widthScale: CGFloat = 1
+    var isBrush: Bool { tool == .pen || (tool == .mosaic && obscureShape == .brush) }
+    var rect: CGRect {
+        let first = points.first ?? .zero, last = points.last ?? first
+        return CGRect(x: min(first.x, last.x), y: min(first.y, last.y), width: abs(first.x-last.x), height: abs(first.y-last.y))
+    }
+}
+
+/// Annotation sizes remembered between captures, in points.
+struct AnnotationDefaults: Equatable {
+    /// Slider ranges: dragging below 0.5 pt is not useful.
+    static let lineWidthRange: ClosedRange<CGFloat> = 0.5...20
+    static let brushSizeRange: ClosedRange<CGFloat> = 2...160
+    static let numberDiameterRange: ClosedRange<CGFloat> = 8...120
+    /// Typed values are not limited to the slider range; one decimal place.
+    static let inputRange: ClosedRange<CGFloat> = 0.1...999
+    static func normalized(_ value: CGFloat) -> CGFloat {
+        min(inputRange.upperBound, max(inputRange.lowerBound, (value * 10).rounded() / 10))
+    }
+    /// Each stroke tool keeps its own width: shapes (rectangle and ellipse),
+    /// pen and arrow. Changing one never changes another.
+    var shapeLineWidth: CGFloat = 5
+    var penLineWidth: CGFloat = 5
+    var arrowLineWidth: CGFloat = 5
+    var brushSize: CGFloat = 28
+    var numberDiameter: CGFloat = 30
+    func lineWidth(forFamily family: Int) -> CGFloat {
+        switch family { case 1: penLineWidth; case 2: arrowLineWidth; default: shapeLineWidth }
+    }
+    mutating func setLineWidth(_ width: CGFloat, forFamily family: Int) {
+        switch family { case 1: penLineWidth = width; case 2: arrowLineWidth = width; default: shapeLineWidth = width }
+    }
+    var clamped: AnnotationDefaults {
+        AnnotationDefaults(shapeLineWidth: Self.normalized(shapeLineWidth), penLineWidth: Self.normalized(penLineWidth),
+                           arrowLineWidth: Self.normalized(arrowLineWidth), brushSize: Self.normalized(brushSize),
+                           numberDiameter: Self.normalized(numberDiameter))
+    }
+}
+
+@MainActor final class ImageDocument: ObservableObject {
+    @Published private(set) var image: CGImage
+    @Published private(set) var marks: [ImageMark] = []
+    @Published private(set) var revision = 0
+    /// Switching tools shows that tool's own stroke width in `lineWidth`.
+    @Published var tool = MarkTool.select { didSet { if tool != oldValue { showWidthOfCurrentTool() } } }
+    @Published var color: NSColor = .systemRed
+    /// The stroke width of the current tool only. Changing it updates that
+    /// tool's remembered width and restyles the most recent mark of the same
+    /// family (shape, pen or arrow), as one undo step per adjustment.
+    @Published var lineWidth: CGFloat = 5 {
+        didSet {
+            guard lineWidth != oldValue, !syncingWidth else { return }
+            if let family = Self.strokeFamily(tool) { strokeWidths.setLineWidth(lineWidth, forFamily: family) }
+            adjustLastStrokeWidth(); onAnnotationDefaultsChange?()
+        }
+    }
+    /// Remembered widths per stroke family; `lineWidth` mirrors the current one.
+    private var strokeWidths = AnnotationDefaults()
+    private var syncingWidth = false
+    private func showWidthOfCurrentTool() {
+        guard let family = Self.strokeFamily(tool) else { return }
+        let width = strokeWidths.lineWidth(forFamily: family)
+        guard width != lineWidth else { return }
+        syncingWidth = true; lineWidth = width; syncingWidth = false
+    }
+    @Published var text = "" // Kept for legacy callers; text is entered on the image.
+    @Published var fontSize: CGFloat = 24
+    @Published var textBold = false
+    /// Changing the size also restyles the most recent number label.
+    @Published var numberDiameter: CGFloat = 30 { didSet { if numberDiameter != oldValue { adjustLastNumberDiameter(); onAnnotationDefaultsChange?() } } }
+    @Published var brushSize: CGFloat = 28 { didSet { if brushSize != oldValue { onAnnotationDefaultsChange?() } } }
+    /// Called when a persisted annotation default changes.
+    var onAnnotationDefaultsChange: (() -> Void)?
+    var annotationDefaults: AnnotationDefaults {
+        var defaults = strokeWidths; defaults.brushSize = brushSize; defaults.numberDiameter = numberDiameter
+        return defaults
+    }
+    /// Applies saved defaults without restyling any existing mark.
+    func applyAnnotationDefaults(_ defaults: AnnotationDefaults) {
+        let notify = onAnnotationDefaultsChange
+        onAnnotationDefaultsChange = nil; suppressLiveAdjust = true
+        defer { suppressLiveAdjust = false; onAnnotationDefaultsChange = notify }
+        strokeWidths = defaults; brushSize = defaults.brushSize; numberDiameter = defaults.numberDiameter
+        if let family = Self.strokeFamily(tool) { syncingWidth = true; lineWidth = defaults.lineWidth(forFamily: family); syncingWidth = false }
+    }
+    private var suppressLiveAdjust = false
+    /// The mark being restyled by one continuous adjustment (a slider drag or
+    /// a typed value); further changes join the same undo step until it ends.
+    private var liveAdjustMarkID: UUID?
+    /// Ends the current adjustment, so the next change is its own undo step.
+    func endLiveAdjustment() { liveAdjustMarkID = nil }
+    /// The latest mark while a size adjustment is restyling it. Views draw it
+    /// separately so a slider drag does not re-render every other annotation.
+    var liveAdjustedMark: ImageMark? {
+        guard let id = liveAdjustMarkID, let last = marks.last, last.id == id else { return nil }
+        return last
+    }
+    static func strokeFamily(_ tool: MarkTool) -> Int? {
+        switch tool { case .rectangle, .ellipse: 0; case .pen: 1; case .arrow: 2; default: nil }
+    }
+    private func restyleLastMark(_ apply: (inout ImageMark) -> Void) {
+        guard let last = marks.last else { return }
+        var updated = last; apply(&updated)
+        guard updated.width != last.width || updated.numberDiameter != last.numberDiameter else { return }
+        if liveAdjustMarkID != last.id { snapshot(); liveAdjustMarkID = last.id }
+        marks[marks.count - 1] = updated
+        changed()
+    }
+    private func adjustLastStrokeWidth() {
+        guard !suppressLiveAdjust, let last = marks.last, let family = Self.strokeFamily(last.tool),
+              family == Self.strokeFamily(tool) else { return }
+        let width = lineWidth * last.widthScale
+        guard abs(width - last.width) > 0.0001 else { return }
+        restyleLastMark { $0.width = width }
+    }
+    private func adjustLastNumberDiameter() {
+        guard !suppressLiveAdjust, let last = marks.last, last.tool == .number, tool == .number else { return }
+        let diameter = numberDiameter * last.widthScale
+        guard abs(diameter - (last.numberDiameter ?? 0)) > 0.0001 else { return }
+        restyleLastMark { $0.numberDiameter = diameter }
+    }
+    @Published var obscureStyle: ObscureStyle = .mosaic
+    @Published var obscureShape: ObscureShape = .brush
+    @Published var obscureStrength: CGFloat = 50
+    var nextNumber: Int { (marks.filter { $0.tool == .number }.compactMap { Int($0.text) }.max() ?? 0) + 1 }
+    func makeMark(at point: CGPoint, pixelScale: CGFloat = 1) -> ImageMark {
+        var mark = ImageMark(tool: tool, points: [point, point], color: color, width: (tool == .mosaic ? brushSize : lineWidth) * pixelScale)
+        mark.widthScale = pixelScale
+        mark.fontSize = fontSize * pixelScale; mark.textBold = textBold
+        if tool == .text { mark.textAutoSize = true }
+        mark.numberDiameter = numberDiameter * pixelScale
+        if tool == .number { mark.text = String(nextNumber) }
+        mark.obscureStyle = obscureStyle; mark.obscureShape = obscureShape; mark.strength = obscureStrength
+        return mark
+    }
+    var onMutation: (() -> Void)?
+    @Published var commitPendingText: (() -> Void)?
+    private var undoStates: [(CGImage, [ImageMark])] = []
+    private var redoStates: [(CGImage, [ImageMark])] = []
+    var canUndo: Bool { !undoStates.isEmpty }
+    var canRedo: Bool { !redoStates.isEmpty }
+    var size: CGSize { CGSize(width: image.width, height: image.height) }
+    init(image: CGImage) { self.image = image }
+    private func snapshot() { liveAdjustMarkID = nil; undoStates.append((image, marks)); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
+    private func changed() { revision += 1; onMutation?() }
+    func append(_ mark: ImageMark) { snapshot(); marks.append(mark); changed() }
+    func replace(_ mark: ImageMark) { guard let index = marks.firstIndex(where: { $0.id == mark.id }) else { return }; snapshot(); marks[index] = mark; changed() }
+    func remove(id: UUID) { guard marks.contains(where: { $0.id == id }) else { return }; snapshot(); marks.removeAll { $0.id == id }; changed() }
+    func clearMarks() { guard !marks.isEmpty else { return }; snapshot(); marks.removeAll(); changed() }
+    func undo() { commitPendingText?(); liveAdjustMarkID = nil; guard let state = undoStates.popLast() else { return }; redoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
+    func redo() { commitPendingText?(); liveAdjustMarkID = nil; guard let state = redoStates.popLast() else { return }; undoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
+    func crop(_ rect: CGRect) {
+        guard let flat = flattened(), let cropped = flat.cropping(to: rect.integral.intersection(CGRect(origin: .zero, size: size))), cropped.width >= 2, cropped.height >= 2 else { return }
+        snapshot(); image = cropped; marks.removeAll(); changed()
+    }
+    @discardableResult func refreshBackground(_ replacement: CGImage) -> Bool {
+        guard replacement.width == image.width, replacement.height == image.height else { return false }
+        image = replacement
+        undoStates = undoStates.map { (replacement, $0.1) }
+        redoStates = redoStates.map { (replacement, $0.1) }
+        changed(); return true
+    }
+    func removeLastMark() { guard !marks.isEmpty else { return }; snapshot(); marks.removeLast(); changed() }
+    func flattened() -> CGImage? { ImageRenderer.render(image: image, marks: marks) }
+}
+
+@MainActor enum ImageRenderer {
+    static func render(image: CGImage, marks: [ImageMark]) -> CGImage? {
+        guard let c = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        c.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        c.translateBy(x: 0, y: CGFloat(image.height)); c.scaleBy(x: 1, y: -1)
+        for mark in marks { draw(mark, in: c, base: image) }
+        return c.makeImage()
+    }
+    static func draw(_ mark: ImageMark, in c: CGContext, base: CGImage) {
+        guard let start = mark.points.first else { return }
+        c.saveGState(); defer { c.restoreGState() }
+        c.setStrokeColor(mark.color.cgColor); c.setFillColor(mark.color.cgColor)
+        c.setLineWidth(mark.width); c.setLineCap(.round); c.setLineJoin(.round)
+        switch mark.tool {
+        case .rectangle: c.stroke(mark.rect)
+        case .ellipse: c.strokeEllipse(in: mark.rect)
+        case .pen:
+            c.beginPath(); c.move(to: start); for p in mark.points.dropFirst() { c.addLine(to: p) }; c.strokePath()
+        case .arrow:
+            guard let end = mark.points.last else { return }
+            let angle = atan2(end.y-start.y, end.x-start.x), head = max(18, mark.width * 4)
+            c.move(to: start); c.addLine(to: end); c.strokePath()
+            c.move(to: CGPoint(x: end.x-head*cos(angle-0.5), y: end.y-head*sin(angle-0.5))); c.addLine(to: end); c.addLine(to: CGPoint(x: end.x-head*cos(angle+0.5), y: end.y-head*sin(angle+0.5))); c.strokePath()
+        case .redact: c.setFillColor(NSColor.black.cgColor); c.fill(mark.rect)
+        case .mosaic: drawObscure(mark, in: c, base: base)
+        case .text:
+            let box = textBounds(mark)
+            c.saveGState()
+            c.translateBy(x:box.midX,y:box.midY); c.rotate(by:mark.textRotation * .pi / 180)
+            c.scaleBy(x:mark.textScale,y:mark.textScale); c.translateBy(x:-box.midX,y:-box.midY)
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: true)
+            (mark.text as NSString).draw(with: box, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: textAttributes(mark))
+            NSGraphicsContext.restoreGraphicsState(); c.restoreGState()
+        case .number:
+            let rect = numberBounds(mark)
+            c.setFillColor(mark.color.cgColor); c.fillEllipse(in: rect)
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: true)
+            var font = NSFont.systemFont(ofSize: (mark.numberDiameter ?? max(26, mark.width*7)) * 0.53, weight: .semibold)
+            let measured = (mark.text as NSString).size(withAttributes: [.font: font])
+            if measured.width > rect.width*0.72 { font = NSFont.systemFont(ofSize: font.pointSize*rect.width*0.72/measured.width, weight: .semibold) }
+            let rgb = mark.color.usingColorSpace(.sRGB) ?? .systemRed
+            let foreground: NSColor = rgb.redComponent*0.2126+rgb.greenComponent*0.7152+rgb.blueComponent*0.0722 > 0.78 ? .black : .white
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: foreground]
+            let size = (mark.text as NSString).size(withAttributes: attributes)
+            (mark.text as NSString).draw(at: CGPoint(x: rect.midX-size.width/2, y: rect.midY-size.height/2), withAttributes: attributes)
+            NSGraphicsContext.restoreGraphicsState()
+        case .select, .crop: break
+        }
+    }
+    static func textAttributes(_ mark: ImageMark) -> [NSAttributedString.Key: Any] {
+        let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byWordWrapping
+        return [.font: NSFont.systemFont(ofSize: mark.fontSize ?? max(18, mark.width * 5), weight: mark.textBold ? .semibold : .regular), .foregroundColor: mark.color, .paragraphStyle: paragraph]
+    }
+    static func textBounds(_ mark: ImageMark) -> CGRect {
+        if mark.textAutoSize {
+            let attributes = textAttributes(mark)
+            let measurementText = mark.text.isEmpty ? " " : mark.text.hasSuffix("\n") ? mark.text+" " : mark.text
+            let measured = (measurementText as NSString).boundingRect(with:CGSize(width:100_000,height:100_000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:attributes)
+            let font = attributes[.font] as! NSFont
+            return CGRect(origin:mark.points.first ?? .zero,size:CGSize(width:max(28,ceil(measured.width)+4),height:max(ceil(font.ascender-font.descender+font.leading)+4,ceil(measured.height)+4)))
+        }
+        let wrapWidth = max(1, mark.textBoxWidth ?? 10_000)
+        let size = (mark.text as NSString).boundingRect(with: CGSize(width: wrapWidth, height: 100_000), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: textAttributes(mark)).size
+        // Drawing into the measured glyph width can reflow the final word.
+        // Keep the actual editable box width for both measurement and export.
+        let width = mark.textBoxWidth.map { max(1, $0) } ?? max(1, ceil(size.width))
+        let height = max(1, ceil(size.height), mark.textBoxHeight ?? 0)
+        return CGRect(origin: mark.points.first ?? .zero, size: CGSize(width: width, height: height))
+    }
+    static func textGeometry(_ mark:ImageMark) -> TextTransformGeometry {
+        TextTransformGeometry(box:textBounds(mark),scale:mark.textScale,angle:mark.textRotation)
+    }
+    static func textVisualBounds(_ mark:ImageMark) -> CGRect { textGeometry(mark).visualBounds }
+    static func textHitTest(_ mark:ImageMark,point:CGPoint,tolerance:CGFloat = 0) -> Bool {
+        let geometry = textGeometry(mark)
+        return geometry.box.insetBy(dx:-tolerance/max(0.01,geometry.scale),dy:-tolerance/max(0.01,geometry.scale)).contains(geometry.inverse(point))
+    }
+    static func numberBounds(_ mark: ImageMark) -> CGRect {
+        let diameter = mark.numberDiameter ?? max(26, mark.width * 7)
+        let size = numberBadgeWidth(diameter: diameter, digitCount: mark.text.count)
+        let origin = mark.points.first ?? .zero
+        return CGRect(x: origin.x-size/2, y: origin.y-size/2, width: size, height: size)
+    }
+    static func numberBadgeWidth(diameter: CGFloat, digitCount: Int) -> CGFloat {
+        max(diameter, diameter * (0.40 * CGFloat(max(1, digitCount)) + 0.35))
+    }
+    static func paintedBounds(_ mark: ImageMark) -> CGRect {
+        switch mark.tool {
+        case .text: return textVisualBounds(mark).insetBy(dx: -2, dy: -2)
+        case .number: return numberBounds(mark).insetBy(dx: -2, dy: -2)
+        case .mosaic: return obscurePath(mark)?.boundingBoxOfPath ?? .null
+        default:
+            guard let first = mark.points.first else { return .null }
+            let extent = mark.points.reduce(CGRect(origin: first, size: .zero)) {
+                $0.union(CGRect(origin: $1, size: .zero))
+            }
+            let reach = mark.tool == .arrow ? max(18, mark.width * 4) + 4 : mark.width / 2 + 2
+            return extent.insetBy(dx: -reach, dy: -reach)
+        }
+    }
+
+    static func obscurePath(_ mark: ImageMark) -> CGPath? {
+        let path = CGMutablePath()
+        if mark.obscureShape == .brush {
+            guard let first = mark.points.first else { return nil }
+            if mark.points.allSatisfy({ $0 == first }) {
+                path.addEllipse(in: CGRect(x: first.x-mark.width/2, y: first.y-mark.width/2, width: mark.width, height: mark.width))
+            } else {
+                let stroke = CGMutablePath(); stroke.move(to: first)
+                for point in mark.points.dropFirst() { stroke.addLine(to: point) }
+                return stroke.copy(strokingWithWidth: mark.width, lineCap: .round, lineJoin: .round, miterLimit: 2)
+            }
+        } else { path.addRect(mark.rect) }
+        return path
+    }
+
+    private static let ciContext = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
+    private static func drawObscure(_ mark: ImageMark, in c: CGContext, base: CGImage) {
+        guard let path = obscurePath(mark) else { return }
+        let imageBounds = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+        let area = path.boundingBoxOfPath.integral.intersection(imageBounds)
+        guard !area.isEmpty else { return }
+        c.addPath(path); c.clip()
+        if mark.obscureStyle == .solid { c.setFillColor(mark.color.cgColor); c.fill(area); return }
+        // Read the already composed image, never the original underneath earlier masks.
+        // Only process the affected bounding rectangle rather than a full-screen blur.
+        guard let composed = c.makeImage(), let piece = composed.cropping(to: area) else { return }
+        let strength = min(100, max(1, mark.strength))
+        var processed: CGImage?
+        if mark.obscureStyle == .blur {
+            let input = CIImage(cgImage: piece)
+            let blurred = input.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 1 + strength * 0.30]).cropped(to: input.extent)
+            processed = ciContext.createCGImage(blurred, from: input.extent)
+        } else {
+            let cell = 3 + strength * 0.45
+            if let tiny = CGContext(data: nil, width: max(1, Int(area.width/cell)), height: max(1, Int(area.height/cell)), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                tiny.interpolationQuality = .medium; tiny.draw(piece, in: CGRect(x: 0, y: 0, width: tiny.width, height: tiny.height)); processed = tiny.makeImage()
+            }
+            c.interpolationQuality = .none
+        }
+        if let processed { c.translateBy(x: area.minX, y: area.maxY); c.scaleBy(x: 1, y: -1); c.draw(processed, in: CGRect(origin: .zero, size: area.size)) }
+    }
+
+}
+
+struct ImageCanvas: NSViewRepresentable {
+    @ObservedObject var document: ImageDocument
+    func makeNSView(context: Context) -> CanvasView { CanvasView(document: document) }
+    func updateNSView(_ view: CanvasView, context: Context) { view.document = document; view.needsDisplay = true }
+}
+
+import SwiftUI
+
+@MainActor final class CanvasView: NSView {
+    var document: ImageDocument { didSet { if oldValue !== document { textEditor.commit(); connectDocument() } } }
+    private var current: ImageMark?
+    private var toolCursor = AnnotationCursor()
+    private var imageRect: CGRect = .zero
+    private var observation: AnyCancellable?
+    private var tracking: NSTrackingArea?
+    private lazy var textEditor = AnnotationTextEditor(host: self, document: document)
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    init(document: ImageDocument) { self.document = document; super.init(frame: .zero); connectDocument() }
+    required init?(coder: NSCoder) { nil }
+    private func connectDocument() {
+        toolCursor = AnnotationCursor()
+        textEditor = AnnotationTextEditor(host: self, document: document)
+        textEditor.onChange = { [weak self] in self?.needsDisplay = true }
+        observation = document.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.document.tool != .text { self.textEditor.commit() }
+                self.needsDisplay = true; self.window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+    override func updateTrackingAreas() {
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.activeInKeyWindow,.mouseMoved,.mouseEnteredAndExited,.inVisibleRect], owner: self)
+        addTrackingArea(area); tracking = area; super.updateTrackingAreas()
+    }
+    override func resetCursorRects() {
+        if !imageRect.isEmpty { addCursorRect(imageRect, cursor: toolCursor.cursor(document: document, pending: current)) }
+    }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) { toolCursor.moved(to: convert(event.locationInWindow, from: nil)) }
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        toolCursor.moved(to: point)
+        if imageRect.contains(point), !textEditor.isEditing { toolCursor.cursor(document: document, pending: current).set() }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill(); bounds.fill()
+        let factor = min((bounds.width-40)/document.size.width, (bounds.height-150)/document.size.height, 1)
+        let size = CGSize(width: document.size.width * max(0.01, factor), height: document.size.height * max(0.01, factor))
+        imageRect = CGRect(x: (bounds.width-size.width)/2, y: (bounds.height-100-size.height)/2, width: size.width, height: size.height)
+        var marks = document.marks.filter { $0.id != textEditor.editingMarkID }
+        if let current, current.tool != .crop { marks.append(current) }
+        if let flat = ImageRenderer.render(image: document.image, marks: marks) {
+            NSImage(cgImage: flat, size: document.size).draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        if let current, current.tool == .crop {
+            let scale = imageRect.width / document.size.width
+            let r = CGRect(x: imageRect.minX+current.rect.minX*scale, y: imageRect.minY+current.rect.minY*scale, width: current.rect.width*scale, height: current.rect.height*scale)
+            NSColor.controlAccentColor.setStroke(); let path = NSBezierPath(rect: r); path.lineWidth = 2; path.stroke()
+        }
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" { if event.modifierFlags.contains(.shift) { document.redo() } else { document.undo() }; needsDisplay = true; return }
+        super.keyDown(with:event)
+    }
+    @objc func undo(_ sender: Any?) { textEditor.commit(); document.undo(); needsDisplay = true }
+    @objc func redo(_ sender: Any?) { textEditor.commit(); document.redo(); needsDisplay = true }
+    private func point(_ event: NSEvent) -> CGPoint {
+        let p = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: min(document.size.width, max(0, (p.x-imageRect.minX)*document.size.width/imageRect.width)), y: min(document.size.height, max(0, (p.y-imageRect.minY)*document.size.height/imageRect.height)))
+    }
+    override func mouseDown(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        textEditor.commit()
+        guard document.tool != .select, imageRect.contains(location) else { return }
+        window?.makeFirstResponder(self)
+        if document.tool == .text {
+            textEditor.begin(at: location, pixelScale: document.size.width/imageRect.width, allowedRect: imageRect, imageOrigin: imageRect.origin); return
+        }
+        current = document.makeMark(at: point(event), pixelScale: document.size.width/imageRect.width)
+        if current?.tool == .number {
+            toolCursor.cursor(document: document, pending: current).set()
+            window?.invalidateCursorRects(for: self)
+        }
+        needsDisplay = true
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard current != nil else { return }
+        if current!.isBrush { current?.points.append(point(event)) } else { current?.points[1] = point(event) }
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard var mark = current else { return }; current = nil
+        let location = convert(event.locationInWindow, from: nil)
+        toolCursor.didPlace(mark, at: location)
+        if !mark.isBrush { mark.points[1] = point(event) }
+        if mark.tool == .crop { document.crop(mark.rect) }
+        else if mark.tool == .number || mark.tool == .mosaic || (mark.tool == .pen && mark.points.count > 2) || mark.rect.width > 1 || mark.rect.height > 1 { document.append(mark) }
+        if mark.tool == .number, imageRect.contains(location) { toolCursor.cursor(document: document, pending: nil).set() }
+        window?.invalidateCursorRects(for: self); needsDisplay = true
+    }
+}

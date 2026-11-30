@@ -1,0 +1,563 @@
+import AppKit
+
+/// Every model service request is intercepted by URLProtocol. The checks use
+/// generated images for system OCR and never read the user's keychain.
+@MainActor enum LocalModelCatalogChecks {
+    static func run(directory: URL) async throws -> [String: Any] {
+        CatalogFixtureProtocol.reset()
+        defer { CatalogFixtureProtocol.reset() }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CatalogFixtureProtocol.self]
+        let client = EngineClient(configuration: configuration)
+        let config = EngineConfig(mode: .localService)
+        let initial = Task { try await client.models(config: config, localOnly: true, credential: "fixture-key") }
+        try await wait { CatalogFixtureProtocol.count == 1 }
+        let request = CatalogFixtureProtocol.request(at: 0)
+        try require(request?.url?.path == "/v1/models" && request?.httpMethod == "GET", "模型目录请求地址或方法错误")
+        try require(request?.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key", "模型目录遗漏配置凭据")
+        CatalogFixtureProtocol.respond(at: 0, json: "{\"data\":[{\"id\":\" model-b \"},{\"id\":\"model-a\"},{\"id\":\"model-a\"},{\"id\":\" \"},{\"object\":\"other\"}]}")
+        let identifiers = try await initial.value
+        try require(identifiers == ["model-a", "model-b"], "模型 ID 未去重或清理空白")
+
+        let unauthorized = Task { try await client.models(config: config, localOnly: true, credential: "fixture-secret") }
+        try await wait { CatalogFixtureProtocol.count == 2 }
+        CatalogFixtureProtocol.respond(at: 1, status: 401, json: "{}")
+        let authMessage = await failureMessage(unauthorized)
+        try require(authMessage.contains("HTTP 401") && authMessage.contains("凭据") && !authMessage.contains("fixture-secret"), "认证错误信息缺失或泄漏凭据")
+
+        let malformed = Task { try await client.models(config: config, localOnly: true, credential: "") }
+        try await wait { CatalogFixtureProtocol.count == 3 }
+        CatalogFixtureProtocol.respond(at: 2, json: "not JSON")
+        try require(await failureMessage(malformed) == "服务响应过大或不是有效 JSON。", "无效响应未给出中文说明")
+
+        let redirected = Task { try await client.models(config: config, localOnly: true, credential: "") }
+        try await wait { CatalogFixtureProtocol.count == 4 }
+        CatalogFixtureProtocol.respond(at: 3, status: 302, json: "{}", headers: ["Location": "https://example.invalid/models"])
+        try require(await failureMessage(redirected).contains("已阻止服务重定向"), "重定向响应被当作模型目录")
+        try require(CatalogFixtureProtocol.count == 4, "模型目录额外访问了重定向地址")
+
+        let remote = EngineConfig(mode: .remoteAPI, baseURL: "https://example.invalid/v1", model: "fixture-model")
+        for localOnly in [true, false] {
+            let request = Task { try await client.models(config: remote, localOnly: localOnly, credential: "fixture-secret") }
+            try require(await failureMessage(request) == EngineMode.remoteUnavailableMessage, "已停用的远端 API 仍可读取模型")
+        }
+        var invalidLocal = config; invalidLocal.baseURL = "https://example.invalid/v1"
+        do { _ = try await client.models(config: invalidLocal, localOnly: true, credential: ""); throw failure("仅本机处理允许了非回环地址") }
+        catch { try require(error.localizedDescription.contains("只允许回环地址"), "仅本机处理未保留回环限制") }
+        try require(CatalogFixtureProtocol.count == 4, "被禁止的地址仍发出了请求")
+
+        let model = AppModel(storeDirectory: directory.appendingPathComponent("model-catalog-database"), client: client, modelCredential: { _ in "" })
+        model.settings.ocr = EngineConfig(mode: .localService, baseURL: "http://127.0.0.1:1234/ocr/v1")
+        model.settings.translation.baseURL = "http://127.0.0.1:1234/translation/v1"
+        model.settings.translation.model = "saved-translation"
+        model.isBusy = true; model.status = "正在识别…"
+        model.loadModels(for: "translation"); model.loadModels(for: "ocr")
+        try await wait { CatalogFixtureProtocol.count == 6 }
+        guard let translationRequest = CatalogFixtureProtocol.index(path: "/translation/v1/models", from: 4),
+              let ocrRequest = CatalogFixtureProtocol.index(path: "/ocr/v1/models", from: 4) else { throw failure("独立模型请求未发出") }
+        CatalogFixtureProtocol.respond(at: translationRequest, json: "{\"data\":[{\"id\":\"translation-a\"}]}")
+        try await wait { !model.modelLoading.contains("translation") }
+        try require(model.modelLoading.contains("ocr") && model.isBusy && model.status == "正在识别…", "读取模型影响了 OCR 任务或另一个目录请求")
+        CatalogFixtureProtocol.respond(at: ocrRequest, json: "{\"data\":[{\"id\":\"text-only-model\"}]}")
+        try await wait { model.modelLoading.isEmpty }
+        try require(model.settings.ocr.model.isEmpty && model.settings.translation.model == "saved-translation", "读取目录擅自覆盖已选模型或为 OCR 选中未知能力模型")
+
+        let ocrStatus = model.probeStatus["ocr"]
+        model.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == 7 }
+        CatalogFixtureProtocol.fail(at: 6, code: .cannotConnectToHost)
+        try await wait { model.modelLoading.isEmpty }
+        let connectionMessage = model.probeStatus["translation"] ?? ""
+        try require(connectionMessage.contains("无法连接本地模型服务") && connectionMessage.contains("LM Studio") && connectionMessage.contains("1234/v1"), "连接失败没有中文启动指引")
+        try require(model.modelLists["translation"] == ["translation-a"] && model.settings.translation.model == "saved-translation", "连接失败清空了已有目录或所选模型")
+        try require(model.probeStatus["ocr"] == ocrStatus, "翻译服务错误覆盖了 OCR 连接状态")
+
+        // Address changes invalidate the old request immediately. A replacement
+        // request can finish first without the canceled completion overwriting it.
+        model.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == 8 }
+        model.settings.translation.baseURL = "http://127.0.0.1:1234/new/v1"
+        model.settings.translation.model = "new-picked-model"
+        try require(!model.modelLoading.contains("translation"), "地址改变未取消旧目录请求")
+        model.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == 9 }
+        CatalogFixtureProtocol.respond(at: 8, json: "{\"data\":[{\"id\":\"new-model\"}]}")
+        try await wait { model.modelLoading.isEmpty }
+        CatalogFixtureProtocol.respond(at: 7, json: "{\"data\":[{\"id\":\"stale-model\"}]}")
+        try await Task.sleep(for: .milliseconds(20))
+        try require(model.modelLists["translation"] == ["new-model"] && model.settings.translation.model == "new-picked-model", "过期请求覆盖了新目录或模型选择")
+        model.settings.translation.baseURL = "http://127.0.0.1:1234/translation/v1"
+        try require(model.modelLists["translation"] == ["translation-a"], "切回服务地址没有恢复对应缓存")
+
+        model.loadModels(for: "ocr")
+        try await wait { CatalogFixtureProtocol.count == 10 }
+        model.settings.ocr.mode = .systemOCR
+        CatalogFixtureProtocol.respond(at: 9, json: "{\"data\":[{\"id\":\"stale-ocr\"}]}")
+        try require(!model.modelLoading.contains("ocr") && model.modelLists["ocr"] == [] && model.settings.ocr.model.isEmpty, "切换系统 OCR 后旧目录仍改变状态")
+
+        model.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == 11 }
+        model.cancelModelLoading(for: "translation")
+        CatalogFixtureProtocol.fail(at: 10, code: .timedOut)
+        try await Task.sleep(for: .milliseconds(20))
+        try require(model.probeStatus["translation"] == "已取消读取模型列表" && model.modelLists["translation"] == ["translation-a"], "取消后旧错误覆盖了状态或目录")
+
+        model.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == 12 }
+        model.settings.localOnly = false
+        CatalogFixtureProtocol.respond(at: 11, json: "{\"data\":[{\"id\":\"stale-policy-model\"}]}")
+        try require(model.modelLoading.isEmpty && model.probeStatus["translation"] == nil, "处理范围改变未让旧请求失效")
+        try require(model.isBusy && model.status == "正在识别…", "模型读取结束清除了当前 OCR 或翻译任务")
+
+        let image = try inferenceFixture()
+        var inferenceConfig = config; inferenceConfig.model = "fixture-model"
+        // Exercise the production request routes, not only the catalog wrapper:
+        // chat-based translation and image OCR must localize the same failures.
+        for operation in ["catalog", "translation", "ocr"] {
+            for code in [URLError.Code.cannotConnectToHost, .timedOut, .cancelled] {
+                let index = CatalogFixtureProtocol.count
+                let request = Task<String, Error> {
+                    switch operation {
+                    case "catalog": return try await client.models(config: inferenceConfig, localOnly: true, credential: "").joined(separator: ",")
+                    case "translation": return try await client.translate("hello", source: "en", target: "zh-Hans", config: inferenceConfig, credential: "", localOnly: true)
+                    default: return try await client.recognize(image, config: inferenceConfig, credential: "", localOnly: true)
+                    }
+                }
+                try await wait { CatalogFixtureProtocol.count == index + 1 }
+                CatalogFixtureProtocol.fail(at: index, code: code)
+                do { _ = try await request.value; throw failure("\(operation) 网络失败被当作成功") }
+                catch is CancellationError {
+                    try require(code == .cancelled, "\(operation) 非取消错误被当作取消")
+                } catch {
+                    try require(code != .cancelled, "\(operation) 取消未转为 CancellationError")
+                    let message = error.localizedDescription
+                    try require(message.contains("LM Studio") && message.contains("1234/v1") &&
+                                (code == .timedOut ? message.contains("超时") : message.contains("无法连接本地模型服务")),
+                                "\(operation) 没有本地服务网络错误中文指引：\(message)")
+                }
+            }
+        }
+
+        let remoteIndex = CatalogFixtureProtocol.count
+        let remoteTranslation = Task { try await client.translate("hello", source: "en", target: "zh-Hans", config: remote, credential: "", localOnly: false) }
+        let remoteOCR = Task { try await client.recognize(image, config: remote, credential: "", localOnly: false) }
+        try require(await failureMessage(remoteTranslation) == EngineMode.remoteUnavailableMessage, "已停用的远端 API 仍可翻译")
+        try require(await failureMessage(remoteOCR) == EngineMode.remoteUnavailableMessage, "已停用的远端 API 仍可识别文字")
+        try require(CatalogFixtureProtocol.count == remoteIndex, "旧版远端 API 配置仍发出了请求")
+
+        let legacyDirectory = directory.appendingPathComponent("legacy-remote-database")
+        var legacySettings = UserSettings()
+        legacySettings.ocr = remote
+        legacySettings.translation = remote
+        legacySettings.localOnly = false
+        try SettingsStore(directory: legacyDirectory).save(legacySettings)
+        let legacyModel = AppModel(storeDirectory: legacyDirectory, client: client,
+                                   modelCredential: { _ in throw failure("已停用的远端配置尝试读取密钥") })
+        try require(legacyModel.settings.ocr == remote && legacyModel.settings.translation == remote
+                    && !legacyModel.translationReady, "旧版远端设置无法读取或仍可翻译")
+        legacyModel.document = ImageDocument(image: image)
+        legacyModel.recognize()
+        try require(!legacyModel.isBusy && legacyModel.error == EngineMode.remoteUnavailableMessage, "旧版远端 OCR 未提示切换引擎")
+        legacyModel.loadModels(for: "translation")
+        try require(legacyModel.modelLoading.isEmpty && legacyModel.probeStatus["translation"] == EngineMode.remoteUnavailableMessage,
+                    "旧版远端设置仍尝试读取模型")
+
+        let retryModel = AppModel(storeDirectory: directory.appendingPathComponent("inference-retry-database"),
+                                  client: client, modelCredential: { _ in "" })
+        retryModel.settings.translation = inferenceConfig
+        retryModel.settings.ocr = inferenceConfig
+        let rejectedError = "保留未受理任务的旧提示"
+        let rejectedStart = CatalogFixtureProtocol.count
+        retryModel.error = rejectedError; retryModel.sourceText = " \n "
+        retryModel.translate()
+        try require(retryModel.error == rejectedError && !retryModel.isBusy,
+                    "空原文拒绝翻译时清除了旧提示")
+        retryModel.sourceText = "hello"; retryModel.isBusy = true
+        retryModel.translate()
+        try require(retryModel.error == rejectedError, "忙碌拒绝翻译时清除了旧提示")
+        retryModel.document = ImageDocument(image: image)
+        retryModel.recognize()
+        try require(retryModel.error == rejectedError && CatalogFixtureProtocol.count == rejectedStart,
+                    "忙碌拒绝识别时清除了旧提示或仍发起了请求")
+        retryModel.isBusy = false
+
+        for operation in ["translation", "ocr"] {
+            retryModel.error = "Could not connect to the server."
+            let failedIndex = CatalogFixtureProtocol.count
+            if operation == "translation" { retryModel.translate() } else { retryModel.recognize() }
+            try require(retryModel.isBusy && retryModel.error == nil, "\(operation) 受理新任务时未清除旧横幅")
+            try await wait { CatalogFixtureProtocol.count == failedIndex + 1 }
+            CatalogFixtureProtocol.fail(at: failedIndex, code: .cannotConnectToHost)
+            try await wait { !retryModel.isBusy }
+            try require(retryModel.error?.contains("无法连接本地模型服务") == true,
+                        "\(operation) 推理失败未显示中文连接错误")
+
+            let successIndex = CatalogFixtureProtocol.count
+            if operation == "translation" { retryModel.translate() } else { retryModel.recognize() }
+            try require(retryModel.isBusy && retryModel.error == nil, "\(operation) 重试时仍保留旧错误横幅")
+            try await wait { CatalogFixtureProtocol.count == successIndex + 1 }
+            CatalogFixtureProtocol.respond(at: successIndex, json: "{\"choices\":[{\"message\":{\"content\":\"fixture recovered\"},\"finish_reason\":\"stop\"}]}")
+            try await wait { !retryModel.isBusy }
+            let result = operation == "translation" ? retryModel.translatedText : retryModel.sourceText
+            try require(result == "fixture recovered" && retryModel.error == nil,
+                        "\(operation) 重试成功后结果缺失或旧错误横幅仍在")
+        }
+
+        // Loopback session must bypass system HTTP/SOCKS proxies, surface JSON error details,
+        // and clear a stale top-level error banner once loadModels succeeds.
+        try require(await client.loopbackBypassesSystemProxy, "回环客户端未关闭系统代理")
+        let errorDetailIndex = CatalogFixtureProtocol.count
+        let errorDetailRequest = Task { try await client.translate("hello", source: "en", target: "zh-Hans", config: inferenceConfig, credential: "", localOnly: true) }
+        try await wait { CatalogFixtureProtocol.count == errorDetailIndex + 1 }
+        CatalogFixtureProtocol.respond(at: errorDetailIndex, status: 400, json: "{\"error\":{\"message\":\"This model does not support images\"}}")
+        let detailMessage = await failureMessage(errorDetailRequest)
+        try require(detailMessage.contains("HTTP 400") && detailMessage.contains("This model does not support images"),
+                    "HTTP 错误未透出服务端错误摘要：\(detailMessage)")
+
+        retryModel.error = "无法连接本地模型服务。"
+        let reloadIndex = CatalogFixtureProtocol.count
+        retryModel.loadModels(for: "translation")
+        try await wait { CatalogFixtureProtocol.count == reloadIndex + 1 }
+        CatalogFixtureProtocol.respond(at: reloadIndex, json: "{\"data\":[{\"id\":\"hy-mt2-1.8b\"}]}")
+        try await wait { retryModel.modelLoading.isEmpty }
+        try require(retryModel.error == nil, "读取模型成功后未清除旧错误横幅")
+
+        try await verifyFieldTranslation(model: retryModel, client: client, config: inferenceConfig)
+        let targetModel = AppModel(storeDirectory: directory.appendingPathComponent("automatic-target-database"),
+                                   client: client, modelCredential: { _ in "" })
+        targetModel.settings.translation = inferenceConfig
+        targetModel.settings.ocr = inferenceConfig
+        try await verifyAutomaticTarget(model: targetModel, image: image)
+        try await verifyOCRFilePaths(model: targetModel, client: client)
+        try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
+
+        return ["requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
+                "localOnlyAndRedirectPolicy": "passed", "independentOCRAndTranslationCatalogs": "passed", "failureRetainsCatalogAndSelection": "passed",
+                "noAutomaticOCRModelSelection": "passed", "addressModeAndPolicyChangesInvalidateRequests": "passed", "explicitCancellation": "passed",
+                "catalogRestoredPerConnection": "passed", "inferenceTaskStateUntouched": "passed",
+                "catalogTranslationOCRConnectionAndTimeoutMessages": "passed", "cancelledNetworkRequestsUseCancellationError": "passed",
+                "legacyRemoteModeDisabledBeforeRequests": "passed", "inferenceRetryClearsOldErrorBeforeAndAfterSuccess": "passed",
+                "loopbackBypassesSystemProxy": "passed", "httpErrorDetailSurfaced": "passed", "catalogSuccessClearsStaleError": "passed",
+                "rejectedEmptyOrBusyInferencePreservesExistingError": "passed",
+                "fieldNamesTranslateWithoutChangingSourceOrEmbeddedCode": "passed",
+                "automaticTargetManualOverrideAndOCR": "passed",
+                "ocrFilePathCorrectionRequiresPixelEvidence": "passed",
+                "fileNameTranslationAndVocabularyRetry": "passed",
+                "embeddedFilePathsSurvivePageTranslation": "passed",
+                "source": "URLProtocol fixtures and system OCR on generated pixels. No network, keychain access or external model inference."]
+    }
+
+    private static func verifyOCRFilePaths(model: AppModel, client: EngineClient) async throws {
+        model.sourceLanguage = "auto"
+        model.targetLanguage = "auto"
+        let stem = "Sources/Inktray/AppModel"
+        let misread = stem + ".swiftt"
+        for suffix in ["swift", "swiftt"] {
+            let visiblePath = "\(stem).\(suffix)"
+            let image = try filePathFixture(lines: [visiblePath])
+            let index = CatalogFixtureProtocol.count
+            let capture = Task { try await model.translateImageInPlace(image) }
+            defer { capture.cancel() }
+            try await wait { CatalogFixtureProtocol.count > index }
+            respondWithText(misread, at: index)
+            try await wait { CatalogFixtureProtocol.count > index + 1 }
+            try require(try chatMessage(at: index + 1, role: "user") == "App Model", "截图文件路径没有按文件名查词")
+            respondWithText("应用模型", at: index + 1)
+            let overlay = try await capture.value
+            try require(overlay.sourceText == visiblePath && overlay.translatedText == "应用模型（.\(suffix)）",
+                        "截图翻译的路径后缀与图中不符：\(overlay.sourceText)，\(overlay.translatedText)")
+        }
+
+        let corrected = stem + ".swift"
+        let image = try filePathFixture(lines: ["File to review:", corrected, "Keep this spacing."])
+        let config = model.settings.ocr
+        let index = CatalogFixtureProtocol.count
+        let scan = Task { try await client.recognize(image, config: config, credential: "", localOnly: true) }
+        defer { scan.cancel() }
+        try await wait { CatalogFixtureProtocol.count > index }
+        CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"File to review:\n  \#(misread)\n\n\tKeep this spacing."},"finish_reason":"stop"}]}"#)
+        try require(try await scan.value == "File to review:\n  \(corrected)\n\n\tKeep this spacing.",
+                    "核对截图中的文件路径时未保留原 OCR 的分行和空格")
+    }
+
+    private static func verifyFileNamesAndVocabulary(model: AppModel, image: CGImage) async throws {
+        model.sourceLanguage = "auto"
+        model.targetLanguage = "auto"
+        func start(_ source: String) async throws -> Int {
+            let index = CatalogFixtureProtocol.count
+            model.sourceText = source
+            model.translate()
+            try await wait { CatalogFixtureProtocol.count > index || !model.isBusy }
+            return index
+        }
+
+        let path = "Sources/Inktray/Engines.swiftt"
+        let result = "引擎（.swiftt）"
+        let pathIndex = try await start(path)
+        try require(try chatMessage(at: pathIndex, role: "user") == "Engines", "单独文件路径应只翻译文件名")
+        respondWithText("引擎", at: pathIndex)
+        try await wait { !model.isBusy }
+        try require(model.sourceText == path && model.translatedText == result, "文件名译文或扩展名不符")
+
+        let ocrIndex = CatalogFixtureProtocol.count
+        let capture = Task { try await model.translateImageInPlace(image) }
+        defer { capture.cancel() }
+        try await wait { CatalogFixtureProtocol.count > ocrIndex }
+        respondWithText(path, at: ocrIndex)
+        try await wait { CatalogFixtureProtocol.count > ocrIndex + 1 }
+        try require(try chatMessage(at: ocrIndex + 1, role: "user") == "Engines", "截图翻译没有提取文件名")
+        respondWithText("引擎", at: ocrIndex + 1)
+        let overlay = try await capture.value
+        try require(overlay.sourceText == path && overlay.translatedText == result, "截图译文没有保留扩展名或原文")
+
+        for protected in ["https://example.test/\(path)", "`\(path)`"] {
+            let index = try await start(protected)
+            try require(CatalogFixtureProtocol.count == index && model.translatedText == protected, "网址或显式代码路径未原样保留")
+        }
+
+        let word = "Orchestrator"
+        let wordIndex = try await start(word)
+        let first = try chatMessages(at: wordIndex)
+        try require(first.first(where: { $0["role"] == "user" })?["content"] == word, "单词原文已被改写")
+        respondWithText(word, at: wordIndex)
+        try await wait { CatalogFixtureProtocol.count > wordIndex + 1 || !model.isBusy }
+        let retry = try chatMessages(at: wordIndex + 1)
+        try require(retry.first(where: { $0["role"] == "user" })?["content"] == word &&
+                    retry.first(where: { $0["role"] == "system" })?["content"]?.localizedCaseInsensitiveContains("dictionary") == true && retry != first,
+                    "单词原样返回后未使用词典提示重新翻译")
+        respondWithText("编排器", at: wordIndex + 1)
+        try await wait { !model.isBusy }
+        try require(CatalogFixtureProtocol.count == wordIndex + 2 && model.sourceText == word && model.translatedText == "编排器", "单词重试结果未正确显示")
+
+        model.settings.translation.instruction = "Preserve the user text exactly."
+        let customIndex = try await start(word)
+        respondWithText(word, at: customIndex)
+        try await wait { CatalogFixtureProtocol.count > customIndex + 1 || !model.isBusy }
+        try require(CatalogFixtureProtocol.count == customIndex + 1 && model.translatedText == word, "自定义提示不应触发词典式重试")
+
+        let embeddedPath = "Sources/Inktray/AppModel.swift"
+        let page = "Translation settings\n\(embeddedPath)\nApply changes."
+        for instruction in ["", "Keep the directory path exact."] {
+            model.settings.translation.instruction = instruction
+            let requestPath = instruction.isEmpty ? "[[1]]" : embeddedPath
+            let index = try await start(page)
+            let messages = try chatMessages(at: index)
+            let payload = messages.first(where: { $0["role"] == "user" })?["content"]
+            try require(payload == "Translation settings\n\(requestPath)\nApply changes.",
+                        "整页翻译未按当前指令处理文件路径")
+            if !instruction.isEmpty {
+                let prompt = messages.first(where: { $0["role"] == "system" })?["content"]
+                try require(prompt == instruction + " Translation domain: \(model.translationDomain).", "自定义翻译提示被修改")
+            }
+            CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"翻译设置\n\#(requestPath)\n应用更改。"},"finish_reason":"stop"}]}"#)
+            try await wait { !model.isBusy }
+            try require(model.error == nil && model.sourceText == page && model.translatedText == "翻译设置\n\(embeddedPath)\n应用更改。",
+                        "整页翻译未保留路径或换行")
+        }
+    }
+
+    private static func verifyAutomaticTarget(model: AppModel, image: CGImage) async throws {
+        func requireTarget(_ target: String, at index: Int, sourceHint: String? = nil) throws {
+            let prompt = try chatMessage(at: index, role: "system")
+            try require(prompt.contains("into \(EngineClient.languageDisplayName(target))."), "翻译请求没有使用目标语种 \(target)")
+            if let sourceHint { try require(prompt.contains(sourceHint), "未将识别出的源语言告知引擎：\(sourceHint)") }
+        }
+        func translate(_ input: String, to target: String, result: String, sourceHint: String? = nil) async throws {
+            model.sourceText = input
+            try require(model.effectiveTargetLanguage == target, "原文处理后目标语种不符：\(input)")
+            let index = CatalogFixtureProtocol.count
+            model.translate()
+            try await wait { CatalogFixtureProtocol.count > index || !model.isBusy }
+            try requireTarget(target, at: index, sourceHint: sourceHint)
+            respondWithText(result, at: index)
+            try await wait { !model.isBusy }
+            try require(model.error == nil && model.translatedText == result, "自动或手动目标语种的翻译结果未显示")
+        }
+
+        let simplified = "这是中文说明 productId"
+        let traditional = "這是繁體中文翻譯測試，請保留原來的格式。"
+        let english = "Look up the product ID in the catalog before saving the order."
+        try require(model.targetLanguage == "auto", "新的翻译会话应默认自动选择目标语种")
+        try await translate("翻译", to: "en", result: "Translation")
+        try await translate("产品ID", to: "en", result: "Product ID")
+        try await translate(simplified, to: "en", result: "Chinese instructions for productId")
+        try await translate(traditional, to: "en", result: "Keep the original format in this translation test.")
+        try await translate("翻訳", to: "zh-Hans", result: "翻译")
+        try await translate("Bonjour", to: "zh-Hans", result: "你好", sourceHint: "French")
+        try await translate("productId", to: "zh-Hans", result: "产品编号")
+        try require(model.targetLanguage == "auto", "输入变化覆盖了自动模式")
+
+        model.targetLanguage = "ja"
+        try await translate(simplified, to: "ja", result: "製品番号の説明")
+        try await translate(english, to: "ja", result: "製品番号を確認してください。")
+        try require(model.targetLanguage == "ja", "替换原文覆盖了手动目标语种")
+        model.targetLanguage = "auto"
+        try await translate(english, to: "zh-Hans", result: "保存订单前请核对产品编号。")
+
+        let stale = CatalogFixtureProtocol.count
+        model.translate()
+        try await wait { CatalogFixtureProtocol.count > stale }
+        model.targetLanguage = "de"
+        respondWithText("过期的中文译文", at: stale)
+        try await wait { !model.isBusy }
+        try require(model.translatedText.isEmpty, "目标改变后旧译文仍显示")
+
+        model.targetLanguage = "auto"
+        let ocrIndex = CatalogFixtureProtocol.count
+        let capture = Task { try await model.translateImageInPlace(image) }
+        defer { capture.cancel() }
+        try await wait { CatalogFixtureProtocol.count > ocrIndex }
+        respondWithText(traditional, at: ocrIndex)
+        try await wait { CatalogFixtureProtocol.count > ocrIndex + 1 }
+        try requireTarget("en", at: ocrIndex + 1)
+        respondWithText("Keep the original format.", at: ocrIndex + 1)
+        let overlay = try await capture.value
+        try require(overlay.sourceText == traditional && overlay.translatedText == "Keep the original format.",
+                    "原位截图翻译没有按识别到的中文选择目标")
+
+        model.sourceLanguage = "zh-Hant"
+        try require(model.effectiveTargetLanguage == "en", "手动指定的原文语种未参与自动目标选择")
+        model.swapLanguages()
+        try require(model.sourceLanguage == "en" && model.targetLanguage == "zh-Hant", "交换语言没有使用解析后的目标语种")
+    }
+
+    private static func verifyFieldTranslation(model: AppModel, client: EngineClient, config: EngineConfig) async throws {
+        model.targetLanguage = "zh-Hans"
+        let cases = [
+            (source: "  productId \t", instruction: "", request: "product ID", result: "  产品编号 \t"),
+            (source: "Look up productId in the catalog.", instruction: "", request: "Look up productId in the catalog.", result: "请在目录中查找 productId。"),
+            (source: "productId", instruction: "翻译字段名称", request: "productId", result: "产品编号")
+        ]
+        for sample in cases {
+            let index = CatalogFixtureProtocol.count
+            model.sourceText = sample.source
+            model.settings.translation.instruction = sample.instruction
+            model.translate()
+            try await wait { CatalogFixtureProtocol.count > index || !model.isBusy }
+            try require(try chatMessage(at: index, role: "user") == sample.request, "翻译请求内容与预期不符：\(sample.source)")
+            let response = sample.result.trimmingCharacters(in: .whitespacesAndNewlines)
+            respondWithText(response, at: index)
+            try await wait { !model.isBusy }
+            try require(model.error == nil && model.sourceText == sample.source && model.translatedText == sample.result,
+                        "翻译结果、原文或空白不符：\(sample.source)")
+        }
+
+        model.settings.translation = config
+        for (source, text) in [("auto", "`productId`"), ("zh-Hans", "productId")] {
+            let index = CatalogFixtureProtocol.count
+            model.sourceLanguage = source
+            model.sourceText = text
+            model.translate()
+            try await wait { CatalogFixtureProtocol.count > index || !model.isBusy }
+            try require(CatalogFixtureProtocol.count == index && model.translatedText == text, "显式代码或同语种文本应原样保留")
+        }
+
+        let blocks = ["user_id", "https://example.com/product", "createdAt", "42"]
+        let index = CatalogFixtureProtocol.count
+        let batch = Task { try await client.translateBlocks(blocks, source: "auto", target: "zh-Hans", config: config, credential: "", localOnly: true) }
+        defer { batch.cancel() }
+        try await wait { CatalogFixtureProtocol.count > index }
+        let payload = try JSONSerialization.jsonObject(with: Data(chatMessage(at: index, role: "user").utf8)) as? [String]
+        try require(payload == ["user ID", "created At"], "批量翻译请求没有按顺序处理独立字段名")
+        CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"[\"用户编号\",\"创建时间\"]"},"finish_reason":"stop"}]}"#)
+        try require(try await batch.value == ["用户编号", blocks[1], "创建时间", blocks[3]], "批量译文的顺序、网址或数字不符")
+    }
+
+    private static func respondWithText(_ text: String, at index: Int) {
+        CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"\#(text)"},"finish_reason":"stop"}]}"#)
+    }
+
+    private static func chatMessage(at index: Int, role: String) throws -> String {
+        guard let content = try chatMessages(at: index).first(where: { $0["role"] == role })?["content"] else {
+            throw failure("翻译请求缺少 \(role) 消息")
+        }
+        return content
+    }
+
+    private static func chatMessages(at index: Int) throws -> [[String: String]] {
+        guard let request = CatalogFixtureProtocol.request(at: index) else { throw failure("翻译没有发出模型请求") }
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable {
+                let length = stream.read(&buffer, maxLength: buffer.count)
+                if length <= 0 { break }
+                data.append(contentsOf: buffer.prefix(length))
+            }
+        }
+        guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let messages = body["messages"] as? [[String: String]] else {
+            throw failure("翻译请求缺少消息")
+        }
+        return messages
+    }
+
+    private static func failureMessage<T>(_ task: Task<T, Error>) async -> String {
+        do { _ = try await task.value; return "unexpected success" }
+        catch { return error.localizedDescription }
+    }
+    private static func inferenceFixture() throws -> CGImage {
+        guard let context = CGContext(data: nil, width: 32, height: 20, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let image = context.makeImage() else { throw failure("无法创建离线 OCR 请求夹具") }
+        return image
+    }
+    private static func filePathFixture(lines: [String]) throws -> CGImage {
+        let width = 560, height = 40 + lines.count * 28
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw failure("无法创建截图路径夹具")
+        }
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        let font = NSFont(name: "Menlo-Regular", size: 16) ?? .monospacedSystemFont(ofSize: 16, weight: .regular)
+        for (index, line) in lines.enumerated() {
+            (line as NSString).draw(at: CGPoint(x: 20, y: height - 37 - index * 28),
+                                    withAttributes: [.font: font, .foregroundColor: NSColor.black])
+        }
+        guard let image = context.makeImage() else { throw failure("无法生成截图路径夹具") }
+        return image
+    }
+    private static func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<250 { if condition() { return }; try await Task.sleep(for: .milliseconds(10)) }
+        throw failure("模型目录检查等待超时")
+    }
+    private static func require(_ condition: Bool, _ message: String) throws { if !condition { throw failure(message) } }
+    private static func failure(_ message: String) -> NSError { NSError(domain: "self-check.local-model-catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+}
+
+private final class CatalogFixtureProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var instances: [CatalogFixtureProtocol] = []
+    private var stopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { Self.lock.withLock { Self.instances.append(self) } }
+    override func stopLoading() { Self.lock.withLock { stopped = true } }
+    static var count: Int { lock.withLock { instances.count } }
+    static func reset() { lock.withLock { instances.removeAll() } }
+    static func request(at index: Int) -> URLRequest? { lock.withLock { instances.indices.contains(index) ? instances[index].request : nil } }
+    static func index(path: String, from start: Int) -> Int? { lock.withLock { instances.indices.dropFirst(start).first { instances[$0].request.url?.path == path } } }
+    static func respond(at index: Int, status: Int = 200, json: String, headers: [String: String] = [:]) {
+        guard let instance = active(at: index), let url = instance.request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
+        instance.client?.urlProtocol(instance, didReceive: response, cacheStoragePolicy: .notAllowed)
+        instance.client?.urlProtocol(instance, didLoad: Data(json.utf8))
+        instance.client?.urlProtocolDidFinishLoading(instance)
+    }
+    static func fail(at index: Int, code: URLError.Code) {
+        guard let instance = active(at: index) else { return }
+        instance.client?.urlProtocol(instance, didFailWithError: URLError(code))
+    }
+    private static func active(at index: Int) -> CatalogFixtureProtocol? {
+        lock.withLock { instances.indices.contains(index) && !instances[index].stopped ? instances[index] : nil }
+    }
+}

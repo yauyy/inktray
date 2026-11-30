@@ -1,0 +1,390 @@
+import AppKit
+import AVFoundation
+import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+/// A separate, opt-in real ScreenCaptureKit check. All visible source pixels
+/// belong to this process; it never requests microphone access or sends input.
+@MainActor enum MediaLiveCaptureChecks {
+    static func run(directory parent: URL) async throws -> [String: Any] {
+        // Preflight may lag behind SCK. Record it, then verify actual pixels;
+        // never reset TCC or call CGRequestScreenCaptureAccess from this check.
+        let permissionPreflight = CGPreflightScreenCaptureAccess()
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { throw failure("没有可用显示器。") }
+        let directory = parent.appendingPathComponent("live-media-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previousKey = NSApp.keyWindow
+        let view = MediaLiveFixtureView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let window = NSWindow(contentRect: CGRect(x: screen.visibleFrame.midX - 160, y: screen.visibleFrame.midY - 90, width: 320, height: 180),
+                              styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
+        window.title = "映译 · 本机媒体检查"; window.isReleasedWhenClosed = false
+        window.level = .floating; window.hasShadow = false; window.contentView = view
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let roi = window.convertToScreen(view.convert(view.bounds, to: nil))
+        let region = try CaptureMediaRegion(globalFrame: roi)
+        let probe = MediaCapturePanel(contentRect: CGRect(x: roi.midX - 48, y: roi.midY - 27, width: 96, height: 54),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+        probe.isReleasedWhenClosed = false; probe.isOpaque = true; probe.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
+        probe.level = NSWindow.Level(rawValue: window.level.rawValue + 2); probe.hasShadow = false
+        probe.ignoresMouseEvents = true; probe.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        probe.orderFrontRegardless()
+        let animation = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak view] _ in
+            Task { @MainActor in view?.step() }
+        }
+        defer {
+            animation.invalidate(); probe.orderOut(nil); probe.close(); window.orderOut(nil); window.close()
+            previousKey?.makeKeyAndOrderFront(nil)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        view.displayIfNeeded()
+        let snapshot = try await ScreenCaptureService.capture(region: region, showsCursor: false)
+        let snapshotMetrics = try analyze(snapshot)
+        try require(snapshot.width == Int(region.pixelSize.width) && snapshot.height == Int(region.pixelSize.height), "真实 ROI 截图像素尺寸不匹配。")
+        try assertPixels(snapshotMetrics, label: "真实截图")
+        try savePNG(snapshot, to: directory.appendingPathComponent("roi-snapshot.png"))
+
+        var results: [[String: Any]] = []
+        for (format, fps) in [(RecordingFormat.mp4, RecordingFrameRate.fps24), (.mp4, .fps30), (.mp4, .fps60), (.gif, .fps30)] {
+            var options = RecordingOptions(); options.format = format; options.fps = fps
+            options.maxLongEdge = 640; options.showsCursor = false
+            let session = RecordingSession(), wallStart = ProcessInfo.processInfo.systemUptime
+            var pauseVerified = false, pausedDuration = 0.0
+            do {
+                try await session.start(region: region, options: options, excludingWindowIDs: ScreenCaptureService.mediaExcludedWindowIDs())
+                if format == .mp4 && fps == .fps30 {
+                    try await Task.sleep(for: .milliseconds(700))
+                    await session.pause()
+                    try require(session.state == .paused, "真实录制未进入暂停状态。")
+                    try await Task.sleep(for: .milliseconds(100))
+                    let before = session.elapsed, pauseStart = ProcessInfo.processInfo.systemUptime
+                    try await Task.sleep(for: .milliseconds(500))
+                    try require(abs(session.elapsed - before) <= 0.05, "暂停期间录制时长仍在增长。")
+                    pausedDuration = ProcessInfo.processInfo.systemUptime - pauseStart + 0.1
+                    await session.resume()
+                    try require(session.state == .recording, "真实录制未恢复。")
+                    try await Task.sleep(for: .milliseconds(650))
+                    pauseVerified = true
+                } else { try await Task.sleep(for: .milliseconds(1250)) }
+                let artifact = try await session.stop()
+                try require(artifact.warning == nil, "真实录制提前停止：\(artifact.warning ?? "")")
+                try require(artifact.duration > 0.3 && artifact.duration < 4 && artifact.frameCount > 5, "真实录制没有产生有效视频时长。")
+                let output = directory.appendingPathComponent("live-\(format.rawValue)-\(fps.rawValue).\(format.fileExtension)")
+                try FileManager.default.copyItem(at: artifact.url, to: output)
+                var validated = try await validate(url: output, artifact: artifact, expected: try options.encodedPixelSize(for: region.pixelSize))
+                validated["pauseVerified"] = pauseVerified; validated["pauseWallSeconds"] = pausedDuration
+                let wallDuration = ProcessInfo.processInfo.systemUptime - wallStart
+                validated["wallSecondsIncludingStartupAndFinalize"] = wallDuration
+                if pauseVerified { try require(wallDuration - artifact.duration >= 0.45, "暂停时长仍被计入成片。") }
+                results.append(validated)
+                try artifact.removeTemporaryFiles()
+            } catch {
+                await session.cancel()
+                throw error
+            }
+        }
+        return ["evidenceDirectory": directory.path, "realScreenCaptureKit": true,
+                "permissionPreflight": permissionPreflight,
+                "displayCountAvailable": NSScreen.screens.count, "testedDisplayID": region.displayID,
+                "testedDisplays": 1, "sourcePixelWidth": region.pixelSize.width, "sourcePixelHeight": region.pixelSize.height,
+                "roiSnapshot": snapshotMetrics, "recordings": results,
+                "audio": "disabled; no microphone access requested; system/microphone mixing covered separately by generated PCM fixtures",
+                "captureRatePolicy": "Encoded timestamps use selected 24/30/60 FPS. Static or slower screen delivery duplicates the latest complete frame; this check does not claim 60 unique desktop frames/second.",
+                "scope": "This application's own visible animated window on one display, with a MediaCapturePanel exclusion probe; no generated input or unrelated application content."]
+    }
+
+    private static func validate(url: URL, artifact: RecordingArtifact, expected: CGSize) async throws -> [String: Any] {
+        let fileSize = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+        try require(fileSize > 0, "成片文件为空。")
+        let firstImage: CGImage, frameCount: Int, duration: Double
+        if artifact.format == .gif {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let first = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw failure("真实 GIF 无法解码。") }
+            firstImage = first; frameCount = CGImageSourceGetCount(source)
+            var total = 0.0
+            for index in 0..<frameCount {
+                guard CGImageSourceCreateImageAtIndex(source, index, nil) != nil else { throw failure("真实 GIF 存在无法解码的帧。") }
+                let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
+                let gif = props?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+                total += (gif?[kCGImagePropertyGIFUnclampedDelayTime as String] ?? gif?[kCGImagePropertyGIFDelayTime as String]) as? Double ?? 0
+            }
+            duration = total
+            try require(abs(duration - artifact.duration) <= 0.011, "GIF 百分之一秒量化改变了总时长。")
+        } else {
+            let asset = AVURLAsset(url: url)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw failure("真实 MP4 没有视频轨。") }
+            let nominal = try await track.load(.nominalFrameRate), size = try await track.load(.naturalSize)
+            try require(abs(Double(nominal) - Double(artifact.fps.rawValue)) < 0.1 && size == expected, "真实 MP4 FPS 或尺寸不匹配。")
+            try require(try await asset.loadTracks(withMediaType: .audio).isEmpty, "禁用音源的真实 MP4 包含音轨。")
+            duration = try await asset.load(.duration).seconds
+            try require(abs(duration - artifact.duration) < 0.08, "真实 MP4 媒体时长与帧时间轴不符。")
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            reader.add(output); try require(reader.startReading(), "真实 MP4 无法开始解码。")
+            var count = 0, image: CGImage?
+            let context = CIContext(options: [.cacheIntermediates: false])
+            while let sample = output.copyNextSampleBuffer() {
+                count += sample.numSamples
+                if image == nil, let pixel = sample.imageBuffer {
+                    image = context.createCGImage(CIImage(cvPixelBuffer: pixel), from: CGRect(origin: .zero, size: expected), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+                }
+            }
+            guard reader.status == .completed, let image else { throw failure("真实 MP4 帧解码未完整完成。") }
+            firstImage = image; frameCount = count
+        }
+        try require(frameCount == artifact.frameCount, "真实成片帧数与编码器报告不一致。")
+        try require(firstImage.width == Int(expected.width) && firstImage.height == Int(expected.height), "真实成片像素尺寸不匹配。")
+        let metrics = try analyze(firstImage); try assertPixels(metrics, label: artifact.format.title)
+        try savePNG(firstImage, to: url.deletingPathExtension().appendingPathExtension("first-frame.png"))
+        return ["file": url.path, "bytes": fileSize, "format": artifact.format.rawValue, "selectedFPS": artifact.fps.rawValue,
+                "frames": frameCount, "duration": duration, "width": firstImage.width, "height": firstImage.height, "pixels": metrics]
+    }
+    private static func analyze(_ image: CGImage) throws -> [String: Any] {
+        let width = image.width, height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw failure("不能分析真实捕获像素。") }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var teal = 0, magenta = 0
+        for index in stride(from: 0, to: bytes.count, by: 4) {
+            let red = Int(bytes[index]), green = Int(bytes[index + 1]), blue = Int(bytes[index + 2])
+            if red < 65 && green > 90 && green < 190 && blue > 110 && blue < 210 { teal += 1 }
+            if red > 200 && green < 65 && blue > 200 { magenta += 1 }
+        }
+        return ["tealSourceFraction": Double(teal) / Double(width * height), "excludedMagentaFraction": Double(magenta) / Double(width * height)]
+    }
+    private static func assertPixels(_ metrics: [String: Any], label: String) throws {
+        try require((metrics["tealSourceFraction"] as? Double ?? 0) > 0.65, "\(label) 未保留普通自有测试窗口内容。")
+        try require((metrics["excludedMagentaFraction"] as? Double ?? 1) < 0.005, "\(label) 录入了应排除的 MediaCapturePanel。")
+    }
+    private static func savePNG(_ image: CGImage, to url: URL) throws {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { throw failure("无法保存真实捕获证据。") }
+        CGImageDestinationAddImage(destination, image, nil); try require(CGImageDestinationFinalize(destination), "真实捕获证据封装失败。")
+    }
+    private static func require(_ value: Bool, _ message: String) throws { if !value { throw failure(message) } }
+    private static func failure(_ message: String) -> NSError { NSError(domain: "self-check.media-live-capture", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+
+    /// Real ScreenCaptureKit + ScrollCaptureSession verification against an in-process
+    /// scrollable window (with sticky header, horizontal scroll, and axis-locked frame drag).
+    static func runLiveScroll(directory parent: URL) async throws -> [String: Any] {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { throw failure("没有可用显示器。") }
+        let directory = parent.appendingPathComponent("live-scroll-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previousKey = NSApp.keyWindow
+
+        let winFrame = CGRect(x: floor(screen.visibleFrame.midX - 210), y: floor(screen.visibleFrame.midY - 190),
+                              width: 420, height: 380)
+        let window = NSWindow(contentRect: winFrame, styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
+        window.title = "映译 · 真实长截图检查"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.hasShadow = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let root = NSView(frame: CGRect(origin: .zero, size: winFrame.size))
+        let headerHeight: CGFloat = 34
+        let header = StickyHeaderView(frame: CGRect(x: 0, y: winFrame.height - headerHeight, width: winFrame.width, height: headerHeight))
+        let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: winFrame.width, height: winFrame.height - headerHeight))
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        let docView = LiveScrollDocumentView(frame: CGRect(x: 0, y: 0, width: 420, height: 1280), horizontal: false)
+        scroll.documentView = docView
+        root.addSubview(scroll)
+        root.addSubview(header)
+        window.contentView = root
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.displayIfNeeded()
+        defer {
+            window.orderOut(nil); window.close()
+            previousKey?.makeKeyAndOrderFront(nil)
+        }
+
+        // Start scrolled to top (flipped-style top in AppKit NSScrollView).
+        func scrollTo(x: CGFloat, topY: CGFloat) {
+            let docHeight = scroll.documentView?.bounds.height ?? docView.bounds.height
+            let maxY = max(0, docHeight - scroll.contentView.bounds.height)
+            let targetY = max(0, maxY - topY)
+            let proposed = NSRect(origin: CGPoint(x: x, y: targetY), size: scroll.contentView.bounds.size)
+            let clamped = scroll.contentView.constrainBoundsRect(proposed)
+            scroll.contentView.scroll(to: clamped.origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            window.displayIfNeeded()
+        }
+        scrollTo(x: 0, topY: 0)
+        try await Task.sleep(for: .milliseconds(350))
+
+        // 1. Vertical real SCK capture including sticky header + live scrollbar + UI overlay exclusion.
+        let verticalROI = window.convertToScreen(root.convert(root.bounds, to: nil))
+        let verticalRegion = try CaptureMediaRegion(globalFrame: verticalROI)
+        let initialV = try await ScreenCaptureService.capture(region: verticalRegion)
+        let vSession = ScrollCaptureSession(region: verticalRegion, initialImage: initialV, defaultAxis: .vertical,
+                                            automaticCrop: false, targetApplication: nil) { r in
+            try await ScreenCaptureService.capture(region: r)
+        }
+        var verticalResult: CGImage?
+        vSession.onFinish = { verticalResult = $0 }
+        vSession.show()
+        vSession.start()
+        try await wait("live vertical start") { vSession.phase == .capturing && !vSession.isBusy }
+        for topY: CGFloat in [160, 320, 480, 640, 800] {
+            let beforeH = vSession.snapshot?.height ?? 0
+            scrollTo(x: 0, topY: topY)
+            do {
+                try await wait("live vertical stitch \(topY)") { (vSession.snapshot?.height ?? 0) > beforeH && !vSession.isBusy }
+            } catch {
+                let diag = "phase=\(vSession.phase) height=\(vSession.snapshot?.height ?? -1) pos=\(vSession.snapshot?.position ?? -1) err=\(vSession.error ?? "nil") warn=\(vSession.mismatchWarning ?? "nil") status=\(vSession.status)"
+                throw failure("live vertical stitch \(topY) failed (\(diag))")
+            }
+        }
+        vSession.requestFinish(action: .preview)
+        try await wait("live vertical finish") { vSession.phase == .finished && verticalResult != nil }
+        guard let vImage = verticalResult else { throw failure("真实纵向长截图未产出图像。") }
+        try savePNG(vImage, to: directory.appendingPathComponent("live-scroll-vertical.png"))
+        let ocrRequest = VNRecognizeTextRequest()
+        ocrRequest.recognitionLevel = .accurate
+        try VNImageRequestHandler(cgImage: vImage).perform([ocrRequest])
+        let recognized = (ocrRequest.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        try require(recognized.contains("ROW01") && recognized.contains("ROW18"),
+                    "真实纵向长截图文字未完整衔接（识别片段：\(recognized.prefix(120))）")
+
+        // 2. Horizontal real SCK capture.
+        scroll.documentView = LiveScrollDocumentView(frame: CGRect(x: 0, y: 0, width: 1120, height: 346), horizontal: true)
+        scrollTo(x: 0, topY: 0)
+        try await Task.sleep(for: .milliseconds(250))
+        let horizontalROI = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+        let horizontalRegion = try CaptureMediaRegion(globalFrame: horizontalROI)
+        let initialH = try await ScreenCaptureService.capture(region: horizontalRegion)
+        let hSession = ScrollCaptureSession(region: horizontalRegion, initialImage: initialH, defaultAxis: .horizontal,
+                                            automaticCrop: false, targetApplication: nil) { r in
+            try await ScreenCaptureService.capture(region: r)
+        }
+        var horizontalResult: CGImage?
+        hSession.onFinish = { horizontalResult = $0 }
+        hSession.show()
+        hSession.start()
+        try await wait("live horizontal start") { hSession.phase == .capturing && !hSession.isBusy }
+        for offsetX: CGFloat in [200, 400, 600] {
+            let beforeW = hSession.snapshot?.width ?? 0
+            scrollTo(x: offsetX, topY: 0)
+            try await wait("live horizontal stitch \(offsetX)") { (hSession.snapshot?.width ?? 0) > beforeW && !hSession.isBusy }
+        }
+        hSession.requestFinish(action: .preview)
+        try await wait("live horizontal finish") { hSession.phase == .finished && horizontalResult != nil }
+        guard let hImage = horizontalResult else { throw failure("真实横向长截图未产出图像。") }
+        try savePNG(hImage, to: directory.appendingPathComponent("live-scroll-horizontal.png"))
+
+        // 3. Real SCK drag-to-extend scan over bottom uncovered area.
+        scroll.documentView = docView
+        scrollTo(x: 0, topY: 0)
+        try await Task.sleep(for: .milliseconds(250))
+        let topHalfROI = CGRect(x: verticalROI.minX + 12, y: verticalROI.midY, width: verticalROI.width - 24, height: floor(verticalROI.height / 2) - 16)
+        let dragRegion = try CaptureMediaRegion(globalFrame: topHalfROI)
+        let initialD = try await ScreenCaptureService.capture(region: dragRegion)
+        let dSession = ScrollCaptureSession(region: dragRegion, initialImage: initialD, defaultAxis: .vertical,
+                                            automaticCrop: false, targetApplication: nil) { r in
+            try await ScreenCaptureService.capture(region: r)
+        }
+        var dragResult: CGImage?
+        dSession.onFinish = { dragResult = $0 }
+        dSession.show()
+        dSession.start()
+        try await wait("live drag start") { dSession.phase == .capturing && !dSession.isBusy }
+        let startDragHeight = dSession.snapshot?.height ?? 0
+        dSession.dragSelectionFrame(.zero, beginning: true)
+        dSession.dragSelectionFrame(CGPoint(x: 24, y: -90), beginning: false)
+        dSession.endDragSelectionFrame()
+        try await wait("live drag extend") { !dSession.isBusy && (dSession.snapshot?.height ?? 0) > startDragHeight && dSession.dragExtendCompleted }
+        dSession.requestFinish(action: .preview)
+        try await wait("live drag finish") { dSession.phase == .finished && dragResult != nil }
+        guard let dImage = dragResult else { throw failure("真实拖框补全未产出图像。") }
+        try savePNG(dImage, to: directory.appendingPathComponent("live-scroll-drag-extended.png"))
+
+        return [
+            "evidenceDirectory": directory.path,
+            "realScreenCaptureKit": true,
+            "accessibilityPreflight": CGPreflightPostEventAccess(),
+            "verticalSize": ["width": vImage.width, "height": vImage.height, "initialHeight": initialV.height],
+            "horizontalSize": ["width": hImage.width, "height": hImage.height, "initialWidth": initialH.width],
+            "dragExtendedSize": ["width": dImage.width, "height": dImage.height, "initialHeight": initialD.height],
+            "verticalOCRMatchedTopAndScrolledRows": true,
+            "scope": "In-process floating NSScrollView with sticky header and scrollbar captured via real ScreenCaptureKit; MediaCapturePanel overlays active and excluded."
+        ]
+    }
+
+    private static func wait(_ label: String, timeout: TimeInterval = 8, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw failure("等待超时：\(label)") }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+}
+
+@MainActor private final class StickyHeaderView: NSView {
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1).setFill()
+        bounds.fill()
+        NSColor(srgbRed: 0.84, green: 0.87, blue: 0.92, alpha: 1).setFill()
+        CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        ("设计评审群 · 128人" as NSString).draw(at: CGPoint(x: 16, y: 9),
+                                        withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                                                         .foregroundColor: NSColor.black])
+    }
+}
+
+@MainActor private final class LiveScrollDocumentView: NSView {
+    let horizontal: Bool
+    init(frame: NSRect, horizontal: Bool) { self.horizontal = horizontal; super.init(frame: frame) }
+    required init?(coder: NSCoder) { nil }
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.setFill()
+        bounds.fill()
+        if horizontal {
+            for col in 0..<14 {
+                let x = CGFloat(col) * 78 + 14
+                let hue = CGFloat((col * 47) % 100) / 100.0
+                NSColor(calibratedHue: hue, saturation: 0.45, brightness: 0.92, alpha: 1).setFill()
+                let barHeight = CGFloat(140 + ((col * 37) % 120))
+                NSBezierPath(roundedRect: CGRect(x: x, y: 40, width: 64, height: barHeight), xRadius: 8, yRadius: 8).fill()
+                let tag = String(format: "COL%02d", col + 1)
+                (tag as NSString).draw(at: CGPoint(x: x + 8, y: 60),
+                                       withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+                                                        .foregroundColor: NSColor.black])
+            }
+            return
+        }
+        let rowHeight: CGFloat = 46
+        let count = Int(bounds.height / rowHeight)
+        for index in 0..<count {
+            let rowNumber = count - index
+            let y = CGFloat(index) * rowHeight
+            let hue = CGFloat((rowNumber * 37) % 100) / 100.0
+            let bubbleColor = NSColor(calibratedHue: hue, saturation: 0.35, brightness: 0.95, alpha: 1)
+            let bubbleWidth = CGFloat(160 + ((rowNumber * 53) % 180))
+            let rect = CGRect(x: rowNumber.isMultiple(of: 2) ? 56 : 18, y: y + 7, width: bubbleWidth, height: rowHeight - 14)
+            bubbleColor.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
+            let label = String(format: "ROW%02d · 消息正文 #%d", rowNumber, rowNumber * 17)
+            (label as NSString).draw(at: CGPoint(x: rect.minX + 12, y: rect.minY + 8),
+                                     withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+                                                      .foregroundColor: NSColor.black])
+        }
+    }
+}
+
+@MainActor private final class MediaLiveFixtureView: NSView {
+    private var animationStep = 0
+    override var isOpaque: Bool { true }
+    func step() { animationStep += 1; needsDisplay = true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 0.08, green: 0.52, blue: 0.60, alpha: 1).setFill(); bounds.fill()
+        NSColor.white.setFill(); CGRect(x: 12 + CGFloat(animationStep % 20) * 8, y: 18, width: 18, height: 18).fill()
+        ("Inktray 本机媒体检查" as NSString).draw(at: CGPoint(x: 18, y: bounds.height - 38), withAttributes: [.font: NSFont.systemFont(ofSize: 19, weight: .semibold), .foregroundColor: NSColor.white])
+        ("普通窗口应保留 · 洋红控制面板应排除" as NSString).draw(at: CGPoint(x: 18, y: bounds.height - 65), withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.white])
+    }
+}

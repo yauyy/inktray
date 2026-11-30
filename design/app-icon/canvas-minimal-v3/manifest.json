@@ -1,0 +1,180 @@
+{
+  "generator": "Canvas 2D",
+  "date": "2026-11-07",
+  "selectedPalette": {
+    "name": "晴空蓝",
+    "color": "#2F80E7",
+    "id": "blue"
+  },
+  "palettes": [
+    {
+      "name": "晴空蓝",
+      "color": "#2F80E7",
+      "id": "blue"
+    },
+    {
+      "name": "柔和靛紫",
+      "color": "#8061CB",
+      "id": "indigo"
+    },
+    {
+      "name": "清透青绿",
+      "color": "#269B8D",
+      "id": "teal"
+    },
+    {
+      "name": "珊瑚暖橙",
+      "color": "#D97959",
+      "id": "coral"
+    },
+    {
+      "name": "海盐蓝青",
+      "color": "#3C92AC",
+      "id": "cyan"
+    },
+    {
+      "name": "雾灰石墨",
+      "color": "#64738A",
+      "id": "graphite"
+    }
+  ],
+  "icons": [
+    {
+      "id": "S1",
+      "name": "简约图文",
+      "description": "山形与两行文字，保留直观含义",
+      "file": "inktray-S1-picture-text-blue"
+    },
+    {
+      "id": "S2",
+      "name": "图文连笔",
+      "description": "山形延伸为文字线，形成连续笔画",
+      "file": "inktray-S2-continuous-stroke-blue"
+    },
+    {
+      "id": "S3",
+      "name": "框选文字",
+      "description": "两个取景角、两行文字，最简洁",
+      "file": "inktray-S3-capture-text-blue"
+    }
+  ],
+  "files": [
+    {
+      "file": "png/inktray-S1-picture-text-blue-1024.png",
+      "bytes": 79110
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-512.png",
+      "bytes": 28029
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-256.png",
+      "bytes": 10285
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-128.png",
+      "bytes": 4149
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-64.png",
+      "bytes": 1901
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-32.png",
+      "bytes": 986
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-24.png",
+      "bytes": 828
+    },
+    {
+      "file": "png/inktray-S1-picture-text-blue-16.png",
+      "bytes": 509
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-1024.png",
+      "bytes": 79879
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-512.png",
+      "bytes": 28143
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-256.png",
+      "bytes": 10499
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-128.png",
+      "bytes": 4260
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-64.png",
+      "bytes": 1945
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-32.png",
+      "bytes": 977
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-24.png",
+      "bytes": 806
+    },
+    {
+      "file": "png/inktray-S2-continuous-stroke-blue-16.png",
+      "bytes": 495
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-1024.png",
+      "bytes": 75607
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-512.png",
+      "bytes": 26084
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-256.png",
+      "bytes": 9537
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-128.png",
+      "bytes": 3757
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-64.png",
+      "bytes": 1700
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-32.png",
+      "bytes": 895
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-24.png",
+      "bytes": 767
+    },
+    {
+      "file": "png/inktray-S3-capture-text-blue-16.png",
+      "bytes": 480
+    },
+    {
+      "file": "inktray-minimal-comparison.png",
+      "bytes": 135290
+    },
+    {
+      "file": "inktray-minimal-dark.png",
+      "bytes": 136919
+    },
+    {
+      "file": "icns/inktray-S1-picture-text-blue.icns",
+      "bytes": 145844
+    },
+    {
+      "file": "icns/inktray-S2-continuous-stroke-blue.icns",
+      "bytes": 147518
+    },
+    {
+      "file": "icns/inktray-S3-capture-text-blue.icns",
+      "bytes": 136916
+    }
+  ],
+  "status": "3款极简候选，未设置默认应用图标"
+}

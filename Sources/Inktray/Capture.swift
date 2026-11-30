@@ -1,0 +1,950 @@
+import AppKit
+import ScreenCaptureKit
+import InktrayCore
+import SwiftUI
+import Combine
+
+enum CaptureAction { case edit, copy, ocr, translate, save, pin, scrollCapture, recording }
+
+@MainActor enum ScreenCaptureService {
+    static func preserveWindowFraming(_ configuration: SCStreamConfiguration) {
+        // ScreenshotManager's display path can still apply the single-window
+        // framing defaults. Leaving those true removes borders and shadows.
+        configuration.ignoreShadowsDisplay = false
+        configuration.ignoreShadowsSingleWindow = false
+        configuration.ignoreGlobalClipDisplay = false
+        configuration.ignoreGlobalClipSingleWindow = false
+    }
+    static func screenID(_ screen: NSScreen) -> CGDirectDisplayID { (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0 }
+    static func captureWindowID(for number: Int) -> CGWindowID? {
+        // AppKit also lists pseudo-windows (for example NSStatusBarWindow with
+        // 0x1_0000_0000). These are not 32-bit WindowServer IDs.
+        guard let id = CGWindowID(exactly: number), id != kCGNullWindowID else { return nil }
+        return id
+    }
+    static func excludedCaptureWindowIDs(in windows: [NSWindow]) -> Set<CGWindowID> {
+        Set(windows.compactMap { window in
+            guard window is CaptureWindow || (window as? RecordingControlPanel)?.isPreviewSurface == false else { return nil }
+            return captureWindowID(for: window.windowNumber)
+        })
+    }
+    static func capture(_ screen: NSScreen, showsCursor: Bool = false) async throws -> CGImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == screenID(screen) }) else { throw CoreError.message("显示器已断开，请重新选择。") }
+        let windows = NSApp.windows
+        let excludedIDs = excludedCaptureWindowIDs(in: windows)
+        let filter: SCContentFilter
+        if !excludedIDs.isEmpty,
+           let application = content.applications.first(where: { $0.processID == ProcessInfo.processInfo.processIdentifier }) {
+            // An overlay can appear or disappear between the window list and
+            // the captured frame. Keep the app's ordinary windows and pins by ID.
+            let retainedIDs = Set(windows.compactMap { captureWindowID(for: $0.windowNumber) }).subtracting(excludedIDs)
+            let retainedWindows = content.windows.filter { retainedIDs.contains($0.windowID) }
+            filter = SCContentFilter(display: display, excludingApplications: [application], exceptingWindows: retainedWindows)
+        } else {
+            filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { excludedIDs.contains($0.windowID) })
+        }
+        let config = SCStreamConfiguration()
+        preserveWindowFraming(config)
+        config.width = Int(screen.frame.width * screen.backingScaleFactor)
+        config.height = Int(screen.frame.height * screen.backingScaleFactor)
+        config.showsCursor = showsCursor
+        config.captureDynamicRange = .SDR
+        config.colorSpaceName = CGColorSpace.sRGB
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+}
+
+/// One on-screen window, in WindowServer global points (top-left origin).
+struct CaptureWindowInfo: Sendable { let bounds: CGRect; let owner: String }
+
+enum CaptureWindowList {
+    /// Normal application windows front to back, plus Inktray's visible windows
+    /// and pins. Only geometry and the owner name are read; window titles are
+    /// never requested, and capture overlays are never offered for selection.
+    static func onScreen(ownPID: pid_t, keeping ownWindows: Set<CGWindowID>) -> [CaptureWindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { info in
+            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+                  bounds.width >= 8, bounds.height >= 8,
+                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 else { return nil }
+            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if pid == ownPID { guard ownWindows.contains(number) else { return nil } }
+            else if layer != 0 { return nil }
+            return CaptureWindowInfo(bounds: bounds, owner: info[kCGWindowOwnerName as String] as? String ?? "")
+        }
+    }
+    @MainActor static func current() async -> [CaptureWindowInfo] {
+        let ownWindows = Set(NSApp.windows.filter {
+            let preview = ($0 as? RecordingControlPanel)?.isPreviewSurface == true
+            return $0.isVisible && !$0.isMiniaturized && ($0 is PinnedImagePanel || preview || $0.styleMask.contains(.titled)) && !($0 is CaptureWindow)
+        }.compactMap { ScreenCaptureService.captureWindowID(for: $0.windowNumber) })
+        let pid = ProcessInfo.processInfo.processIdentifier
+        return await Task.detached(priority: .userInitiated) { onScreen(ownPID: pid, keeping: ownWindows) }.value
+    }
+}
+
+@MainActor final class CaptureCoordinator {
+    var onFinish: ((ImageDocument, CaptureAction, CGRect) -> Void)?
+    var onCancel: (() -> Void)?
+    /// Reports the annotation stroke and brush widths whenever the user changes them.
+    var onAnnotationDefaultsChange: ((AnnotationDefaults) -> Void)?
+    /// Translates the cropped selection in place without closing capture or opening the translation window.
+    var onTranslateInPlace: ((CGImage) async throws -> CaptureTranslationOverlay)?
+    /// Optional handoff when the user explicitly chooses "Open in Translation Window" from the More menu.
+    var onOpenTranslationInWindow: ((ImageDocument, String, String) -> Void)?
+    private let settings: UserSettings
+    private let primaryAction: CaptureAction
+    private let initialDisplayID: CGDirectDisplayID?
+    private let capturer: @MainActor (NSScreen, Bool) async throws -> CGImage
+    private let windowSource: @MainActor () async -> [CaptureWindowInfo]
+    private var windowTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var translateTask: Task<Void, Never>?
+    private var windows: [CaptureWindow] = []
+    private var views: [SelectionView] = []
+    private var toolbar: NSView?
+    private var optionsBar: NSHostingView<CaptureAnnotationOptionsView>?
+    private var sideToolbar: NSView?
+    private var radiusPanel: NSView?
+    private var radiusPanelObservation: AnyCancellable?
+    private weak var chromeOwner: SelectionView?
+    private var manualToolbarOrigin: CGPoint?
+    private var dragToolbarOrigin = CGPoint.zero
+    private var selectedView: SelectionView?
+    private var keyMonitor: Any?
+    private var globalKeyMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var cursorPushed = false
+    private var active = true
+    private var pendingMediaCompletion = false
+    init(settings: UserSettings = UserSettings(), primaryAction: CaptureAction = .edit, initialDisplayID: CGDirectDisplayID? = nil,
+         capturer: @escaping @MainActor (NSScreen, Bool) async throws -> CGImage = { screen, cursor in try await ScreenCaptureService.capture(screen, showsCursor: cursor) },
+         windowSource: @escaping @MainActor () async -> [CaptureWindowInfo] = { await CaptureWindowList.current() }) {
+        self.settings = settings; self.primaryAction = primaryAction; self.initialDisplayID = initialDisplayID; self.capturer = capturer
+        self.windowSource = windowSource
+    }
+    /// Reads the window list at the moment the desktop is frozen. Pixels and
+    /// window geometry are fetched concurrently; input never waits for either.
+    private func loadWindows() {
+        guard active, settings.captureWindowDetection else { return }
+        windowTask?.cancel()
+        windowTask = Task { @MainActor [weak self] in
+            guard let source = self?.windowSource else { return }
+            let list = await source()
+            guard let self, self.active, !Task.isCancelled else { return }
+            self.applyWindows(list)
+        }
+    }
+    private func applyWindows(_ list: [CaptureWindowInfo]) {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        for view in views {
+            let detected = list.compactMap { info -> SelectionView.DetectedWindow? in
+                let rect = CaptureGeometry.viewRect(ofGlobalWindow: info.bounds, screenFrame: view.screen.frame, primaryHeight: primaryHeight)
+                    .intersection(view.bounds)
+                guard !rect.isNull, rect.width >= 8, rect.height >= 8 else { return nil }
+                return SelectionView.DetectedWindow(rect: rect, owner: info.owner)
+            }
+            view.setDetectedWindows(detected)
+        }
+    }
+    /// Install the input surface synchronously. A drag that starts while
+    /// ScreenCaptureKit is fetching pixels must still belong to this capture.
+    func prepare() throws {
+        guard active, windows.isEmpty else { return }
+        let snapshots = try NSScreen.screens.map { screen -> (NSScreen, CGImage) in
+            guard let context = CGContext(data:nil,
+                width:Int(screen.frame.width * screen.backingScaleFactor),
+                height:Int(screen.frame.height * screen.backingScaleFactor),
+                bitsPerComponent:8,bytesPerRow:0,space:CGColorSpace(name:CGColorSpace.sRGB)!,
+                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue), let image = context.makeImage() else {
+                throw CoreError.message("无法创建截图画布。")
+            }
+            return (screen,image)
+        }
+        install(snapshots, imageReady:false)
+    }
+    func start() async throws {
+        try prepare()
+        // Populate each existing view in place, preserving any early drag.
+        // The display already being selected, then the one under the pointer,
+        // receives pixels first so other monitors never delay its toolbar.
+        let mouse = NSEvent.mouseLocation
+        let selected = selectedView
+        let pending = views.filter { !$0.isImageReady }
+            .map { view in (view, view === selected ? 0 : view.screen.frame.contains(mouse) ? 1 : 2) }
+            .sorted { $0.1 < $1.1 }.map(\.0)
+        for view in pending where !view.isImageReady {
+            guard active, !Task.isCancelled else { return }
+            let image = try await capturer(view.screen,settings.captureCursor)
+            guard active, !Task.isCancelled else { return }
+            guard view.replaceInitialBackground(image) else { throw CoreError.message("显示器尺寸已变化，请重新截图。") }
+        }
+    }
+    // Controlled local fixture entry for automated interaction checks; never substitutes for a real screen capture.
+    func startFixture(_ image: CGImage) { if let screen = NSScreen.main { install([(screen,image)]) } }
+    private func install(_ snapshots: [(NSScreen,CGImage)], imageReady: Bool = true) {
+        guard active, windows.isEmpty else { return }
+        for (screen,image) in snapshots {
+            let window = CaptureWindow(contentRect:screen.frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+            window.level = .screenSaver; window.isOpaque = imageReady; window.backgroundColor = imageReady ? .black : .clear
+            window.hidesOnDeactivate = false; window.becomesKeyOnlyIfNeeded = false
+            window.acceptsMouseMovedEvents = true
+            window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
+            let view = SelectionView(image:image,screen:screen,settings:settings,isImageReady:imageReady)
+            view.onChange = { [weak self,weak view] in if let view { self?.selectionChanged(view) } }
+            view.onSelectionInvalidated = { [weak self] in self?.translateTask?.cancel(); self?.translateTask = nil }
+            view.onComplete = { [weak self] in self?.complete(self?.primaryAction == .edit ? .copy : self?.primaryAction ?? .copy) }
+            if primaryAction == .scrollCapture || primaryAction == .recording {
+                view.onSelectionCommitted = { [weak self, weak view] in
+                    guard let self, let view, view.selection.width >= 1, view.selection.height >= 1 else { return }
+                    self.pendingMediaCompletion = true
+                    self.complete(self.primaryAction)
+                }
+            }
+            view.document.onAnnotationDefaultsChange = { [weak self, weak view] in
+                guard let self, let document = view?.document else { return }
+                self.onAnnotationDefaultsChange?(document.annotationDefaults)
+            }
+            window.contentView = view; windows.append(window); views.append(view); window.orderFrontRegardless()
+        }
+        focus()
+        loadWindows()
+        if let initialDisplayID, let view = views.first(where: { ScreenCaptureService.screenID($0.screen) == initialDisplayID }) { view.selection = view.bounds; view.needsDisplay = true; selectionChanged(view) }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53, selectedView?.presentation.isRadiusPopoverPresented == true {
+                selectedView?.presentation.isRadiusPopoverPresented = false
+                selectedView?.window?.makeFirstResponder(selectedView)
+                return nil
+            }
+            // The in-place editor owns IME composition, multiline Return, undo,
+            // and Esc cancellation. Never swallow candidate-selection keys.
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
+                return event
+            }
+            // Esc ends the capture, with or without a selection (user confirmed 2026-11-12).
+            if event.keyCode == 53 { cancel(); return nil }
+            if event.keyCode == 36 { complete(primaryAction == .edit ? .copy : primaryAction); return nil }
+            if let offset = Self.nudgeOffset(keyCode: event.keyCode, modifiers: event.modifierFlags),
+               let view = selectedView, NSApp.keyWindow?.firstResponder === view,
+               view.presentation.isRadiusPopoverPresented == false, view.nudgeSelection(by: offset) { return nil }
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" { if event.modifierFlags.contains(.shift) { selectedView?.document.redo() } else { selectedView?.document.undo() }; return nil }
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" { complete(.copy); return nil }
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
+            return event
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching:.keyDown) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, self.active else { return }
+                if event.keyCode == 53 { self.cancel() }
+                else if event.keyCode == 36 { self.complete(self.primaryAction == .edit ? .copy : self.primaryAction) }
+            }
+        }
+        NSCursor.crosshair.push(); cursorPushed = true
+        // The notification also fires for menu bar, Dock and other work-area
+        // changes. Only a real change of displays, frames or scale invalidates
+        // the frozen pixels and the overlay geometry.
+        let layout = Self.displayLayout()
+        screenObserver = NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main) { [weak self] _ in
+            Task { @MainActor in if Self.displayLayout() != layout { self?.cancel() } }
+        }
+    }
+    /// Arrow keys move the selection by one point; Shift moves ten. Other
+    /// modifier combinations stay with the system and focused controls.
+    static func nudgeOffset(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> CGPoint? {
+        let flags = modifiers.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+        guard flags.isEmpty || flags == .shift else { return nil }
+        let step: CGFloat = flags == .shift ? 10 : 1
+        switch keyCode {
+        case 123: return CGPoint(x: -step, y: 0)
+        case 124: return CGPoint(x: step, y: 0)
+        case 125: return CGPoint(x: 0, y: step) // The capture view is flipped.
+        case 126: return CGPoint(x: 0, y: -step)
+        default: return nil
+        }
+    }
+    func focus() {
+        guard active else { return }
+        let view = selectedView ?? views.first(where: { $0.screen.frame.contains(NSEvent.mouseLocation) }) ?? views.first
+        // Never call NSApp.activate here: activating the application raises any
+        // open translation/settings/editor window above the user's target app.
+        view?.window?.makeKeyAndOrderFront(nil)
+        if let view { view.window?.makeFirstResponder(view) }
+    }
+    func cancel() { guard active else { return }; close(); onCancel?() }
+    struct DisplayLayout: Equatable { let id: CGDirectDisplayID; let frame: CGRect; let scale: CGFloat }
+    static func displayLayout(_ screens: [NSScreen] = NSScreen.screens) -> [DisplayLayout] {
+        screens.map { DisplayLayout(id: ScreenCaptureService.screenID($0), frame: $0.frame, scale: $0.backingScaleFactor) }
+    }
+    private func close() {
+        active = false
+        refreshTask?.cancel(); refreshTask = nil
+        translateTask?.cancel(); translateTask = nil
+        windowTask?.cancel(); windowTask = nil
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
+        if let globalKeyMonitor { NSEvent.removeMonitor(globalKeyMonitor) }; globalKeyMonitor = nil
+        toolbar?.removeFromSuperview(); toolbar = nil
+        optionsBar?.removeFromSuperview(); optionsBar = nil
+        sideToolbar?.removeFromSuperview(); sideToolbar = nil
+        radiusPanel?.removeFromSuperview(); radiusPanel = nil; radiusPanelObservation = nil
+        chromeOwner = nil
+        windows.forEach { $0.orderOut(nil); $0.contentView = nil }; windows.removeAll(); views.removeAll(); selectedView = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }; screenObserver = nil
+        if cursorPushed { NSCursor.pop(); cursorPushed = false }
+    }
+    private func complete(_ action: CaptureAction) {
+        guard active else { return }
+        if action == .translate {
+            translateInPlace()
+            return
+        }
+        guard selectedView?.presentation.isRefreshing != true else {
+            selectedView?.feedback = "正在刷新截图，请稍候"; selectedView?.needsDisplay = true; return
+        }
+        selectedView?.commitTextEditing()
+        guard active, let view = selectedView, view.isImageReady, let rect = CaptureGeometry.pixelRect(view.selection,viewSize:view.bounds.size,imageSize:view.document.size), rect.width >= 2,rect.height >= 2 else { return }
+        // Every destination uses exactly the composited preview, including
+        // blur/mosaic on the crop edge. The editor imports this merged image
+        // as its baseline, as stated by the corresponding menu action.
+        guard let flattened = view.croppedImage() else { return }
+        let result = ImageDocument(image: flattened)
+        if action == .copy && !settings.copyClosesCapture {
+            if let image = result.flattened() { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([NSImage(cgImage:image,size:result.size)]); view.feedback = "已复制，可继续标注"; view.needsDisplay = true }; return
+        }
+        // Convert the final pixel crop back to global screen points before disposing the overlay.
+        let sx = view.screen.frame.width / view.document.size.width
+        let sy = view.screen.frame.height / view.document.size.height
+        let frame = CGRect(x: view.screen.frame.minX + rect.minX * sx,
+                           y: view.screen.frame.maxY - rect.maxY * sy,
+                           width: rect.width * sx, height: rect.height * sy)
+        close(); onFinish?(result,action,frame)
+    }
+
+    func translateInPlace() {
+        guard active, let view = selectedView, view.isImageReady,
+              view.selection.width >= 2, view.selection.height >= 2 else { return }
+        guard !view.presentation.isRefreshing else {
+            view.feedback = "正在刷新截图，请稍候"; view.needsDisplay = true; return
+        }
+        guard translateTask == nil else { return }
+        view.presentation.isRadiusPopoverPresented = false
+        if view.translationOverlay != nil {
+            let visible = view.toggleTranslationOverlayVisibility()
+            view.feedback = visible ? "已显示原位译文 · 再次点击翻译可切换原文" : "已显示原文 · 再次点击翻译可查看译文"
+            view.needsDisplay = true
+            return
+        }
+        guard let translator = onTranslateInPlace else {
+            view.feedback = "翻译服务未就绪"; view.needsDisplay = true; return
+        }
+        view.commitTextEditing()
+        guard let cropped = view.croppedImage(includeTranslationOverlay: false) else { return }
+        let capturedSelection = view.selection
+        let capturedRevision = view.document.revision
+        view.presentation.isTranslating = true
+        view.feedback = "正在识别并翻译…"
+        view.needsDisplay = true
+        translateTask = Task { @MainActor [weak self, weak view] in
+            guard let self, let view else { return }
+            defer { view.presentation.isTranslating = false; self.translateTask = nil }
+            do {
+                let overlay = try await translator(cropped)
+                guard !Task.isCancelled, self.active, self.selectedView === view,
+                      view.selection == capturedSelection, view.document.revision == capturedRevision else { return }
+                if overlay.isEmpty {
+                    view.feedback = "选区内没有检测到文字"
+                } else {
+                    view.applyTranslationOverlay(overlay)
+                    view.feedback = "已原位翻译 · 再次点击翻译可切换原文"
+                }
+                view.needsDisplay = true
+            } catch is CancellationError {
+                guard self.active, self.selectedView === view else { return }
+                view.feedback = ""; view.needsDisplay = true
+            } catch {
+                guard !Task.isCancelled, self.active, self.selectedView === view else { return }
+                view.feedback = "翻译失败：\(error.localizedDescription)"
+                view.needsDisplay = true
+            }
+        }
+    }
+
+    private func copyTranslationText() {
+        guard active, let view = selectedView,
+              let text = view.translationOverlay?.translatedText.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        view.feedback = "译文已复制"
+        view.needsDisplay = true
+    }
+
+    private func openTranslationInWindow() {
+        guard active, let view = selectedView, let overlay = view.translationOverlay,
+              let cropped = view.croppedImage(includeTranslationOverlay: false) else { return }
+        let doc = ImageDocument(image: cropped)
+        let source = overlay.sourceText, translated = overlay.translatedText
+        close()
+        onOpenTranslationInWindow?(doc, source, translated)
+    }
+    private func selectionChanged(_ view: SelectionView) {
+        guard active, views.contains(where: { $0 === view }) else { return }
+        let changedScreen = selectedView !== view
+        if changedScreen { selectedView?.commitTextEditing() }
+        selectedView = view
+        views.filter { $0 !== view }.forEach { $0.selection = .zero; $0.needsDisplay = true }
+        if pendingMediaCompletion, view.isImageReady, !view.isDraggingSelection {
+            complete(primaryAction); return
+        }
+        guard view.isImageReady, view.selection.width >= 2, view.selection.height >= 2 else {
+            toolbar?.isHidden = true; optionsBar?.isHidden = true; sideToolbar?.isHidden = true; radiusPanel?.isHidden = true
+            return
+        }
+        if chromeOwner !== view || changedScreen {
+            toolbar?.removeFromSuperview(); optionsBar?.removeFromSuperview(); sideToolbar?.removeFromSuperview(); radiusPanel?.removeFromSuperview()
+            toolbar = nil; optionsBar = nil; sideToolbar = nil; radiusPanel = nil; radiusPanelObservation = nil
+            chromeOwner = view
+            manualToolbarOrigin = nil
+            let configuration = settings.captureToolbar.normalized
+            if settings.captureMainToolbar {
+                let host = NSHostingView(rootView: CaptureToolbarView(document: view.document, primary: primaryAction,
+                    onAction: { [weak self] in self?.complete($0) }, onCancel: { [weak self] in self?.cancel() },
+                    onDrag: { [weak self] delta, beginning in self?.dragToolbar(delta, beginning: beginning) },
+                    onResetPosition: { [weak self] in self?.manualToolbarOrigin = nil; self?.layoutChrome() },
+                    onRefresh: { [weak self] in self?.refreshSelection() },
+                    onRadiusPreset: { [weak view] in view?.presentation.cornerRadius = $0 },
+                    onCopyTranslation: { [weak self] in self?.copyTranslationText() },
+                    onOpenTranslationWindow: { [weak self] in self?.openTranslationInWindow() },
+                    presentation: view.presentation,
+                    configuration: configuration))
+                host.sizingOptions = []; host.identifier = NSUserInterfaceItemIdentifier("capture-toolbar"); view.addSubview(host); toolbar = host
+                let options = NSHostingView(rootView: CaptureAnnotationOptionsView(document: view.document))
+                options.sizingOptions = [.intrinsicContentSize]; options.identifier = NSUserInterfaceItemIdentifier("capture-options"); view.addSubview(options); optionsBar = options
+            }
+            if settings.captureSideToolbar && !configuration.visibleSideItems.isEmpty {
+                let side = NSHostingView(rootView: CaptureSideToolbar(document: view.document, presentation: view.presentation, primary: primaryAction,
+                    onAction: { [weak self] in self?.complete($0) },
+                    onRefresh: { [weak self] in self?.refreshSelection() }, configuration: configuration))
+                side.sizingOptions = []; side.identifier = NSUserInterfaceItemIdentifier("capture-side"); view.addSubview(side); sideToolbar = side
+                if configuration.visibleSideItems.contains(.radius) {
+                    let radius = NSHostingView(rootView:CaptureRadiusOptionsView(presentation:view.presentation))
+                    radius.sizingOptions = []; radius.identifier = NSUserInterfaceItemIdentifier("capture-radius"); view.addSubview(radius); radiusPanel = radius
+                    radiusPanelObservation = view.presentation.$isRadiusPopoverPresented.dropFirst().sink { [weak self] _ in
+                        DispatchQueue.main.async { [weak self] in self?.layoutChrome() }
+                    }
+                }
+            }
+        }
+        layoutChrome()
+    }
+    private func dragToolbar(_ delta: CGPoint, beginning: Bool) {
+        guard let toolbar else { return }
+        if beginning { dragToolbarOrigin = toolbar.frame.origin }
+        manualToolbarOrigin = CGPoint(x: dragToolbarOrigin.x + delta.x, y: dragToolbarOrigin.y + delta.y)
+        layoutChrome()
+    }
+    private func layoutChrome() {
+        guard let view = selectedView, !view.selection.isEmpty else { return }
+        let frames = CaptureChromeLayout.arrange(selection:view.selection, bounds:view.bounds, manualOrigin:manualToolbarOrigin,
+                                                showsSide: sideToolbar != nil, showsMain: toolbar != nil, configuration: settings.captureToolbar)
+        toolbar?.isHidden = false
+        toolbar?.frame = frames.toolbar
+        optionsBar?.isHidden = [.select, .crop].contains(view.document.tool)
+        if let optionsBar, !optionsBar.isHidden {
+            // The layout reserves the widest tool to keep the main/side bars
+            // stable. Only the visible options surface may intercept input;
+            // transparent space on either side still belongs to the canvas.
+            optionsBar.layoutSubtreeIfNeeded()
+            let size = optionsBar.fittingSize
+            optionsBar.frame = CGRect(x: frames.options.midX - size.width / 2,
+                                      y: frames.options.midY - size.height / 2,
+                                      width: size.width, height: size.height)
+        }
+        sideToolbar?.isHidden = false
+        sideToolbar?.frame = frames.side
+        radiusPanel?.isHidden = !view.presentation.isRadiusPopoverPresented
+        radiusPanel?.frame = frames.radius
+        view.window?.invalidateCursorRects(for: view)
+    }
+    var currentSelectionView: SelectionView? { selectedView }
+    func refreshSelection() {
+        guard active, refreshTask == nil, let view = selectedView, !view.selection.isEmpty else { return }
+        translateTask?.cancel(); translateTask = nil
+        view.clearTranslationOverlay()
+        view.commitTextEditing()
+        view.presentation.isRadiusPopoverPresented = false
+        view.presentation.isRefreshing = true; view.feedback = "正在刷新截图…"; view.needsDisplay = true
+        refreshTask = Task { @MainActor [weak self, weak view] in
+            guard let self, let view else { return }
+            defer { view.presentation.isRefreshing = false; self.refreshTask = nil }
+            do {
+                // ScreenCaptureService excludes the capture overlay and its controls,
+                // while keeping every independently pinned image in the composition.
+                let latest = try await self.capturer(view.screen, self.settings.captureCursor)
+                guard !Task.isCancelled, self.active, self.selectedView === view else { return }
+                guard view.replaceBackground(latest) else {
+                    view.feedback = "显示器尺寸已变化，请重新截图"; view.needsDisplay = true; return
+                }
+                view.feedback = "已刷新截图"; view.needsDisplay = true
+                self.loadWindows()
+            } catch {
+                guard !Task.isCancelled, self.active, self.selectedView === view else { return }
+                view.feedback = "刷新失败，已保留原截图：\(error.localizedDescription)"; view.needsDisplay = true
+            }
+        }
+    }
+}
+
+@MainActor final class CaptureWindow: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor final class SelectionView: NSView {
+    var image: CGImage { document.image }
+    let screen: NSScreen
+    let document: ImageDocument
+    let settings: UserSettings
+    private(set) var isImageReady: Bool
+    let presentation = CapturePresentation()
+    private(set) var translationOverlay: CaptureTranslationOverlay?
+    var selection = CGRect.zero
+    var feedback = ""
+    var onChange: (() -> Void)?
+    var onSelectionInvalidated: (() -> Void)?
+    var onComplete: (() -> Void)?
+    var onSelectionCommitted: (() -> Void)?
+    private var start = CGPoint.zero
+    private var original = CGRect.zero
+    private var resizeAnchor = CGPoint.zero
+    private var dragging = -1
+    private var current: ImageMark?
+    private var toolCursor = AnnotationCursor()
+    private var cached: CGImage?
+    private var cachedRevision = -1
+    private var cachedLiveID: UUID?
+    // Reused NSImage wrappers keep AppKit's drawing cache across frames.
+    private var baseWrapper: NSImage?
+    private var cachedWrapper: NSImage?
+    private var pointer = CGPoint.zero
+    private(set) var isDraggingSelection = false
+    struct DetectedWindow { let rect: CGRect; let owner: String }
+    /// Windows on this display, front to back, clipped to the view.
+    private(set) var detectedWindows: [DetectedWindow] = []
+    private var hoveredWindow: Int?
+    private var pendingWindowClick: Int?
+    /// Movement up to this distance is still a click that selects a window.
+    static let windowClickSlop: CGFloat = 4
+    private var tracking: NSTrackingArea?
+    private var observation: AnyCancellable?
+    private var appearanceObservation: AnyCancellable?
+    private var updatePending = false
+    private lazy var textEditor = AnnotationTextEditor(host: self, document: document)
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    init(image: CGImage,screen: NSScreen,settings: UserSettings,isImageReady: Bool = true) {
+        self.screen = screen; self.settings = settings; self.isImageReady = isImageReady; document = ImageDocument(image:image)
+        document.applyAnnotationDefaults(settings.annotationDefaults)
+        super.init(frame:CGRect(origin:.zero,size:screen.frame.size))
+        document.onMutation = { [weak self] in self?.clearTranslationOverlay(); self?.needsDisplay = true }
+        textEditor.onChange = { [weak self] in self?.cachedRevision = -1; self?.cachedLiveID = nil; self?.needsDisplay = true }
+        appearanceObservation = presentation.$cornerRadius.dropFirst().sink { [weak self] _ in
+            self?.commitTextEditing(); self?.needsDisplay = true
+        }
+        observation = document.objectWillChange.sink { [weak self] in
+            guard let self, !self.updatePending else { return }
+            self.updatePending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.updatePending = false
+                if self.document.tool != .text { self.commitTextEditing() }
+                self.window?.invalidateCursorRects(for: self); self.needsDisplay = true
+                if !self.selection.isEmpty { self.onChange?() }
+            }
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+    override func updateTrackingAreas() { if let tracking { removeTrackingArea(tracking) }; let area = NSTrackingArea(rect:bounds,options:[.mouseMoved,.mouseEnteredAndExited,.activeAlways,.inVisibleRect],owner:self); addTrackingArea(area); tracking = area; super.updateTrackingAreas() }
+    func commitTextEditing() { textEditor.commit() }
+    func cancelTextEditing() { textEditor.cancel() }
+    func applyTranslationOverlay(_ overlay: CaptureTranslationOverlay) {
+        translationOverlay = overlay
+        presentation.hasTranslationOverlay = !overlay.isEmpty
+        presentation.isTranslationOverlayVisible = !overlay.isEmpty
+        needsDisplay = true
+    }
+    @discardableResult func toggleTranslationOverlayVisibility() -> Bool {
+        guard translationOverlay != nil else { return false }
+        presentation.isTranslationOverlayVisible.toggle()
+        needsDisplay = true
+        return presentation.isTranslationOverlayVisible
+    }
+    func clearTranslationOverlay() {
+        let hadOverlay = translationOverlay != nil || presentation.isTranslating || presentation.hasTranslationOverlay
+        translationOverlay = nil
+        presentation.hasTranslationOverlay = false
+        presentation.isTranslationOverlayVisible = false
+        if hadOverlay { onSelectionInvalidated?() }
+    }
+    @discardableResult func replaceInitialBackground(_ image: CGImage) -> Bool {
+        guard !isImageReady, replaceBackground(image) else { return false }
+        isImageReady = true
+        window?.backgroundColor = .black; window?.isOpaque = true
+        needsDisplay = true
+        // Loading an idle monitor must not take ownership from the monitor
+        // where the user has already started a selection.
+        if !selection.isEmpty { onChange?() }
+        return true
+    }
+    @discardableResult func replaceBackground(_ image: CGImage) -> Bool {
+        guard document.refreshBackground(image) else { return false }
+        cached = nil; cachedRevision = -1; cachedLiveID = nil; baseWrapper = nil; cachedWrapper = nil; needsDisplay = true; return true
+    }
+    override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); baseWrapper = nil; cachedWrapper = nil; cachedRevision = -1; cachedLiveID = nil }
+    func setDetectedWindows(_ list: [DetectedWindow]) {
+        detectedWindows = list; hoveredWindow = nil; pendingWindowClick = nil
+        let location = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+        setHoveredWindow(location.flatMap(windowIndex(at:)))
+    }
+    /// The window that a click would select now, if any.
+    var highlightedWindow: DetectedWindow? {
+        guard selection.isEmpty, let hoveredWindow, hoveredWindow < detectedWindows.count else { return nil }
+        return detectedWindows[hoveredWindow]
+    }
+    private func windowIndex(at point: CGPoint) -> Int? {
+        guard selection.isEmpty, bounds.contains(point) else { return nil }
+        return CaptureGeometry.frontmostIndex(at: point, in: detectedWindows.map(\.rect))
+    }
+    private func setHoveredWindow(_ index: Int?) {
+        guard index != hoveredWindow else { return }
+        hoveredWindow = index; needsDisplay = true
+    }
+    private func drawWindowHighlight(_ highlighted: DetectedWindow) {
+        let border = NSBezierPath(rect: highlighted.rect.insetBy(dx: 1, dy: 1)); border.lineWidth = 2
+        NSColor.controlAccentColor.setStroke(); border.stroke()
+        guard settings.captureInfo, let pixels = CaptureGeometry.pixelRect(highlighted.rect, viewSize: bounds.size, imageSize: document.size) else { return }
+        let size = "\(Int(pixels.width)) × \(Int(pixels.height)) px"
+        drawLabel(highlighted.owner.isEmpty ? size : "\(highlighted.owner) · \(size)", at: CGPoint(x: highlighted.rect.minX, y: max(8, highlighted.rect.minY - 29)))
+    }
+    /// Selection keyboard nudge, in view points, kept inside the display.
+    @discardableResult func nudgeSelection(by offset: CGPoint) -> Bool {
+        guard !selection.isEmpty, current == nil, !isDraggingSelection else { return false }
+        let origin = CGPoint(x: min(bounds.width - selection.width, max(0, selection.minX + offset.x)),
+                             y: min(bounds.height - selection.height, max(0, selection.minY + offset.y)))
+        // At a display edge the key is still consumed: it belongs to the selection.
+        guard origin != selection.origin else { return true }
+        clearTranslationOverlay()
+        selection.origin = origin; needsDisplay = true; onChange?(); return true
+    }
+    /// Renders only the mark in progress, over the already composed marks,
+    /// inside the mark's own painted extent. The pixels match the committed
+    /// render because obscure styles sample the same composed area.
+    func inProgressPreview(_ mark: ImageMark, over composed: CGImage? = nil) -> (image: CGImage, rect: CGRect)? {
+        guard let first = mark.points.first else { return nil }
+        let base = composed ?? cached ?? image
+        var extent = mark.points.reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
+        if mark.tool == .number { extent = extent.union(ImageRenderer.numberBounds(mark)) }
+        // Arrow heads reach max(18, width × 4) beyond the end point.
+        let reach = max(18, mark.width * 4) + 4
+        let region = extent.insetBy(dx: -reach, dy: -reach).integral.intersection(CGRect(origin: .zero, size: document.size))
+        guard !region.isNull, !region.isEmpty, let piece = base.cropping(to: region) else { return nil }
+        var local = mark
+        local.points = mark.points.map { CGPoint(x: $0.x - region.minX, y: $0.y - region.minY) }
+        guard let rendered = ImageRenderer.render(image: piece, marks: [local]) else { return nil }
+        let sx = bounds.width / document.size.width, sy = bounds.height / document.size.height
+        return (rendered, CGRect(x: region.minX * sx, y: region.minY * sy, width: region.width * sx, height: region.height * sy))
+    }
+    func croppedImage(includeTranslationOverlay: Bool = true) -> CGImage? {
+        guard isImageReady, let rect = CaptureGeometry.pixelRect(selection, viewSize: bounds.size, imageSize: document.size),
+              let rawCrop = document.flattened()?.cropping(to: rect) else { return nil }
+        let crop: CGImage
+        if includeTranslationOverlay, presentation.isTranslationOverlayVisible, let overlay = translationOverlay,
+           let withTranslation = overlay.composited(onto: rawCrop, pointScale: document.size.width / bounds.width) {
+            crop = withTranslation
+        } else {
+            crop = rawCrop
+        }
+        return CaptureImageOutput.rounded(crop, radius: effectiveCornerRadius * document.size.width / bounds.width)
+    }
+    private var effectiveCornerRadius: CGFloat { min(max(0,presentation.cornerRadius), min(selection.width,selection.height)/2) }
+    private var selectionPath: NSBezierPath { NSBezierPath(roundedRect:selection,xRadius:effectiveCornerRadius,yRadius:effectiveCornerRadius) }
+    override func resetCursorRects() {
+        let area = selection.intersection(bounds)
+        if document.tool == .number && !area.isEmpty {
+            // A full-window crosshair can win over the numbered cursor where
+            // the two cursor rectangles overlap.
+            let surrounding = [
+                CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: area.minY - bounds.minY),
+                CGRect(x: bounds.minX, y: area.maxY, width: bounds.width, height: bounds.maxY - area.maxY),
+                CGRect(x: bounds.minX, y: area.minY, width: area.minX - bounds.minX, height: area.height),
+                CGRect(x: area.maxX, y: area.minY, width: bounds.maxX - area.maxX, height: area.height)
+            ]
+            for rect in surrounding where !rect.isEmpty { addCursorRect(rect, cursor: .crosshair) }
+        } else {
+            addCursorRect(bounds, cursor: .crosshair)
+        }
+        if !area.isEmpty { addCursorRect(area, cursor: toolCursor.cursor(document: document, pending: current)) }
+        // With the selection tool, edges and handles show the matching resize cursor.
+        if !selection.isEmpty, document.tool == .select {
+            for index in [1, 3, 5, 7] { if let strip = edgeHitRect(index) { addCursorRect(strip, cursor: Self.resizeCursor(forHandle: index)) } }
+            for index in 0..<8 where handleRects[index] != nil || index % 2 == 0 { addCursorRect(handleHitRect(index), cursor: Self.resizeCursor(forHandle: index)) }
+        }
+        for child in subviews where !child.isHidden && (child.identifier?.rawValue.hasPrefix("capture-") ?? false) {
+            addCursorRect(child.frame, cursor: .arrow)
+        }
+    }
+    private var handles: [CGPoint] { [CGPoint(x:selection.minX,y:selection.minY),CGPoint(x:selection.midX,y:selection.minY),CGPoint(x:selection.maxX,y:selection.minY),CGPoint(x:selection.maxX,y:selection.midY),CGPoint(x:selection.maxX,y:selection.maxY),CGPoint(x:selection.midX,y:selection.maxY),CGPoint(x:selection.minX,y:selection.maxY),CGPoint(x:selection.minX,y:selection.midY)] }
+    /// Side of the square handles, shrunk for small selections.
+    private var handleSide: CGFloat { min(8, max(5, min(selection.width, selection.height) / 4)) }
+    /// Eight square handles: corners and edge midpoints, in the order of
+    /// `handles`. Midpoint handles are omitted (nil) when the edge is too
+    /// short to show them apart from the corners.
+    var handleRects: [CGRect?] {
+        let side = handleSide, minimumEdge = side * 3 + 6
+        return handles.enumerated().map { index, center in
+            if index == 1 || index == 5, selection.width < minimumEdge { return nil }
+            if index == 3 || index == 7, selection.height < minimumEdge { return nil }
+            return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        }
+    }
+    /// Pointer area that grabs each handle: larger than the square itself.
+    private func handleHitRect(_ index: Int) -> CGRect {
+        let center = handles[index], reach = max(7, handleSide / 2 + 4)
+        return CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
+    }
+    /// Thin strips along each edge (between the corners) that resize that edge.
+    private func edgeHitRect(_ index: Int) -> CGRect? {
+        let r = selection, band: CGFloat = 4, corner = max(7, handleSide / 2 + 4)
+        switch index {
+        case 1: return r.width > corner * 2 ? CGRect(x: r.minX + corner, y: r.minY - band, width: r.width - corner * 2, height: band * 2) : nil
+        case 5: return r.width > corner * 2 ? CGRect(x: r.minX + corner, y: r.maxY - band, width: r.width - corner * 2, height: band * 2) : nil
+        case 7: return r.height > corner * 2 ? CGRect(x: r.minX - band, y: r.minY + corner, width: band * 2, height: r.height - corner * 2) : nil
+        case 3: return r.height > corner * 2 ? CGRect(x: r.maxX - band, y: r.minY + corner, width: band * 2, height: r.height - corner * 2) : nil
+        default: return nil
+        }
+    }
+    func resizeHandle(at point: CGPoint) -> Int? {
+        guard !selection.isEmpty else { return nil }
+        let anchors = handles
+        let hit = (0..<8).filter { handleHitRect($0).contains(point) }.min {
+            hypot(anchors[$0].x - point.x, anchors[$0].y - point.y) < hypot(anchors[$1].x - point.x, anchors[$1].y - point.y)
+        }
+        return hit ?? [1, 3, 5, 7].first { edgeHitRect($0)?.contains(point) == true }
+    }
+    /// Resize cursor for each handle: ↔ for left/right, ↕ for top/bottom,
+    /// diagonal for corners (the view is flipped, so minY is the top).
+    static func resizeCursor(forHandle index: Int) -> NSCursor {
+        let positions: [NSCursor.FrameResizePosition] = [.topLeft, .top, .topRight, .right, .bottomRight, .bottom, .bottomLeft, .left]
+        return NSCursor.frameResize(position: positions[index], directions: .all)
+    }
+    private var selectionColor: NSColor { PinAppearance.color(settings.captureSelectionColor) }
+    private func drawSelectionHandles() {
+        let color = selectionColor
+        let rgb = color.usingColorSpace(.sRGB) ?? color
+        let light = rgb.redComponent * 0.2126 + rgb.greenComponent * 0.7152 + rgb.blueComponent * 0.0722 > 0.8
+        // A contrasting outline keeps the squares visible on any screenshot.
+        let outline = light ? NSColor.black.withAlphaComponent(0.55) : NSColor.white
+        for rect in handleRects.compactMap({ $0 }) {
+            let square = NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5)
+            color.setFill(); square.fill()
+            outline.setStroke(); square.lineWidth = 1; square.stroke()
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard isImageReady else {
+            // Accept input immediately, but keep the surface transparent until
+            // the snapshot arrives so its feedback cannot enter the background.
+            NSColor.clear.setFill(); dirtyRect.fill(using:.copy)
+            return
+        }
+        if baseWrapper == nil { baseWrapper = NSImage(cgImage:image,size:bounds.size) }
+        baseWrapper?.draw(in:bounds,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+        if !selection.isEmpty {
+            // While a size slider restyles the latest mark, every other mark is
+            // composed once and only that mark is redrawn, in its own region.
+            let live = current == nil ? document.liveAdjustedMark : nil
+            if let live {
+                if cachedLiveID != live.id {
+                    let others = document.marks.dropLast().filter { $0.id != textEditor.editingMarkID }
+                    cached = others.isEmpty ? nil : ImageRenderer.render(image: image, marks: Array(others))
+                    cachedWrapper = cached.map { NSImage(cgImage:$0,size:bounds.size) }
+                    cachedLiveID = live.id; cachedRevision = -1
+                }
+            } else if cachedRevision != document.revision || cachedLiveID != nil {
+                let visibleMarks = document.marks.filter { $0.id != textEditor.editingMarkID }
+                // Without marks the selection shows the base image already drawn.
+                cached = visibleMarks.isEmpty ? nil : ImageRenderer.render(image: image, marks: visibleMarks)
+                cachedWrapper = cached.map { NSImage(cgImage:$0,size:bounds.size) }
+                cachedRevision = document.revision; cachedLiveID = nil
+            }
+            NSGraphicsContext.saveGraphicsState(); selectionPath.addClip()
+            cachedWrapper?.draw(in:bounds,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+            // A drag updates only the mark's own region, never the full display.
+            if let overlay = current ?? live, let preview = inProgressPreview(overlay) {
+                NSImage(cgImage:preview.image,size:preview.rect.size).draw(in:preview.rect,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+            }
+            if let translationOverlay, presentation.isTranslationOverlayVisible {
+                translationOverlay.draw(in: selection, scale: 1)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        let highlighted = highlightedWindow
+        // Dim the display while choosing a region. A settled selection uses
+        // the full desktop brightness, including during moves and resizes.
+        let drawingNewSelection = isDraggingSelection && dragging < 0
+        if selection.width < 2 || selection.height < 2 || drawingNewSelection {
+            let dim = NSBezierPath(rect: bounds)
+            if !selection.isEmpty { dim.append(selectionPath) }
+            else if let highlighted { dim.appendRect(highlighted.rect) }
+            dim.windingRule = .evenOdd
+            NSColor.black.withAlphaComponent(0.36).setFill()
+            dim.fill()
+        }
+        if !selection.isEmpty {
+            selectionColor.setStroke(); let border = selectionPath; border.lineWidth = 1; border.stroke()
+            if document.tool == .select { drawSelectionHandles() }
+            if settings.captureInfo || !feedback.isEmpty, let pixels = CaptureGeometry.pixelRect(selection,viewSize:bounds.size,imageSize:document.size) {
+                let text = feedback.isEmpty ? "\(Int(pixels.minX)),\(Int(pixels.minY))  \(Int(pixels.width)) × \(Int(pixels.height)) px" : feedback
+                drawLabel(text,at:CGPoint(x:selection.minX,y:max(8,selection.minY-29)))
+            }
+        } else {
+            if let highlighted { drawWindowHighlight(highlighted) }
+            drawLabel(detectedWindows.isEmpty ? "拖动框选 · Esc 退出" : "拖动框选或单击窗口 · Esc 退出",at:CGPoint(x:bounds.midX,y:24),centered:true)
+        }
+        if settings.captureMagnifier && (selection.isEmpty || isDraggingSelection) { drawMagnifier() }
+    }
+    private func drawLabel(_ text: String,at anchor: CGPoint,centered: Bool = false) {
+        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.monospacedSystemFont(ofSize:11,weight:.medium),.foregroundColor:NSColor.white]
+        let size = (text as NSString).size(withAttributes:attrs)
+        // Measured text keeps its 5 pt padded background 8 pt from both display edges.
+        let x = min(max(13, centered ? anchor.x - size.width / 2 : anchor.x), bounds.width - size.width - 13)
+        let origin = CGPoint(x: x, y: anchor.y); NSColor.black.withAlphaComponent(0.65).setFill(); NSBezierPath(roundedRect:CGRect(x:origin.x-5,y:origin.y-4,width:size.width+10,height:size.height+8),xRadius:4,yRadius:4).fill(); (text as NSString).draw(at:origin,withAttributes:attrs)
+    }
+    func magnifierFrame(at p: CGPoint) -> CGRect {
+        CGRect(x: p.x+122 < bounds.width ? p.x+23 : p.x-122, y: p.y+130 < bounds.height ? p.y+23 : p.y-130, width: 96, height: 96)
+    }
+    /// The 16 × 16 pixel sample and where its on-screen part lands in the
+    /// magnifier. Near a display edge the missing part stays empty instead of
+    /// stretching the remaining pixels away from the crosshair.
+    func magnifierSample(at p: CGPoint) -> (pixels: CGRect, destination: CGRect)? {
+        let target = magnifierFrame(at: p), asset = pixelPoint(p)
+        let sample = CGRect(x: floor(asset.x) - 8, y: floor(asset.y) - 8, width: 16, height: 16)
+        let visible = sample.intersection(CGRect(origin: .zero, size: document.size))
+        guard !visible.isNull, !visible.isEmpty else { return nil }
+        let scale = target.width / sample.width
+        return (visible, CGRect(x: target.minX + (visible.minX - sample.minX) * scale, y: target.minY + (visible.minY - sample.minY) * scale,
+                                width: visible.width * scale, height: visible.height * scale))
+    }
+    private func invalidateMagnifier(at p: CGPoint) {
+        guard p != .zero else { return }
+        setNeedsDisplay(magnifierFrame(at: p).insetBy(dx: -6, dy: -6))
+    }
+    private func drawMagnifier() {
+        guard pointer != .zero, let sample = magnifierSample(at: pointer), let piece = image.cropping(to: sample.pixels) else { return }
+        let target = magnifierFrame(at: pointer)
+        NSColor.windowBackgroundColor.setFill(); NSBezierPath(roundedRect:target.insetBy(dx:-3,dy:-3),xRadius:5,yRadius:5).fill()
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current?.imageInterpolation = .none; NSImage(cgImage:piece,size:sample.destination.size).draw(in:sample.destination,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil); NSGraphicsContext.restoreGraphicsState()
+        NSColor.systemBlue.setStroke(); let cross = NSBezierPath(); cross.move(to:CGPoint(x:target.midX,y:target.minY)); cross.line(to:CGPoint(x:target.midX,y:target.maxY)); cross.move(to:CGPoint(x:target.minX,y:target.midY)); cross.line(to:CGPoint(x:target.maxX,y:target.midY)); cross.lineWidth = 1; cross.stroke()
+    }
+    private func pixelPoint(_ p: CGPoint) -> CGPoint { CGPoint(x:p.x*document.size.width/bounds.width,y:p.y*document.size.height/bounds.height) }
+    private func isOverCaptureChrome(_ point: CGPoint) -> Bool {
+        subviews.contains { !$0.isHidden && ($0.identifier?.rawValue.hasPrefix("capture-") ?? false) && $0.frame.contains(point) }
+    }
+    private func updateNumberHover(at point: CGPoint) {
+        toolCursor.moved(to: point)
+        guard isImageReady, document.tool == .number, !isOverCaptureChrome(point) else { return }
+        if selection.contains(point) { toolCursor.cursor(document: document, pending: current).set() }
+        else if bounds.contains(point) { NSCursor.crosshair.set() }
+    }
+    override func mouseEntered(with event: NSEvent) { updateNumberHover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseMoved(with event: NSEvent) {
+        let previous = pointer
+        pointer = convert(event.locationInWindow,from:nil)
+        updateNumberHover(at: pointer)
+        if !isDraggingSelection { setHoveredWindow(windowIndex(at: pointer)) }
+        // Only the magnifier follows the pointer; redraw its old and new area.
+        guard selection.isEmpty, isImageReady, settings.captureMagnifier else { return }
+        invalidateMagnifier(at: previous); invalidateMagnifier(at: pointer)
+    }
+    override func mouseExited(with event: NSEvent) {
+        // Leaving for another display must not leave a stale magnifier behind.
+        toolCursor.moved(to: convert(event.locationInWindow, from: nil))
+        guard !isDraggingSelection, current == nil else { return }
+        setHoveredWindow(nil)
+        invalidateMagnifier(at: pointer); pointer = .zero
+    }
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow,from:nil)
+        // SwiftUI may forward presses on padding, disabled controls or icon
+        // holes to its parent. Chrome never starts a canvas selection gesture.
+        guard !isOverCaptureChrome(point) else { return }
+        if presentation.isRadiusPopoverPresented { presentation.isRadiusPopoverPresented = false; return }
+        start = point; pointer = start; feedback = ""
+        if document.tool == .text && selection.contains(start) {
+            window?.makeKeyAndOrderFront(nil)
+            textEditor.begin(at: start, pixelScale: document.size.width / bounds.width, allowedRect: selection, cornerRadius: effectiveCornerRadius)
+            return
+        }
+        textEditor.commit(); window?.makeKeyAndOrderFront(nil); window?.makeFirstResponder(self)
+        if event.clickCount == 2 && document.tool == .select && selection.contains(start) { onComplete?(); return }
+        if document.tool != .select && !selection.isEmpty {
+            guard selection.contains(start) else { return }
+            current = document.makeMark(at: pixelPoint(start), pixelScale: document.size.width / bounds.width)
+            if current?.tool == .number {
+                toolCursor.cursor(document: document, pending: current).set()
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+            }
+            return
+        }
+        // With no selection yet, a press on a window may become a click that
+        // selects it; moving beyond the slop turns it into a normal drag.
+        pendingWindowClick = selection.isEmpty ? windowIndex(at: start) : nil
+        original = selection; dragging = resizeHandle(at: start) ?? (selection.contains(start) ? 8 : -1)
+        if (0..<8).contains(dragging) { resizeAnchor = handles[dragging] }
+        if selection.isEmpty { dragging = -1 }; if dragging == -1 { selection = CGRect(origin:start,size:.zero) }; isDraggingSelection = true; needsDisplay = true
+    }
+    override func mouseDragged(with event: NSEvent) {
+        let p = convert(event.locationInWindow,from:nil), point = CGPoint(x:min(bounds.width,max(0,p.x)),y:min(bounds.height,max(0,p.y))); pointer = point
+        if current != nil { let clipped = CGPoint(x:min(selection.maxX,max(selection.minX,point.x)),y:min(selection.maxY,max(selection.minY,point.y))); if current?.tool == .pen || current?.isBrush == true { current?.points.append(pixelPoint(clipped)) } else { current?.points[1] = pixelPoint(clipped) }; needsDisplay = true; return }
+        guard isDraggingSelection else { return }
+        if pendingWindowClick != nil {
+            guard hypot(point.x - start.x, point.y - start.y) > Self.windowClickSlop else { return }
+            pendingWindowClick = nil; setHoveredWindow(nil)
+        }
+        if dragging == 8 { selection.origin = CGPoint(x:min(bounds.width-original.width,max(0,original.minX+point.x-start.x)),y:min(bounds.height-original.height,max(0,original.minY+point.y-start.y))) }
+        else if dragging >= 0 {
+            // Dragging anywhere along a longer handle preserves the pointer's
+            // offset from the edge instead of snapping the edge to the pointer.
+            let edge = CGPoint(x:min(bounds.width,max(0,resizeAnchor.x+point.x-start.x)),
+                               y:min(bounds.height,max(0,resizeAnchor.y+point.y-start.y)))
+            var x1=original.minX,y1=original.minY,x2=original.maxX,y2=original.maxY
+            if [0,6,7].contains(dragging) { x1=edge.x }; if [2,3,4].contains(dragging) { x2=edge.x }; if [0,1,2].contains(dragging) { y1=edge.y }; if [4,5,6].contains(dragging) { y2=edge.y }
+            selection=CGRect(x:min(x1,x2),y:min(y1,y2),width:abs(x2-x1),height:abs(y2-y1))
+        } else { selection=CGRect(x:min(start.x,point.x),y:min(start.y,point.y),width:abs(start.x-point.x),height:abs(start.y-point.y)) }
+        if selection != original { clearTranslationOverlay() }
+        needsDisplay = true; onChange?()
+    }
+    override func mouseUp(with event: NSEvent) {
+        if let mark = current {
+            current = nil
+            let point = convert(event.locationInWindow, from: nil)
+            toolCursor.didPlace(mark, at: point)
+            if mark.tool == .number || mark.isBrush || mark.points.count > 2 || mark.rect.width > 1 || mark.rect.height > 1 { document.append(mark) }
+            if mark.tool == .number { updateNumberHover(at: point) }
+        }
+        if let index = pendingWindowClick, index < detectedWindows.count {
+            selection = detectedWindows[index].rect; hoveredWindow = nil
+        }
+        pendingWindowClick = nil
+        isDraggingSelection = false; needsDisplay = true; onChange?()
+        window?.invalidateCursorRects(for: self)
+        onSelectionCommitted?()
+    }
+}
