@@ -62,6 +62,12 @@ jobs:
         shell: bash
         run: |
           signing_dir="$RUNNER_TEMP/inktray-signing"
+          if [[ -f "$signing_dir/trust-added" ]]; then
+            certificate="$signing_dir/certificate.cer"
+            fingerprint="$(shasum -a 1 "$certificate" | awk '{print toupper($1)}')"
+            sudo -n security remove-trusted-cert -d "$certificate"
+            sudo -n security delete-certificate -Z "$fingerprint" /Library/Keychains/System.keychain
+          fi
           if [[ -f "$signing_dir/inktray-signing.keychain-db" ]]; then
             security delete-keychain "$signing_dir/inktray-signing.keychain-db"
           fi

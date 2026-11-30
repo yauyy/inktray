@@ -24,6 +24,27 @@ fingerprint="$(/usr/bin/shasum -a 1 "$certificate" | awk '{print toupper($1)}')"
   -P "$INKTRAY_CI_SIGNING_PASSWORD" -x -T /usr/bin/codesign
 /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
   -s -k "$keychain_password" "$keychain" > /dev/null
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+  /usr/bin/security list-keychains -d user -s "$keychain"
+fi
+
+# Some macOS runners require a trusted anchor even when signing by fingerprint.
+probe="$signing_dir/signing-probe"
+cp /usr/bin/true "$probe"
+sign_probe=(/usr/bin/codesign --force --sign "$fingerprint" --keychain "$keychain" --timestamp=none "$probe")
+if ! "${sign_probe[@]}" 2> "$signing_dir/signing-probe.log"; then
+  cat "$signing_dir/signing-probe.log" >&2
+  /usr/bin/security find-identity -p codesigning "$keychain"
+  if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+    echo "Temporary CI certificate trust requires a GitHub-hosted runner." >&2
+    exit 1
+  fi
+  sudo -n /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign \
+    -k /Library/Keychains/System.keychain "$certificate"
+  touch "$signing_dir/trust-added"
+  "${sign_probe[@]}"
+fi
+/usr/bin/codesign --verify "$probe"
 /usr/bin/security lock-keychain "$keychain"
 
 # Match the fixed signing profile consumed by local_signing.py.
