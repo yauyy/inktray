@@ -1,26 +1,47 @@
 # 映译 Inktray
 
-映译是 macOS 菜单栏里的截图、标注、录屏、文字识别和翻译工具。应用免登录，截图和文字默认在本机处理。
+<img src="design/app-icon/brand/png/inktray-128.png" width="72" alt="映译图标">
 
-## 功能
+映译是 macOS 菜单栏里的截图和翻译工具。它支持截图标注、录屏、文字识别和本地模型翻译。应用免登录，截图和文字默认在本机处理。
 
-- 支持框选截图、显示器截图和横纵向长截图。选区旁可直接标注、裁剪、复制、保存或贴图。
-- 底部工具栏和右侧操作栏可拖拽排序、隐藏单项和恢复默认。
-- 贴图悬浮在桌面上，支持拖动、右键操作和按 Esc 关闭。
-- 截图可直接取字或翻译。也可以打开独立翻译窗口，输入或粘贴文字。
-- 文字识别可使用 macOS 系统识别或本地模型。翻译使用 LM Studio 等本地模型服务，服务地址和模型可在设置中配置。
-- 录屏支持暂停、继续和预览，可分别选择系统声音与麦克风，并导出 MP4 或 GIF。
-- 全局快捷键可自定义，设置时会检测与系统的冲突。
+## 下载与安装
+
+需要 macOS 15 或更新版本。打开「 → 关于本机」，根据「芯片」或「处理器」选择对应的安装包。 [下载最新版](https://github.com/yauyy/inktray/releases/latest)
+
+| 关于本机显示 | 下载的 DMG |
+| --- | --- |
+| Apple 芯片 | 文件名以 `-arm64.dmg` 结尾 |
+| Intel 处理器 | 文件名以 `-x86_64.dmg` 结尾 |
+
+打开 DMG，把「映译」拖到「应用程序」，再从「应用程序」里打开映译。
+
+### 首次打开时出现「Apple 无法验证」
+
+当前安装包使用开发签名，尚未经过 Apple 公证。请确认 DMG 来自本仓库的发布页，并将文件的 SHA-256 与发布说明中的校验值核对。确认来源可信、校验一致，并决定继续使用后，可以在 macOS 中为映译单独授权。 [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+
+核对时，在「终端」输入 `shasum -a 256` 后加一个空格，把下载的 DMG 拖进窗口，再按回车。输出开头的一串字符就是校验值。
+
+1. 从「应用程序」里尝试打开映译，在提示里点「完成」。
+2. 打开「系统设置 → 隐私与安全性」，向下找到「安全性」里的映译提示，点「仍要打开」。
+3. 根据 macOS 接下来的提示确认。
+
+## 使用映译
+
+点击菜单栏图标，就可以发起截图、长截图、取字、翻译和录屏。首次截图或录屏时，按 macOS 提示授予屏幕录制权限。使用麦克风录音时，再授予麦克风权限。
+
+- **截图与贴图** · 支持框选、显示器和横纵向长截图。选区旁可标注、裁剪、复制、保存或贴图，截图工具栏支持拖拽排序和恢复默认。
+- **识别与翻译** · 可用 macOS 系统识别离线取字，也可以选择本地模型。翻译支持截图和独立文字窗口。
+- **录屏与快捷键** · 支持暂停、继续和预览，可选择系统声音和麦克风，导出 MP4 或 GIF。全局快捷键可自定义。
+
+使用本地模型时，请先在 LM Studio 等工具中启动本机服务，再到「设置 → 翻译引擎」或「设置 → 文字识别」配置服务地址并选择模型。
 
 ## 检查更新
 
-右键点击菜单栏图标并选择「检查更新」，或在「设置 → 关于」点击同名按钮。应用查询 GitHub 的正式发布记录并在本机比较版本号。发现新版本后，可打开发布页查看说明和下载。 [GitHub Releases](https://github.com/yauyy/inktray/releases)
+右键点击菜单栏图标并选择「检查更新」，或在「设置 → 关于」点击同名按钮。映译会查询 GitHub 的发布记录并在本机比较版本号。发现新版本后，可打开发布页下载。 [版本记录](https://github.com/yauyy/inktray/releases)
 
-正式发布使用 `v0.0.1` 这样的三段式版本标签。首次正式上线前，版本和构建号保持 **0.0.1** 和 **1**，统一读取 `Resources/Info.plist`。
+## 开发与发布
 
-## 构建与检查
-
-需要 macOS 15 或更高版本和 Swift 6 工具链。新机器首次构建前创建固定的本地签名身份。
+使用 macOS 26 SDK 和 Swift 6 工具链构建，例如 Xcode 26.3。构建产物的最低运行版本是 macOS 15。新机器首次构建前初始化固定的本地签名。
 
 ```sh
 python3 scripts/local_signing.py setup
@@ -33,19 +54,12 @@ zsh scripts/build.sh
 zsh scripts/check.sh
 ```
 
-应用输出到 `build/Inktray.app`。构建复用项目外钥匙串中的签名身份，使本机截图权限可跨构建继续使用。公开分发需另行签名和公证。
+应用输出到 `build/Inktray.app`。本地构建会复用固定签名身份，使截图权限可以跨构建继续使用。
 
-## 自动打包与发布
+版本号和构建号由 `Resources/Info.plist` 提供。推送与版本号一致的 `vX.Y.Z` 标签后，GitHub Actions 会用独立的固定开发签名构建并验证两种 DMG，再上传到该标签的 GitHub Release。手动运行 **macOS DMG** 可以从运行记录的 Artifacts 下载包做验证。 [发布工作流](.github/workflows/release.yml)
 
-推送与 `Resources/Info.plist` 版本一致的标签（例如 `v0.0.1`），GitHub Actions 会分别构建 Apple 芯片和 Intel 版 DMG。两包验证通过后，工作流会把它们上传到同一个 GitHub Release。
-
-也可以在 Actions 里手动运行 **macOS DMG** 验证打包，从运行结束后的 Artifacts 下载两包。手动运行只生成供验证的产物。
-
-工作流通过仓库的 `INKTRAY_CI_SIGNING_P12` 和 `INKTRAY_CI_SIGNING_PASSWORD` Actions 密钥使用独立的固定开发签名。DMG 内的应用尚未经过 Apple 公证，下载后可能被 macOS 拦截。
+自动打包从仓库的 Actions Secrets 读取 `INKTRAY_CI_SIGNING_P12` 和 `INKTRAY_CI_SIGNING_PASSWORD`。
 
 ## 设计与资源
 
-- 本地界面采用 SwiftUI 和 AppKit。协作规范见 [AGENTS.md](AGENTS.md)。
-- 应用图标与菜单栏图标共用 `Resources/BrandIcon.json`。 [品牌图标预览](design/app-icon/brand/index.html)
-- 可用 `python3 scripts/generate_brand_assets.py` 重新生成品牌图标，再运行 `python3 scripts/generate_interface_icons.py` 和 `python3 scripts/sync-interface-icon-previews.py` 同步原生图标及预览。
-- 发音词典的来源和许可随 [CMUdict 资源](Resources/Pronunciation/SOURCE.md) 一并提供。
+映译使用 SwiftUI 和 AppKit 构建。项目包含协作规范、品牌图标预览及发音词典的来源和许可。 [协作规范](AGENTS.md) · [品牌图标](design/app-icon/brand/index.html) · [CMUdict 资源](Resources/Pronunciation/SOURCE.md)
