@@ -80,6 +80,10 @@ import Combine
         input.setAccessibilityHelp("内容自适应；拖动边框移动，右下角整体缩放，顶部旋转；回车换行，Command 加回车完成，Esc 取消。")
         input.onCommit = { [weak self] in self?.commit() }; input.onCancel = { [weak self] in self?.cancel() }
         input.onResign = { [weak self] in if self?.gesture == nil { self?.commit(restoreFocus:false) } }
+        input.onAdjustSize = { [weak self] event in
+            guard let self, self.gesture == nil, self.document.tool == .text else { return false }
+            return self.document.adjustAnnotationSize(with: event)
+        }
         let controls = TextBoxResizeChrome(frame:host.bounds); controls.autoresizingMask = [.width,.height]
         controls.onBegin = { [weak self] kind,p in
             guard let self else { return }; self.beginTransform(kind,at:p)
@@ -166,7 +170,7 @@ import Combine
     func cancel() { guard !finishing,editor != nil else { return }; finishing = true; finish(restoreFocus:true) }
     private func finish(restoreFocus:Bool) {
         let old = editor; editor = nil; mark = nil; document.commitPendingText = nil
-        old?.onResign = nil; old?.onCommit = nil; old?.onCancel = nil
+        old?.onResign = nil; old?.onCommit = nil; old?.onCancel = nil; old?.onAdjustSize = nil
         clippingView?.removeFromSuperview(); chrome?.removeFromSuperview(); clippingView = nil; transformView = nil; chrome = nil; gesture = nil
         if restoreFocus,let host { host.window?.makeFirstResponder(host) }
         finishing = false; host?.needsDisplay = true; onChange?()
@@ -188,6 +192,11 @@ import Combine
     var onCommit:(() -> Void)?
     var onCancel:(() -> Void)?
     var onResign:(() -> Void)?
+    var onAdjustSize: ((NSEvent) -> Bool)?
+    override func scrollWheel(with event: NSEvent) {
+        if !hasMarkedText(), onAdjustSize?(event) == true { return }
+        super.scrollWheel(with: event)
+    }
     override func cancelOperation(_ sender:Any?) { if hasMarkedText() { super.cancelOperation(sender) } else { onCancel?() } }
     override func keyDown(with event:NSEvent) {
         if event.keyCode == 53,!hasMarkedText() { onCancel?(); return }

@@ -106,7 +106,7 @@ import ImageIO
         }
 
         let ordinary = PinnedImageController(image: portrait, frame: first.panel.frame)
-        defer { ordinary.close() }
+        defer { ordinary.closeWithoutConfirmation() }
         try require(!ordinary.makeMenu().items.contains { $0.title == "编辑与标注" },
                     "The long-result edit hook unexpectedly changed ordinary pin menus")
 
@@ -129,7 +129,7 @@ import ImageIO
         let remainingPixels = try pixels(second.image)
         let expectedRemainingPixels = try pixels(landscape)
         try require(remainingPixels == expectedRemainingPixels, "Editing A changed result B's source image")
-        second.close()
+        second.closeWithoutConfirmation()
         try require(store.items.isEmpty, "Closing the remaining completed result left retained pins")
 
         return ["completedResultsUseBorderlessImagePins": "passed", "noAdditionalTitledResultWindow": "passed",

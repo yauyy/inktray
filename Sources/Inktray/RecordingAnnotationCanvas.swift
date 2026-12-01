@@ -18,7 +18,6 @@ import AppKit
     private var cursorTracking: NSTrackingArea?
     private var numberPreview: MediaCapturePanel?
     private var ownsHiddenCursor = false
-    private static let blankCursor = NSCursor(image: NSImage(size: CGSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
     private var documentRevision = -1
     private var editingID: UUID?
     private var committed: [RecordingAnnotationLayer] = []
@@ -106,7 +105,7 @@ import AppKit
 
     override func resetCursorRects() {
         if isInteractive {
-            addCursorRect(bounds, cursor: numberToolIsActive ? Self.blankCursor : toolCursor.cursor(document: document, pending: current))
+            addCursorRect(bounds, cursor: numberToolIsActive ? AnnotationCursor.hiddenNumber : toolCursor.cursor(document: document, pending: current))
             if let rect = shapeHandlesRect {
                 for region in ShapeResizeGeometry.cursorRegions(in: rect) {
                     let area = region.rect.intersection(bounds)
@@ -148,6 +147,18 @@ import AppKit
         updateNumberPreview()
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard isInteractive, current == nil, !shapeResize.isResizing, !textEditor.isEditing, bounds.contains(point),
+              document.adjustAnnotationSize(with: event) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        window?.invalidateCursorRects(for: self)
+        if numberToolIsActive { updateNumberPreview() }
+        else { toolCursor.cursor(document: document, pending: nil).set() }
+    }
+
     private func updateNumberPreview() {
         let location = NSEvent.mouseLocation
         guard numberToolIsActive, document.tool == .number, let window, window.isVisible,
@@ -155,18 +166,22 @@ import AppKit
             hideNumberPreview()
             return
         }
-        let preview = numberPreview ?? makeNumberPreview(for: window)
         let cursor = toolCursor.cursor(document: document, pending: current)
-        let image = cursor.image
-        let frame = CGRect(x: location.x - cursor.hotSpot.x, y: location.y + cursor.hotSpot.y - image.size.height,
-                           width: image.size.width, height: image.size.height)
-        let imageView = preview.contentView as? NSImageView
-        if imageView?.image !== image { imageView?.image = image }
-        if preview.frame != frame { preview.setFrame(frame, display: true) }
-        if !preview.isVisible { preview.orderFrontRegardless() }
+        if cursor === AnnotationCursor.hiddenNumber {
+            if numberPreview?.isVisible == true { numberPreview?.orderOut(nil) }
+        } else {
+            let preview = numberPreview ?? makeNumberPreview(for: window)
+            let image = cursor.image
+            let frame = CGRect(x: location.x - cursor.hotSpot.x, y: location.y + cursor.hotSpot.y - image.size.height,
+                               width: image.size.width, height: image.size.height)
+            let imageView = preview.contentView as? NSImageView
+            if imageView?.image !== image { imageView?.image = image }
+            if preview.frame != frame { preview.setFrame(frame, display: true) }
+            if !preview.isVisible { preview.orderFrontRegardless() }
+        }
         // The panel is UI-only. AppKit can reset a nonactivating window's
         // native cursor after mouse-up even while the pointer stays in it.
-        Self.blankCursor.set()
+        AnnotationCursor.hiddenNumber.set()
         NSCursor.setHiddenUntilMouseMoves(true)
         ownsHiddenCursor = true
     }

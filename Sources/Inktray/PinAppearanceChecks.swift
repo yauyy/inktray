@@ -5,6 +5,10 @@ import AppKit
     static func run(directory: URL) throws -> [String: Any] {
         let legacy = try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8))
         try require(legacy.pinAppearance == PinAppearance(), "Legacy settings did not migrate to the default pin appearance")
+        let previousClosePreference = try JSONDecoder().decode(UserSettings.self, from: Data(#"{"confirmBeforeClosingPins":false}"#.utf8))
+        try require(!previousClosePreference.confirmBeforeClosingPins && previousClosePreference.confirmBeforeDiscardingRecording,
+                    "An ordinary close preference must not turn off unsaved recording protection")
+        try checkDefaultBorderPixels()
         var settings = UserSettings()
         settings.pinAppearance.borderEnabled = true
         settings.pinAppearance.borderColor = "#FF8800"
@@ -52,6 +56,7 @@ import AppKit
         try require(first.appearance.borderWidth == 1 && first.appearance.highlightWidth == 6, "Invalid style widths were not bounded")
         return [
             "legacySettingsDefaultAppearance": "passed",
+            "defaultBorderUsesOneBackingPixel": "passed at 1× and 2×",
             "sqliteAppearanceRoundTrip": "passed",
             "customColorRoundTrip": "passed",
             "allExistingAndNewPinsUseSettings": "passed",
@@ -62,6 +67,41 @@ import AppKit
             "physicalFocusAndColorPicker": "not executed: requires native UI interaction"
         ]
     }
+
+    private static func checkDefaultBorderPixels() throws {
+        var appearance = PinAppearance()
+        try require(appearance.highlightStyle == .outline, "The default selected pin must use an outline")
+        for scale in [1, 2] {
+            let pixelWidth = 16 * scale
+            let expectedEdges = [0, pixelWidth - 1]
+            let inactive = try borderPixels(appearance, scale: scale, selected: false)
+            let selected = try borderPixels(appearance, scale: scale, selected: true)
+            try require(inactive.isEmpty && selected == expectedEdges, "Selected pin outline did not use one backing pixel")
+
+            appearance.borderEnabled = true
+            let regular = try borderPixels(appearance, scale: scale, selected: false)
+            try require(regular == expectedEdges, "Regular pin border did not use one backing pixel")
+            appearance.borderEnabled = false
+        }
+    }
+
+    private static func borderPixels(_ appearance: PinAppearance, scale: Int, selected: Bool) throws -> [Int] {
+        let pixels = 16 * scale
+        var bytes = [UInt8](repeating: 255, count: pixels * pixels * 4)
+        try bytes.withUnsafeMutableBytes { storage in
+            guard let context = CGContext(data: storage.baseAddress, width: pixels, height: pixels, bitsPerComponent: 8,
+                                          bytesPerRow: pixels * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw failure("Cannot create pin outline bitmap")
+            }
+            context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+            appearance.drawBorder(in: context, bounds: CGRect(x: 0, y: 0, width: 16, height: 16),
+                                  scale: CGFloat(scale), selected: selected, includeRegularBorder: true)
+        }
+        let rowStart = (pixels / 2) * pixels * 4
+        return (0..<pixels).filter { bytes[rowStart + $0 * 4] != 255 }
+    }
+
     private static func require(_ value: Bool, _ message: String) throws { if !value { throw failure(message) } }
     private static func failure(_ message: String) -> NSError { NSError(domain: "self-check.pin-appearance", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 }

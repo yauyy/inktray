@@ -77,10 +77,10 @@ import ImageIO
         first.recognize(); second.translate()
         try require(recognized.count == 2 && recognized[0].0 == expectedA && !recognized[0].1 && recognized[1].0 == expectedB && recognized[1].1,
                     "Recognition callback used the wrong pin or translation mode")
-        first.close()
+        first.closeWithoutConfirmation()
         try require(store.items.count == 1 && store.items[second.id] === second, "Closing A removed B or retained A")
         try require(!first.panel.isVisible && second.panel.isVisible, "Closing A changed the wrong panel visibility")
-        first.close()
+        first.closeWithoutConfirmation()
         try require(store.items.count == 1, "Repeated close affected the remaining pin")
         store.closeAll()
         try require(store.items.isEmpty && !second.panel.isVisible, "Closing all pins left retained/visible items")
@@ -93,7 +93,7 @@ import ImageIO
             try autoreleasepool {
                 let pin = store.pin(snapshot, at: CGRect(x: 48, y: 96, width: 158, height: 106))
                 weakPin = pin; weakPanel = pin.panel
-                pin.close()
+                pin.closeWithoutConfirmation()
                 try require(store.items.isEmpty, "Close cycle \(index) left an item in the store")
             }
             try require(weakPin == nil && weakPanel == nil, "Close cycle \(index) retained its controller or panel")
@@ -210,8 +210,8 @@ import ImageIO
         let hidden = PinnedImageController(image: first.image, frame: first.panel.frame)
         hidden.show(); hidden.panel.orderOut(nil)
         let closed = PinnedImageController(image: second.image, frame: second.panel.frame)
-        closed.show(); closed.close()
-        defer { ordinary.close(); overlay.close(); hidden.close() }
+        closed.show(); closed.closeWithoutConfirmation()
+        defer { ordinary.close(); overlay.close(); hidden.closeWithoutConfirmation() }
         try require(ordinary.isVisible && overlay.isVisible && !hidden.panel.isVisible && !closed.panel.isVisible,
                     "Recapture visibility fixtures were not prepared")
 

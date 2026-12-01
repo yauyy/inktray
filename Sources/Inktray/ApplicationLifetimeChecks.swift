@@ -92,7 +92,7 @@ import Carbon
         let pin = PinnedImageController(image: pinImage, frame: CGRect(x: 450, y: 100, width: 160, height: 100))
         defer {
             ordinary.forEach { $0.close() }
-            hidden.close(); pin.close(); media.close()
+            hidden.close(); pin.closeWithoutConfirmation(); media.close()
             NSApp.setActivationPolicy(originalPolicy)
         }
         ordinary.forEach { $0.orderFront(nil) }

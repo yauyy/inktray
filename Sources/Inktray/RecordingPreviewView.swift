@@ -64,38 +64,47 @@ struct RecordingPreviewView: View {
     @RecordingPreviewState private var gifLoadFailed = false
 
     var body: some View {
-        Group {
-            if let player = playback.player {
-                RecordingVideoPlayer(player: player)
-            } else if gifLoadFailed {
-                Text("无法播放 GIF 预览").font(.system(size: 11)).foregroundStyle(.white)
-            } else {
-                RecordingGIFPlayer(url: artifact.url, isPlaying: playback.isPlaying) { gifLoadFailed = true }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.black)
-        .overlay {
-            if controller.isPinned && !playback.isPlaying {
-                GeometryReader { geometry in
-                    let frame = Self.playButtonFrame(in: CGRect(origin: .zero, size: geometry.size))
-                    Button { playback.toggle() } label: {
-                        InterfaceIcon(symbol: "play.fill", size: frame.width * 0.44)
-                            .foregroundStyle(.white)
-                            .frame(width: frame.width, height: frame.height)
-                            .background(.black.opacity(0.65), in: Circle())
-                            .contentShape(Circle())
+        GeometryReader { geometry in
+            playerContent
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .background(.black)
+                .overlay {
+                    if controller.isPinned && !playback.isPlaying {
+                        let frame = Self.playButtonFrame(in: CGRect(origin: .zero, size: geometry.size))
+                        Button { playback.toggle() } label: {
+                            InterfaceIcon(symbol: "play.fill", size: frame.width * 0.44)
+                                .foregroundStyle(.white)
+                                .frame(width: frame.width, height: frame.height)
+                                .background(.black.opacity(0.65), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain).interactivePointer().accessibilityLabel("播放录制")
+                        .position(x: frame.midX, y: frame.midY)
                     }
-                    .buttonStyle(.plain).interactivePointer().accessibilityLabel("播放录制")
-                    .position(x: frame.midX, y: frame.midY)
                 }
-            }
+                .clipped()
+                .overlay {
+                    if controller.isSelectedPin {
+                        PinnedHighlightOverlay(appearance: controller.pinAppearance, selected: true)
+                    }
+                }
         }
-        .clipped()
+    }
+
+    @ViewBuilder private var playerContent: some View {
+        if let player = playback.player {
+            RecordingVideoPlayer(player: player)
+        } else if gifLoadFailed {
+            Text("无法播放 GIF 预览").font(.system(size: 11)).foregroundStyle(.white)
+        } else {
+            RecordingGIFPlayer(url: artifact.url, isPlaying: playback.isPlaying) { gifLoadFailed = true }
+        }
     }
 
     private static func playButtonFrame(in bounds: CGRect) -> CGRect {
-        let side = max(0, min(56, bounds.width, bounds.height))
+        let shortEdge = max(0, min(bounds.width, bounds.height))
+        let preferredSize = shortEdge * 0.25
+        let side = min(shortEdge, max(28, min(80, preferredSize)))
         return CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
     }
 }
@@ -213,6 +222,11 @@ private struct RecordingGIFPlayer: NSViewRepresentable {
         view.imageScaling = .scaleProportionallyUpOrDown
         view.setAccessibilityLabel("GIF 录制画面")
         return view
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
     }
 
     func updateNSView(_ view: NSImageView, context: Context) {

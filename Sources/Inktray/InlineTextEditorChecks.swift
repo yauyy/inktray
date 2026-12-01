@@ -31,6 +31,15 @@ import AppKit
         input.string = "内容自适应"
         editor.textDidChange(Notification(name:NSText.didChangeNotification,object:input))
         try require(close(try geometry(editor).box,short.box),"Deleting text did not shrink its intrinsic box")
+        let fontSize = document.fontSize
+        let wheel = try fontWheel()
+        input.scrollWheel(with: wheel)
+        let resized = try geometry(editor)
+        try require(document.fontSize > fontSize && input.font?.pointSize == document.fontSize &&
+                    editor.editingMark?.fontSize == document.fontSize * 2 && resized.box.width > short.box.width &&
+                    resized.box.origin == short.box.origin && document.marks.isEmpty,
+                    "Scrolling over inline text did not resize its draft at the same anchor")
+        document.fontSize = fontSize
         try nativeHitTesting(host:host,input:input,editor:editor,allowed:allowed)
         try snapshot(host:host,to:fixtures.appendingPathComponent("auto-text-controls.png"))
         editor.commit()
@@ -44,6 +53,8 @@ import AppKit
         editor.begin(at:CGPoint(x:origin.x+4,y:origin.y+4),pixelScale:2,allowedRect:allowed,imageOrigin:imageOrigin)
         let beforeMove = try geometry(editor), border = beforeMove.topMiddle
         editor.beginTransform(.move,at:border)
+        try textView(in:host).scrollWheel(with: wheel)
+        try require(document.fontSize == fontSize, "Scrolling changed the font during a text transform")
         editor.updateTransform(.move,to:CGPoint(x:border.x+35,y:border.y+25)); editor.endTransform()
         let moved = try geometry(editor)
         try require(close(moved.box.origin,CGPoint(x:beforeMove.box.minX+35,y:beforeMove.box.minY+25)) && moved.box.size == beforeMove.box.size && moved.scale == 1,"Border drag resized or changed text instead of translating")
@@ -97,6 +108,8 @@ import AppKit
         editor.begin(at:CGPoint(x:70,y:250),pixelScale:2,allowedRect:allowed,imageOrigin:imageOrigin)
         let composition = try textView(in:host)
         composition.setMarkedText("中文候选",selectedRange:NSRange(location:4,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
+        composition.scrollWheel(with: wheel)
+        try require(document.fontSize == fontSize && composition.hasMarkedText(), "Scrolling interrupted marked-text composition")
         editor.commit()
         try require(document.marks.last?.text == "中文候选","Committing a native composition lost its text")
         return ["contentDrivenSizingAndExplicitNewlines":"passed","noManualWidthResizeControls":"passed",
@@ -104,8 +117,15 @@ import AppKit
                 "uniformScaleKeepsRotatedTopLeft":"passed","nativeCoordinatesMatchRenderer":"passed",
                 "unchangedReeditPreservesHistoryAndPixels":"passed","transformCommitUndoRedoCancelClear":"passed",
                 "nativeMarkedTextCommit":"passed: programmatic NSTextInputClient","selectionClippingAndTransparentHitTesting":"passed",
+                "inlineFontWheelSizing":"passed",
                 "nativeEditorSnapshots":"inline-text-fixtures/auto-text-controls.png; inline-text-fixtures/rotated-scaled-editor.png",
                 "transformedExport":"inline-text-fixtures/rotated-scaled-export.png","physicalIME":"not executed by these fixture checks"]
+    }
+    private static func fontWheel() throws -> NSEvent {
+        guard let raw = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                wheel1: 4, wheel2: 0, wheel3: 0),
+              let event = NSEvent(cgEvent: raw) else { throw failure("Cannot create font wheel event") }
+        return event
     }
     private static func geometry(_ editor:AnnotationTextEditor) throws -> TextTransformGeometry {
         guard let value = editor.editingGeometry else { throw failure("No active text geometry") }; return value

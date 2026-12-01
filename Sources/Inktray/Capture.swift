@@ -110,7 +110,7 @@ enum CaptureWindowList {
     private var views: [SelectionView] = []
     private var toolbar: NSView?
     private var optionsBar: NSHostingView<CaptureAnnotationOptionsView>?
-    private var sideToolbar: NSView?
+    private var sideToolbar: CaptureSideToolbarHost?
     private var radiusPanel: NSView?
     private var radiusPanelObservation: AnyCancellable?
     private weak var chromeOwner: SelectionView?
@@ -435,10 +435,12 @@ enum CaptureWindowList {
             complete(primaryAction); return
         }
         guard view.isImageReady, view.selection.width >= 2, view.selection.height >= 2 else {
+            sideToolbar?.clearHover()
             toolbar?.isHidden = true; optionsBar?.isHidden = true; sideToolbar?.isHidden = true; radiusPanel?.isHidden = true
             return
         }
         if chromeOwner !== view || changedScreen {
+            sideToolbar?.clearHover()
             toolbar?.removeFromSuperview(); optionsBar?.removeFromSuperview(); sideToolbar?.removeFromSuperview(); radiusPanel?.removeFromSuperview()
             toolbar = nil; optionsBar = nil; sideToolbar = nil; radiusPanel = nil; radiusPanelObservation = nil
             chromeOwner = view
@@ -468,10 +470,11 @@ enum CaptureWindowList {
                 options.sizingOptions = [.intrinsicContentSize]; options.identifier = NSUserInterfaceItemIdentifier("capture-options"); view.addSubview(options); optionsBar = options
             }
             if settings.captureSideToolbar && !configuration.visibleSideItems.isEmpty {
-                let side = NSHostingView(rootView: CaptureSideToolbar(document: view.document, presentation: view.presentation, primary: primaryAction,
+                let side = CaptureSideToolbarHost(rootView: CaptureSideToolbar(presentation: view.presentation,
                     onAction: { [weak self] in self?.complete($0) },
                     onRefresh: { [weak self] in self?.refreshSelection() }, configuration: configuration))
-                side.sizingOptions = []; side.identifier = NSUserInterfaceItemIdentifier("capture-side"); view.addSubview(side); sideToolbar = side
+                side.sizingOptions = []; side.isHidden = true
+                side.identifier = NSUserInterfaceItemIdentifier("capture-side"); view.addSubview(side); sideToolbar = side
                 if configuration.visibleSideItems.contains(.radius) {
                     let radius = NSHostingView(rootView:CaptureRadiusOptionsView(presentation:view.presentation))
                     radius.sizingOptions = []; radius.identifier = NSUserInterfaceItemIdentifier("capture-radius"); view.addSubview(radius); radiusPanel = radius
@@ -506,8 +509,10 @@ enum CaptureWindowList {
                                       y: frames.options.midY - size.height / 2,
                                       width: size.width, height: size.height)
         }
-        sideToolbar?.isHidden = false
         sideToolbar?.frame = frames.side
+        sideToolbar?.isHidden = false
+        if view.isDraggingSelection { sideToolbar?.clearHover() }
+        else { sideToolbar?.validateHover() }
         radiusPanel?.isHidden = !view.presentation.isRadiusPopoverPresented
         radiusPanel?.frame = frames.radius
         view.window?.invalidateCursorRects(for: view)
@@ -739,9 +744,8 @@ enum CaptureWindowList {
     private var selectionPath: NSBezierPath { NSBezierPath(roundedRect:selection,xRadius:effectiveCornerRadius,yRadius:effectiveCornerRadius) }
     override func resetCursorRects() {
         let area = selection.intersection(bounds)
-        if (presentation.isColorPicking || document.tool == .number) && !area.isEmpty {
-            // A full-window crosshair can win over the numbered cursor where
-            // the two cursor rectangles overlap.
+        if (presentation.isColorPicking || document.tool == .number || document.usesObscureBrush) && !area.isEmpty {
+            // A full-window crosshair can win where custom cursor rectangles overlap.
             let surrounding = [
                 CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: area.minY - bounds.minY),
                 CGRect(x: bounds.minX, y: area.maxY, width: bounds.width, height: bounds.maxY - area.maxY),
@@ -1019,7 +1023,7 @@ enum CaptureWindowList {
             handle.cursor.set()
             return
         }
-        guard document.tool == .number || document.tool.isResizableShape else { return }
+        guard document.tool == .number || document.tool.isResizableShape || document.usesObscureBrush else { return }
         if selection.contains(point) { toolCursor.cursor(document: document, pending: current).set() }
         else if bounds.contains(point) { NSCursor.crosshair.set() }
     }
@@ -1037,6 +1041,18 @@ enum CaptureWindowList {
         // Only the magnifier follows the pointer; redraw its old and new area.
         guard selection.isEmpty, isImageReady, settings.captureMagnifier else { return }
         invalidateMagnifier(at: previous); invalidateMagnifier(at: pointer)
+    }
+    override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard isImageReady, current == nil, !isDraggingSelection, !shapeResize.isResizing, !textEditor.isEditing,
+              !presentation.isColorPicking,
+              !presentation.isRadiusPopoverPresented, selection.contains(point), !isOverCaptureChrome(point),
+              document.adjustAnnotationSize(with: event) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        window?.invalidateCursorRects(for: self)
+        toolCursor.cursor(document: document, pending: nil).set()
     }
     override func mouseExited(with event: NSEvent) {
         // Leaving for another display must not leave a stale magnifier behind.

@@ -39,30 +39,39 @@ import AppKit
         let document = ImageDocument(image: background)
         document.tool = .number
         var cursor = AnnotationCursor()
-        let point = CGPoint(x: 70, y: 75)
-        let badge = cursor.cursor(document: document, pending: nil)
-        let first = document.makeMark(at: point)
-        let pressed = cursor.cursor(document: document, pending: first)
-        try require(first.text == "1" && pressed.image.size == badge.image.size,
-                    "Pressing must keep the preview badge beside the placement point")
-        cursor.didPlace(first, at: point)
-        document.append(first)
-        cursor.moved(to: point)
-        let next = cursor.cursor(document: document, pending: nil)
-        try require(document.nextNumber == 2 && next !== pressed && next.image.size.width > 22,
-                    "The next numbered cursor must show immediately after a stationary drop")
-        document.undo()
-        try require(document.nextNumber == 1 && cursor.cursor(document: document, pending: nil) !== next,
-                    "Undo did not restore the numbered cursor")
-        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        for clearance: CGFloat in [8, 60, 500] {
-            let layout = NumberCursorLayout(clearance: clearance, location: CGPoint(x: 1910, y: 10), screen: screen)
-            let position = CGPoint(x: layout.badge.midX - layout.hotSpot.x, y: layout.badge.midY - layout.hotSpot.y)
-            try require(position.x < 0 && position.y < 0 && hypot(position.x, position.y) - layout.badge.width / 2 > clearance,
-                        "The badge must clear the placed mark and turn away from screen edges")
+        var previousBadge: NSCursor?
+        for number in 1...3 {
+            let point = CGPoint(x: 70 + number * 50, y: 75)
+            cursor.moved(to: point)
+            let badge = cursor.cursor(document: document, pending: nil)
+            let center = CGPoint(x: badge.image.size.width / 2, y: badge.image.size.height / 2)
+            try require(badge !== AnnotationCursor.hiddenNumber && badge !== previousBadge && badge.hotSpot == center,
+                        "Hover must show the next number centered at the click point")
+            previousBadge = badge
+            let mark = document.makeMark(at: point)
+            let bounds = ImageRenderer.numberBounds(mark)
+            try require(mark.text == String(number) && CGPoint(x: bounds.midX, y: bounds.midY) == point &&
+                        cursor.cursor(document: document, pending: mark) === AnnotationCursor.hiddenNumber,
+                        "Pressing must show only the current mark at the click point")
+            cursor.didPlace(mark, at: point)
+            document.append(mark)
+            cursor.moved(to: point)
+            try require(document.nextNumber == number + 1 && cursor.cursor(document: document, pending: nil) === AnnotationCursor.hiddenNumber,
+                        "A stationary drop must leave just the placed number visible")
         }
+        document.undo()
+        let restoredBadge = cursor.cursor(document: document, pending: nil)
+        try require(document.nextNumber == 3 && restoredBadge !== AnnotationCursor.hiddenNumber,
+                    "Undo did not restore the numbered cursor")
+        document.numberDiameter = 48
+        let resizedBadge = cursor.cursor(document: document, pending: nil)
+        let placementWidth = ImageRenderer.numberBounds(document.makeMark(at: .zero)).width
+        try require(resizedBadge.image.size.width > restoredBadge.image.size.width &&
+                    resizedBadge.image.size.width == placementWidth + 4 &&
+                    resizedBadge.hotSpot == CGPoint(x: resizedBadge.image.size.width / 2, y: resizedBadge.image.size.height / 2),
+                    "Resizing the number must update the preview around the same placement point")
         return ["oneTwoThreeDigitFilledCircles": "passed", "redBlueYellowBlackWhiteContrast": "passed", "circleCornerClipping": "passed",
-                "cursorShowsNextNumberBesideStationaryPlacement": "passed"]
+                "centeredCursorAndSingleMarkAtPlacement": "passed", "centeredCursorFollowsNumberDiameter": "passed"]
     }
 
     private static func checkText(_ output: URL) throws -> [String: Any] {

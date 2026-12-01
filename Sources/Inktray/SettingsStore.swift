@@ -32,14 +32,25 @@ struct PinAppearance: Codable, Equatable {
     var borderColor = "#B7BDC8"
     var borderWidth: Double = 1
     var shadowEnabled = true
-    var highlightStyle = PinHighlightStyle.glow
+    var highlightStyle = PinHighlightStyle.outline
     var highlightColor = "#1684FF"
-    var highlightWidth: Double = 2
+    var highlightWidth: Double = 1
+    private var highlightDefaultsVersion: Int? = 2
 
     var normalized: PinAppearance {
         var value = self
+        // Older preferences had no version and used a blue, two-point glow.
+        if (highlightDefaultsVersion ?? 1) < 2 {
+            let defaults = PinAppearance()
+            if highlightStyle == .glow, highlightWidth == 2,
+               highlightColor.caseInsensitiveCompare(defaults.highlightColor) == .orderedSame {
+                value.highlightStyle = defaults.highlightStyle
+                value.highlightWidth = defaults.highlightWidth
+            }
+            value.highlightDefaultsVersion = 2
+        }
         value.borderWidth = borderWidth.isFinite ? min(6, max(1, borderWidth)) : 1
-        value.highlightWidth = highlightWidth.isFinite ? min(6, max(1, highlightWidth)) : 2
+        value.highlightWidth = value.highlightWidth.isFinite ? min(6, max(1, value.highlightWidth)) : 1
         return value
     }
 }
@@ -81,9 +92,11 @@ struct UserSettings: Codable {
     var scrollCaptureAxis = ScrollCaptureAxis.vertical
     var scrollCaptureAutomaticCrop = false
     var pinAppearance = PinAppearance()
+    var confirmBeforeClosingPins = true
+    var confirmBeforeDiscardingRecording = true
     var shortcuts = ShortcutBinding.defaults
     init() {}
-    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance }
+    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
@@ -113,6 +126,8 @@ struct UserSettings: Codable {
         scrollCaptureAutomaticCrop = try c.decodeIfPresent(Bool.self, forKey: .scrollCaptureAutomaticCrop) ?? false
         shortcuts = try c.decodeIfPresent([String: ShortcutBinding].self, forKey: .shortcuts) ?? ShortcutBinding.defaults
         pinAppearance = (try c.decodeIfPresent(PinAppearance.self, forKey: .pinAppearance) ?? PinAppearance()).normalized
+        confirmBeforeClosingPins = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeClosingPins) ?? true
+        confirmBeforeDiscardingRecording = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDiscardingRecording) ?? true
     }
 }
 

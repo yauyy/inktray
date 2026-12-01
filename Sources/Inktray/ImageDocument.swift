@@ -59,6 +59,7 @@ struct AnnotationDefaults: Equatable {
     static let lineWidthRange: ClosedRange<CGFloat> = 0.5...20
     static let brushSizeRange: ClosedRange<CGFloat> = 2...160
     static let numberDiameterRange: ClosedRange<CGFloat> = 8...120
+    static let fontSizeRange: ClosedRange<CGFloat> = 8...96
     /// Typed values are not limited to the slider range; one decimal place.
     static let inputRange: ClosedRange<CGFloat> = 0.1...999
     static func normalized(_ value: CGFloat) -> CGFloat {
@@ -89,7 +90,14 @@ struct AnnotationDefaults: Equatable {
     @Published private(set) var marks: [ImageMark] = []
     @Published private(set) var revision = 0
     /// Switching tools shows that tool's own stroke width in `lineWidth`.
-    @Published var tool = MarkTool.select { didSet { if tool != oldValue { showWidthOfCurrentTool() } } }
+    @Published var tool = MarkTool.select {
+        didSet {
+            if tool != oldValue {
+                endLiveAdjustment()
+                showWidthOfCurrentTool()
+            }
+        }
+    }
     @Published var color: NSColor = .systemRed
     /// The stroke width of the current tool only. Changing it updates that
     /// tool's remembered width and restyles the most recent mark of the same
@@ -131,11 +139,14 @@ struct AnnotationDefaults: Equatable {
         if let family = Self.strokeFamily(tool) { syncingWidth = true; lineWidth = defaults.lineWidth(forFamily: family); syncingWidth = false }
     }
     private var suppressLiveAdjust = false
-    /// The mark being restyled by one continuous adjustment (a slider drag or
-    /// a typed value); further changes join the same undo step until it ends.
+    /// Further changes in a continuous size adjustment join the same undo step.
     private var liveAdjustMarkID: UUID?
+    private var lastSizeScrollTime: TimeInterval?
     /// Ends the current adjustment, so the next change is its own undo step.
-    func endLiveAdjustment() { liveAdjustMarkID = nil }
+    func endLiveAdjustment() {
+        liveAdjustMarkID = nil
+        lastSizeScrollTime = nil
+    }
     /// The latest mark while a size adjustment is restyling it. Views draw it
     /// separately so a slider drag does not re-render every other annotation.
     var liveAdjustedMark: ImageMark? {
@@ -169,6 +180,45 @@ struct AnnotationDefaults: Equatable {
     @Published var obscureStyle: ObscureStyle = .mosaic
     @Published var obscureShape: ObscureShape = .brush
     @Published var obscureStrength: CGFloat = 50
+    var usesObscureBrush: Bool { tool == .mosaic && obscureShape == .brush }
+
+    func adjustAnnotationSize(with event: NSEvent) -> Bool {
+        if !event.phase.intersection([.ended, .cancelled]).isEmpty, lastSizeScrollTime != nil {
+            endLiveAdjustment()
+        }
+        let delta = event.scrollingDeltaY
+        guard event.momentumPhase.isEmpty, delta.isFinite, delta != 0,
+              abs(delta) >= abs(event.scrollingDeltaX) else { return false }
+        let keyPath: ReferenceWritableKeyPath<ImageDocument, CGFloat>
+        let range: ClosedRange<CGFloat>
+        let step: CGFloat
+        switch tool {
+        case .rectangle, .ellipse, .pen, .arrow:
+            (keyPath, range, step) = (\.lineWidth, AnnotationDefaults.lineWidthRange, 0.5)
+        case .number:
+            (keyPath, range, step) = (\.numberDiameter, AnnotationDefaults.numberDiameterRange, 1)
+        case .text:
+            (keyPath, range, step) = (\.fontSize, AnnotationDefaults.fontSizeRange, 1)
+        case .mosaic where usesObscureBrush:
+            (keyPath, range, step) = (\.brushSize, AnnotationDefaults.brushSizeRange, 2)
+        default: return false
+        }
+        let direction: CGFloat = event.isDirectionInvertedFromDevice ? -1 : 1
+        let ticks = event.hasPreciseScrollingDeltas ? delta / 8 : delta
+        let change = min(6, max(-6, ticks * direction)) * step
+        let current = self[keyPath: keyPath]
+        // A manually entered value outside the slider range may move back toward it.
+        let lower = min(current, range.lowerBound), upper = max(current, range.upperBound)
+        let size = AnnotationDefaults.normalized(min(upper, max(lower, current + change)))
+        guard size != current else { return true }
+        // A physical wheel does not send phase changes, so group nearby ticks.
+        let continuesScroll = lastSizeScrollTime.map { (0...0.3).contains(event.timestamp - $0) } ?? false
+        if event.phase.contains(.began) || !continuesScroll { endLiveAdjustment() }
+        self[keyPath: keyPath] = size
+        lastSizeScrollTime = event.timestamp
+        return true
+    }
+
     var nextNumber: Int { (marks.filter { $0.tool == .number }.compactMap { Int($0.text) }.max() ?? 0) + 1 }
     func makeMark(at point: CGPoint, pixelScale: CGFloat = 1) -> ImageMark {
         var mark = ImageMark(tool: tool, points: [point, point], color: color, width: (tool == .mosaic ? brushSize : lineWidth) * pixelScale)
@@ -188,14 +238,14 @@ struct AnnotationDefaults: Equatable {
     var canRedo: Bool { !redoStates.isEmpty }
     var size: CGSize { CGSize(width: image.width, height: image.height) }
     init(image: CGImage) { self.image = image }
-    private func snapshot() { liveAdjustMarkID = nil; undoStates.append((image, marks)); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
+    private func snapshot() { endLiveAdjustment(); undoStates.append((image, marks)); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
     private func changed() { revision += 1; onMutation?() }
     func append(_ mark: ImageMark) { snapshot(); marks.append(mark); changed() }
     func replace(_ mark: ImageMark) { guard let index = marks.firstIndex(where: { $0.id == mark.id }) else { return }; snapshot(); marks[index] = mark; changed() }
     func remove(id: UUID) { guard marks.contains(where: { $0.id == id }) else { return }; snapshot(); marks.removeAll { $0.id == id }; changed() }
     func clearMarks() { guard !marks.isEmpty else { return }; snapshot(); marks.removeAll(); changed() }
-    func undo() { commitPendingText?(); liveAdjustMarkID = nil; guard let state = undoStates.popLast() else { return }; redoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
-    func redo() { commitPendingText?(); liveAdjustMarkID = nil; guard let state = redoStates.popLast() else { return }; undoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
+    func undo() { commitPendingText?(); endLiveAdjustment(); guard let state = undoStates.popLast() else { return }; redoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
+    func redo() { commitPendingText?(); endLiveAdjustment(); guard let state = redoStates.popLast() else { return }; undoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
     func crop(_ rect: CGRect) {
         guard let flat = flattened(), let cropped = flat.cropping(to: rect.integral.intersection(CGRect(origin: .zero, size: size))), cropped.width >= 2, cropped.height >= 2 else { return }
         snapshot(); image = cropped; marks.removeAll(); changed()
@@ -413,6 +463,16 @@ import SwiftUI
         } else if imageRect.contains(point), !textEditor.isEditing {
             toolCursor.cursor(document: document, pending: current).set()
         }
+    }
+    override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard current == nil, !shapeResize.isResizing, !textEditor.isEditing, imageRect.contains(point),
+              document.adjustAnnotationSize(with: event) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        window?.invalidateCursorRects(for: self)
+        toolCursor.cursor(document: document, pending: nil).set()
     }
     private var assetToView: CGAffineTransform {
         CGAffineTransform(a: imageRect.width / document.size.width, b: 0, c: 0,

@@ -109,7 +109,7 @@ import ScreenCaptureKit
         var refreshedColors = colors; refreshedColors[refreshedColors.count-1] = ("changed-orange",changedColor)
         let refreshedSamples = try check(selection.image,screen:screen,pins:refreshedPins,colors:refreshedColors,directory:directory,prefix:"refreshed")
         try require(selection.document.marks.map(\.id) == [markID] && selection.presentation.cornerRadius == 16,"Real refresh cleared annotations or radius")
-        refresh.cancel(); changedPin.close()
+        refresh.cancel(); changedPin.closeWithoutConfirmation()
 
         return [
             "realScreenCapture": "passed",

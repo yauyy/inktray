@@ -169,7 +169,14 @@ import Carbon
             })
             reentrantPermission.requestOnceIfNeeded()
             reentrantPermission = nil
+            var developmentPreflights = 0
+            var developmentRequests = 0
+            let developmentPermission = ScreenCapturePermission(allowsSystemRequest: false,
+                preflight: { developmentPreflights += 1; return false },
+                request: { developmentRequests += 1; return false })
+            for _ in 0..<4 { developmentPermission.requestOnceIfNeeded() }
             guard deniedRequests == 1, grantedRequests == 0, reentrantRequests == 1,
+                  developmentPreflights == 0, developmentRequests == 0, !developmentPermission.didRequest,
                   ScreenCapturePermission.isAccessFailure(NSError(domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: -3801)),
                   !ScreenCapturePermission.isAccessFailure(NSError(domain: "other", code: -3801)) else { throw StoreError.database }
             let report: [String:Any] = ["systemOCR":"passed","ocrText":recognized,"redactionBeforeOCR":"passed","mosaicAfterRedaction":"passed","sqliteSettingsRoundTrip":"passed","imageRevisionUndo":doc.revision == 4,"screenCapture":"not executed: requires user permission and real interaction","translationAPI":"not executed","legacySettingsMigration":"passed","shortcutDuplicateRejection":"passed","shortcutSystemConflictRollback":"passed","shortcutSuspendResume":"passed","pinnedImages":pinReport,"pinAppearance":pinAppearanceReport,"captureChrome":captureChromeReport,"annotations":annotationReport,"inlineTextEditing":inlineTextReport,"screenCaptureRequestOncePerProcess":"passed: injected preflight/request, not native TCC acceptance","productAcceptance":"not complete"]
@@ -192,6 +199,7 @@ import Carbon
             finalReport["capturePixelSampler"] = capturePixelSamplerReport
             finalReport["colorValueFormat"] = colorValueFormatReport
             finalReport["systemOCRAccuracy"] = ocrAccuracyReport
+            finalReport["developmentScreenCaptureSkipsPermissionRequest"] = "passed: no preflight or request"
             finalReport["toolbarSettingsMigrationAndPersistence"] = "passed: legacy defaults and customized SQLite round trip"
             try JSONSerialization.data(withJSONObject:finalReport,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("report.json"))
             print("Self-check passed: \(directory.path)")

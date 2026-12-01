@@ -28,6 +28,10 @@ enum ScreenshotOCRDestination {
     @Published var document: ImageDocument?
     @Published var settings = UserSettings() { didSet {
         modelConnectionSettingsChanged(from: oldValue)
+        if oldValue.pinAppearance != settings.pinAppearance {
+            recordingController?.updatePinAppearance(settings.pinAppearance)
+            for recording in pinnedRecordings { recording.updatePinAppearance(settings.pinAppearance) }
+        }
         if oldValue.speech.normalized != settings.speech.normalized {
             if speech.activeTarget != nil { speech.stop() }
             if speech.error != nil { speech.clearError() }
@@ -234,7 +238,11 @@ enum ScreenshotOCRDestination {
                 image.onAnnotationDefaultsChange = { [weak self, weak image] in
                     if let image { self?.rememberAnnotationDefaults(image.annotationDefaults) }
                 }
-                let controller = RecordingController(region: region, annotationDocument: image)
+                let controller = RecordingController(region: region, annotationDocument: image, pinAppearance: settings.pinAppearance)
+                controller.shouldConfirmClose = { [weak self] in self?.settings.confirmBeforeClosingPins ?? true }
+                controller.disableCloseConfirmation = { [weak self] in self?.disablePinCloseConfirmation() }
+                controller.shouldConfirmDiscard = { [weak self] in self?.settings.confirmBeforeDiscardingRecording ?? true }
+                controller.disableDiscardConfirmation = { [weak self] in self?.disableRecordingDiscardConfirmation() }
                 recordingController = controller
                 controller.onClose = { [weak self, weak controller] in
                     guard let self, let controller else { return }
@@ -284,7 +292,19 @@ enum ScreenshotOCRDestination {
     }
 
     func closePinnedRecordings() {
-        for recording in pinnedRecordings { recording.closeSafely() }
+        for recording in pinnedRecordings { recording.closeForApplicationTermination() }
+    }
+
+    func disablePinCloseConfirmation() {
+        guard settings.confirmBeforeClosingPins else { return }
+        settings.confirmBeforeClosingPins = false
+        saveSettings()
+    }
+
+    private func disableRecordingDiscardConfirmation() {
+        guard settings.confirmBeforeDiscardingRecording else { return }
+        settings.confirmBeforeDiscardingRecording = false
+        saveSettings()
     }
 
     func captureFailed(_ failure:Error, session:CaptureCoordinator) {

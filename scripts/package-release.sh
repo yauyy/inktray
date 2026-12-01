@@ -35,7 +35,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-zsh "$project_dir/scripts/build.sh" "$work_dir/build"
+zsh "$project_dir/scripts/build.sh" --release "$work_dir/build"
 bundle="$work_dir/build/Inktray.app"
 stage="$work_dir/stage"
 mkdir -p "$stage" "$mount_dir"

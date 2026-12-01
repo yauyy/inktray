@@ -6,6 +6,8 @@ import ServiceManagement
 
 enum AppVersion {
     static var number: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1" }
+    static var displayName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "映译" }
+    static var isDevelopment: Bool { Bundle.main.bundleIdentifier == "app.inktray.desktop.development" }
 }
 
 @main struct InktrayApp {
@@ -227,6 +229,8 @@ enum AppVersion {
             guard let self, let document else { return }; editorWindow.contentView = NSHostingView(rootView:EditorView(model:model,document:document).tint(AppStyle.accent))
         }
         pins.updateAppearance(model.settings.pinAppearance)
+        pins.shouldConfirmClose = { [weak model] in model?.settings.confirmBeforeClosingPins ?? true }
+        pins.disableCloseConfirmation = { [weak model] in model?.disablePinCloseConfirmation() }
         pins.onOpenSettings = { [weak self] in self?.model.openSettings(.pin) }
         model.pinImage = { [weak self] image, frame in self?.pins.pin(image, at: frame) }
         pins.onRecognize = { [weak self] image, translate in
@@ -251,8 +255,12 @@ enum AppVersion {
             else { screenCapturePermissionGuide.close() }
         }
         model.onCaptureFailure = { [weak self] message, permissionIssue in
+            if permissionIssue, AppVersion.isDevelopment {
+                self?.transientFeedback.show(ScreenCapturePermission.accessFailureTitle)
+                return
+            }
             let alert = NSAlert()
-            alert.messageText = permissionIssue ? "屏幕权限尚未生效" : "截图失败"
+            alert.messageText = permissionIssue ? ScreenCapturePermission.accessFailureTitle : "截图失败"
             alert.informativeText = message
             alert.alertStyle = .warning
             alert.addButton(withTitle: "知道了")
@@ -348,19 +356,23 @@ enum AppVersion {
         }
         if let recording = model.recordingController {
             if recording.isExporting { recording.focus(); return .terminateCancel }
-            if recording.countdownRemaining != nil || (!recording.hasActiveRecording && !recording.hasUnsavedArtifact) {
-                recording.closeSafely()
-            } else {
+            if recording.countdownRemaining == nil, recording.hasActiveRecording {
                 recording.focus()
-                if recording.hasActiveRecording { recording.requestStop() }
-                else { recording.closeSafely() }
+                recording.requestStop()
                 return .terminateCancel
+            }
+            if recording.hasUnsavedArtifact {
+                recording.focus()
+                recording.closeSafely()
+                if model.recordingController === recording { return .terminateCancel }
+            } else {
+                recording.closeForApplicationTermination()
             }
         }
         if model.mediaActive { model.focusMediaCapture(); return .terminateCancel }
-        if let recording = model.pinnedRecordingRequiringAttention {
+        while let recording = model.pinnedRecordingRequiringAttention {
             recording.focus(); recording.closeSafely()
-            return .terminateCancel
+            if model.pinnedRecordingRequiringAttention === recording { return .terminateCancel }
         }
         if restartAfterExit {
             do {
@@ -447,7 +459,10 @@ enum AppVersion {
         let edit = NSMenu(title:"编辑"), editItem = NSMenuItem(title:"编辑",action:nil,keyEquivalent:""); editItem.submenu = edit; main.addItem(editItem)
         for (title,selector,key) in [("撤销",#selector(CanvasView.undo(_:)),"z"),("重做",#selector(CanvasView.redo(_:)),"Z"),("剪切",#selector(NSText.cut(_:)),"x"),("复制",#selector(NSText.copy(_:)),"c"),("粘贴",#selector(NSText.paste(_:)),"v"),("全选",#selector(NSText.selectAll(_:)),"a")] { edit.addItem(NSMenuItem(title:title,action:selector,keyEquivalent:key)) }
         NSApp.mainMenu = main
-        statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength); statusItem.button?.image = InterfaceIcons.statusItemImage(); statusItem.button?.setAccessibilityLabel("映译")
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = InterfaceIcons.statusItemImage()
+        statusItem.button?.toolTip = AppVersion.displayName
+        statusItem.button?.setAccessibilityLabel(AppVersion.displayName)
         let tray = NSMenu()
         tray.addItem(item("截图",action:#selector(capture),key:""))
         tray.addItem(item("截图取字",action:#selector(captureOCR),key:""))

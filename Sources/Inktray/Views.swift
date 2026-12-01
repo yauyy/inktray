@@ -35,10 +35,11 @@ struct RootView: View {
 struct IconButton: View {
     let symbol: String, title: String
     var selected = false
+    var hovered: Bool? = nil
     var action: () -> Void
     var body: some View {
         Button(action: action) { InterfaceIcon(symbol: symbol).frame(width: 32,height: 32).contentShape(Rectangle()) }
-            .buttonStyle(IconButtonStyle(selected: selected)).help(title).accessibilityLabel(title)
+            .buttonStyle(IconButtonStyle(selected: selected, hovered: hovered)).help(title).accessibilityLabel(title)
     }
 }
 
@@ -47,27 +48,32 @@ struct IconButton: View {
 /// states differ in both shape fill and icon color, never color alone.
 struct IconButtonStyle: ButtonStyle {
     var selected = false
-    func makeBody(configuration: Configuration) -> some View { IconButtonBody(configuration: configuration, selected: selected) }
+    var hovered: Bool? = nil
+    func makeBody(configuration: Configuration) -> some View {
+        IconButtonBody(configuration: configuration, selected: selected, hovered: hovered)
+    }
     private struct IconButtonBody: View {
         let configuration: ButtonStyleConfiguration
         let selected: Bool
+        let hovered: Bool?
         @Environment(\.isEnabled) private var enabled
         @ViewState private var hovering = false
+        private var isHovered: Bool { hovered ?? hovering }
         var body: some View {
-            let active = enabled && (hovering || configuration.isPressed)
+            let active = enabled && (isHovered || configuration.isPressed)
             configuration.label
                 .foregroundStyle(selected ? AppStyle.accent : Color.primary.opacity(active ? 0.95 : 0.75))
                 .background(fill, in: RoundedRectangle(cornerRadius: 7))
                 .opacity(enabled ? 1 : 0.35)
                 .pointerStyle(enabled ? .link : .default)
-                .onHover { hovering = $0 }
-                .animation(.easeOut(duration: 0.12), value: hovering)
+                .onHover { if hovered == nil { hovering = $0 } }
+                .animation(.easeOut(duration: 0.12), value: isHovered)
                 .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
         }
         private var fill: Color {
             guard enabled else { return selected ? AppStyle.accent.opacity(0.08) : .clear }
-            if selected { return AppStyle.accent.opacity(configuration.isPressed ? 0.24 : hovering ? 0.17 : 0.11) }
-            return Color.primary.opacity(configuration.isPressed ? 0.14 : hovering ? 0.08 : 0)
+            if selected { return AppStyle.accent.opacity(configuration.isPressed ? 0.24 : isHovered ? 0.17 : 0.11) }
+            return Color.primary.opacity(configuration.isPressed ? 0.14 : isHovered ? 0.08 : 0)
         }
     }
 }
@@ -349,7 +355,7 @@ struct AnnotationOptions: View {
                 } else {
                     if document.tool == .text {
                         Button { document.textBold.toggle() } label: { InterfaceIcon(symbol: "bold").frame(width:24,height:24).contentShape(Rectangle()).background(document.textBold ? AppStyle.accent.opacity(0.14) : .clear,in:RoundedRectangle(cornerRadius:4)) }.buttonStyle(.plain).interactivePointer().help("粗体").accessibilityLabel("文字粗体")
-                        AnnotationSizeControl(title:"字号",value:$document.fontSize,range:8...96,label:"文字字号")
+                        AnnotationSizeControl(title:"字号",value:$document.fontSize,range:AnnotationDefaults.fontSizeRange,label:"文字字号")
                     } else if document.tool == .number {
                         AnnotationSizeControl(title:"大小",value:$document.numberDiameter,range:AnnotationDefaults.numberDiameterRange,label:"序号大小",onAdjustmentEnded:{ document.endLiveAdjustment() })
                     } else {

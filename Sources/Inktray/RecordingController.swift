@@ -27,9 +27,15 @@ import UniformTypeIdentifiers
     }
     @Published private(set) var savedURL: URL?
     @Published private(set) var isPinned = false
+    @Published private(set) var isSelectedPin = false
+    @Published private(set) var pinAppearance: PinAppearance
     var onClose: (() -> Void)?
     var onReselect: (() -> Void)?
     var onPin: (() -> Void)?
+    var shouldConfirmClose: () -> Bool = { true }
+    var disableCloseConfirmation: () -> Void = {}
+    var shouldConfirmDiscard: () -> Bool = { true }
+    var disableDiscardConfirmation: () -> Void = {}
 
     private var panel: RecordingControlPanel?
     private var outline: MediaCapturePanel?
@@ -50,8 +56,10 @@ import UniformTypeIdentifiers
     private var dragOrigin = CGPoint.zero
     private var manualOrigin: CGPoint?
 
-    init(region: CaptureMediaRegion, annotationDocument: ImageDocument, options: RecordingOptions = RecordingOptions()) {
+    init(region: CaptureMediaRegion, annotationDocument: ImageDocument, options: RecordingOptions = RecordingOptions(),
+         pinAppearance: PinAppearance = PinAppearance()) {
         self.region = region; self.options = options; self.annotationDocument = annotationDocument
+        self.pinAppearance = pinAppearance.normalized
         super.init()
         session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         session.$state.dropFirst().sink { [weak self] _ in
@@ -213,18 +221,20 @@ import UniformTypeIdentifiers
     }
 
     func closeSafely() {
-        guard !isExporting else { return }
+        guard !isClosed, !isExporting, previewDialogHost?.attachedSheet == nil else { return }
         if countdownRemaining != nil { cancelCountdown(); closePanels(); return }
         if [.recording, .paused].contains(session.state) { requestStop(); return }
         if session.state == .starting { cancelPreparationAndClose(); return }
         if session.state == .finalizing || isWorking { focus(); return }
-        if hasUnsavedArtifact, let artifact = session.artifact {
+        if let artifact = session.artifact, hasUnsavedArtifact ? shouldConfirmDiscard() : shouldConfirmClose() {
             if previewPanel == nil { showPreview(artifact) }
             if let host = previewDialogHost { confirmClosingPreview(host) }
             return
         }
         closePanels()
     }
+
+    func closeForApplicationTermination() { closePanels() }
 
     func reselect() {
         guard canConfigure else { return }
@@ -239,14 +249,26 @@ import UniformTypeIdentifiers
         isPinned = true
         panel?.orderOut(nil)
         previewPanel.makeKeyAndOrderFront(nil)
+        syncPinSelection(for: previewPanel)
         onPin?()
+    }
+
+    func updatePinAppearance(_ appearance: PinAppearance) {
+        let normalized = appearance.normalized
+        if pinAppearance != normalized { pinAppearance = normalized }
+    }
+
+    private func syncPinSelection(for window: NSWindow?) {
+        guard let window, window === previewPanel else { return }
+        let selected = isPinned && !isClosed && window.isKeyWindow
+        if isSelectedPin != selected { isSelectedPin = selected }
     }
 
     private var previewDialogHost: NSWindow? { isPinned ? previewPanel : panel }
 
     @objc func saveArtifact() { presentArtifactSavePanel(returningFocus: DialogFocus()) }
 
-    private func presentArtifactSavePanel(returningFocus focus: DialogFocus) {
+    private func presentArtifactSavePanel(returningFocus focus: DialogFocus, onSaved: (() -> Void)? = nil) {
         guard let artifact = session.artifact, let host = previewDialogHost,
               previewPanel != nil, host.attachedSheet == nil, !isExporting, !isClosed else {
             focus.restore()
@@ -279,6 +301,7 @@ import UniformTypeIdentifiers
                     if destination.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(sourceFolder) {
                         self.keepTemporaryExport = true
                     }
+                    onSaved?()
                 } catch {
                     self.isSaving = false
                     self.showArtifactError("保存录制失败。\(error.localizedDescription)")
@@ -364,6 +387,12 @@ import UniformTypeIdentifiers
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { closeSafely(); return false }
+    func windowDidBecomeKey(_ notification: Notification) {
+        syncPinSelection(for: notification.object as? NSWindow)
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        syncPinSelection(for: notification.object as? NSWindow)
+    }
     func windowDidMove(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === previewPanel { positionPanel() }
     }
@@ -412,18 +441,20 @@ import UniformTypeIdentifiers
     private func confirmClosingPreview(_ preview: NSWindow) {
         guard preview.attachedSheet == nil else { return }
         let returnFocus = DialogFocus()
-        let alert = NSAlert()
-        alert.messageText = "关闭录制预览？"
-        alert.informativeText = "这段录制还没保存。"
-        alert.addButton(withTitle: "保存…")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: "丢弃录制").hasDestructiveAction = true
-        alert.beginSheetModal(for: preview) { [weak self] response in
-            if response != .alertFirstButtonReturn { returnFocus.restore() }
-            // The sheet is detached after its completion handler returns.
-            DispatchQueue.main.async {
-                if response == .alertFirstButtonReturn { self?.presentArtifactSavePanel(returningFocus: returnFocus) }
-                else if response == .alertThirdButtonReturn { self?.closePanels() }
+        let wasUnsaved = hasUnsavedArtifact
+        PinCloseConfirmation.present(for: preview, kind: wasUnsaved ? .unsavedRecording : .recording) { [weak self] action, suppress in
+            guard let self, !isClosed else { return }
+            switch action {
+            case .cancel: returnFocus.restore()
+            case .close:
+                returnFocus.restore()
+                if suppress {
+                    if wasUnsaved { disableDiscardConfirmation() }
+                    else { disableCloseConfirmation() }
+                }
+                closePanels()
+            case .save:
+                presentArtifactSavePanel(returningFocus: returnFocus) { [weak self] in self?.closePanels() }
             }
         }
     }
@@ -584,6 +615,7 @@ import UniformTypeIdentifiers
     private func closePanels() {
         guard !isClosed else { return }
         isClosed = true; operation?.cancel(); operation = nil
+        syncPinSelection(for: previewPanel)
         removeCountdownMonitors()
         closeRecordingWindows()
         previewPanel?.delegate = nil; previewPanel?.controller = nil
@@ -625,6 +657,10 @@ import UniformTypeIdentifiers
                 makeKeyAndOrderFront(nil)
                 performDrag(with: event)
             } else { super.sendEvent(event) }
+            return
+        }
+        if event.type == .keyDown, event.keyCode == 53 {
+            if isKeyWindow, !event.isARepeat { controller.handleEscape() }
             return
         }
         if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {

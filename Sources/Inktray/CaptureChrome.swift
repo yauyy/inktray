@@ -32,6 +32,16 @@ enum CaptureChromeLayout {
         return side.minY + (side.height - contentHeight) / 2 + sideButtonSize / 2 + CGFloat(radiusIndex) * (sideButtonSize + gap)
     }
 
+    static func sideItem(at point: CGPoint, in side: CGRect, items: [CaptureSideToolbarItem]) -> CaptureSideToolbarItem? {
+        let half = sideButtonSize / 2
+        guard side.contains(point) else { return nil }
+        return items.enumerated().first { index, _ in
+            let centerY = radiusButtonCenterY(side: side, radiusIndex: index, itemCount: items.count)
+            return CGRect(x: side.midX - half, y: centerY - half,
+                          width: sideButtonSize, height: sideButtonSize).contains(point)
+        }?.element
+    }
+
     static func radius(side: CGRect, bounds: CGRect, radiusIndex: Int = 0, itemCount: Int = sideButtonCount) -> CGRect {
         let right = side.maxX + gap
         let x = right + radiusSize.width <= bounds.maxX - margin ? right : side.minX - gap - radiusSize.width
@@ -344,9 +354,7 @@ struct CaptureAnnotationOptionsView: View {
 }
 
 struct CaptureSideToolbar: View {
-    @ObservedObject var document: ImageDocument
     @ObservedObject var presentation: CapturePresentation
-    let primary: CaptureAction
     let onAction: (CaptureAction) -> Void
     let onRefresh: () -> Void
     var configuration = CaptureToolbarConfiguration()
@@ -355,20 +363,23 @@ struct CaptureSideToolbar: View {
             ForEach(configuration.visibleSideItems) { item in
                 switch item {
                 case .radius:
-                    IconButton(symbol: item.symbol, title: item.title, selected: presentation.isRadiusPopoverPresented || presentation.cornerRadius > 0) {
+                    IconButton(symbol: item.symbol, title: item.title,
+                               selected: presentation.isRadiusPopoverPresented, hovered: presentation.hoveredSideItem == item) {
                         presentation.isRadiusPopoverPresented.toggle()
                     }.disabled(presentation.isRefreshing)
                 case .ocr:
-                    IconButton(symbol: item.symbol, title: item.title, selected: primary == .ocr) { onAction(.ocr) }
+                    IconButton(symbol: item.symbol, title: item.title, hovered: presentation.hoveredSideItem == item) { onAction(.ocr) }
                 case .translate:
                     IconButton(
                         symbol: item.symbol,
                         title: presentation.isTranslating ? "正在原位翻译…" : (presentation.hasTranslationOverlay ? (presentation.isTranslationOverlayVisible ? "隐藏译文（显示原文）" : "显示原位译文") : item.title),
-                        selected: presentation.isTranslationOverlayVisible || presentation.isTranslating || primary == .translate
+                        selected: presentation.isTranslationOverlayVisible || presentation.isTranslating,
+                        hovered: presentation.hoveredSideItem == item
                     ) { onAction(.translate) }
                     .disabled(presentation.isRefreshing || presentation.isTranslating)
                 case .refresh:
-                    IconButton(symbol: item.symbol, title: presentation.isRefreshing ? "正在刷新截图" : item.title) {
+                    IconButton(symbol: item.symbol, title: presentation.isRefreshing ? "正在刷新截图" : item.title,
+                               hovered: presentation.hoveredSideItem == item) {
                         presentation.isRadiusPopoverPresented = false
                         onRefresh()
                     }.disabled(presentation.isRefreshing)
@@ -377,6 +388,50 @@ struct CaptureSideToolbar: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(CaptureToolbarSurface())
+    }
+}
+
+@MainActor final class CaptureSideToolbarHost: NSHostingView<CaptureSideToolbar> {
+    private var hoverTracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let tracking = NSTrackingArea(rect: bounds, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(tracking)
+        hoverTracking = tracking
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        setHoveredItem(NSEvent.pressedMouseButtons == 0 ? item(at: event.locationInWindow) : nil)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        clearHover()
+    }
+
+    func clearHover() { setHoveredItem(nil) }
+
+    func validateHover() {
+        guard let hovered = rootView.presentation.hoveredSideItem else { return }
+        if window.flatMap({ item(at: $0.mouseLocationOutsideOfEventStream) }) != hovered || NSEvent.pressedMouseButtons != 0 {
+            clearHover()
+        }
+    }
+
+    private func item(at windowPoint: CGPoint) -> CaptureSideToolbarItem? {
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        let local = convert(windowPoint, from: nil)
+        let point = CGPoint(x: local.x - bounds.minX, y: isFlipped ? local.y - bounds.minY : bounds.maxY - local.y)
+        return CaptureChromeLayout.sideItem(at: point, in: CGRect(origin: .zero, size: bounds.size),
+                                            items: rootView.configuration.visibleSideItems)
+    }
+
+    private func setHoveredItem(_ item: CaptureSideToolbarItem?) {
+        let presentation = rootView.presentation
+        if presentation.hoveredSideItem != item { presentation.hoveredSideItem = item }
     }
 }
 

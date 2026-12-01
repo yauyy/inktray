@@ -245,6 +245,12 @@ struct PreferencesView: View {
                 Spacer(minLength: 0)
                 Button("恢复默认样式") { model.settings.pinAppearance = PinAppearance() }.interactivePointer().fixedSize()
             }
+            SettingsCard {
+                toggleRow("关闭前确认", detail: "关闭图片贴图或已保存的录制预览时询问。", isOn: $model.settings.confirmBeforeClosingPins)
+                Divider()
+                toggleRow("丢弃未保存录制前确认", detail: "关闭未保存的录制时可选择保存或丢弃。", isOn: $model.settings.confirmBeforeDiscardingRecording)
+            }.onChange(of: model.settings.confirmBeforeClosingPins) { model.saveSettings() }
+                .onChange(of: model.settings.confirmBeforeDiscardingRecording) { model.saveSettings() }
         }.onChange(of: model.settings.pinAppearance) { model.saveSettings() }
             .animation(reduceMotion ? nil : .easeInOut(duration:0.18),value:model.settings.pinAppearance.borderEnabled)
             .animation(reduceMotion ? nil : .easeInOut(duration:0.18),value:model.settings.pinAppearance.highlightStyle)
@@ -252,14 +258,11 @@ struct PreferencesView: View {
     private func pinWidth(_ key: WritableKeyPath<PinAppearance, Double>, label: String) -> some View {
         HStack(spacing: 8) {
             ControlSlider(value: Binding(get: { model.settings.pinAppearance[keyPath: key] }, set: { model.settings.pinAppearance[keyPath: key] = $0 }), range: 1...6, label: label).frame(width: 120)
-            Text("\(Int(model.settings.pinAppearance[keyPath: key])) pt").monospacedDigit().frame(width: 34)
+            Text("\(Int(model.settings.pinAppearance[keyPath: key])) px").monospacedDigit().frame(width: 34)
         }.font(.system(size: 12))
     }
     private func pinPreview(selected: Bool) -> some View {
         let appearance = model.settings.pinAppearance
-        let highlighted = selected && appearance.highlightStyle != .none
-        let color = Color(nsColor: PinAppearance.color(highlighted ? appearance.highlightColor : appearance.borderColor))
-        let width = highlighted ? appearance.highlightWidth : appearance.borderEnabled ? appearance.borderWidth : 0
         return VStack(spacing: 14) {
             ZStack {
                 Rectangle().fill(AppStyle.card)
@@ -268,7 +271,7 @@ struct PreferencesView: View {
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(height: 4)
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(width: 64, height: 4)
                 }.padding(18)
-                Rectangle().strokeBorder(color, lineWidth: width).shadow(color: highlighted && appearance.highlightStyle == .glow ? color.opacity(0.75) : .clear, radius: 5)
+                PinnedHighlightOverlay(appearance: appearance, selected: selected, includeRegularBorder: true)
             }.frame(width: 164, height: 94).shadow(color: appearance.shadowEnabled ? .black.opacity(0.18) : .clear, radius: 9, y: 4)
             Text(selected ? "选中" : "未选中").font(.system(size: 11)).foregroundStyle(.secondary)
         }

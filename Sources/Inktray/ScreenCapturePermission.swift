@@ -2,21 +2,24 @@ import AppKit
 import Foundation
 import Security
 
-/// Preflight can lag behind ScreenCaptureKit. It may request access once, but
-/// never decides whether an actual capture is allowed to proceed.
+/// The release app can request access once. Development uses the result of
+/// the actual ScreenCaptureKit capture without proactively requesting access.
 @MainActor final class ScreenCapturePermission {
-    static let shared = ScreenCapturePermission()
+    static let shared = ScreenCapturePermission(allowsSystemRequest: !AppVersion.isDevelopment)
+    private let allowsSystemRequest: Bool
     private let preflight: () -> Bool
     private let request: () -> Bool
     private(set) var didRequest = false
 
-    init(preflight: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
+    init(allowsSystemRequest: Bool = true,
+         preflight: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
          request: @escaping () -> Bool = { CGRequestScreenCaptureAccess() }) {
+        self.allowsSystemRequest = allowsSystemRequest
         self.preflight = preflight; self.request = request
     }
 
     func requestOnceIfNeeded() {
-        guard !didRequest, !preflight() else { return }
+        guard allowsSystemRequest, !didRequest, !preflight() else { return }
         // Mark before calling into the system, which may show UI or re-enter.
         didRequest = true
         _ = request()
@@ -26,7 +29,16 @@ import Security
         error.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && error.code == -3801
     }
 
-    static let accessFailureMessage = "当前版本无法读取屏幕。请在「录屏与系统录音」里核对录屏权限，并按助手提示重启当前版本。"
+    static var accessFailureTitle: String {
+        AppVersion.isDevelopment ? "需要开启开发版录屏权限" : "屏幕权限尚未生效"
+    }
+
+    static var accessFailureMessage: String {
+        if AppVersion.isDevelopment {
+            return "请在「录屏与系统录音」中允许「映译开发版」，然后重启开发版。"
+        }
+        return "当前版本无法读取屏幕。请在「录屏与系统录音」里核对录屏权限，并按助手提示重启当前版本。"
+    }
 
     static func conflictingCopy(of app: Bundle = .main) -> URL? {
         guard let identifier = app.bundleIdentifier else { return nil }

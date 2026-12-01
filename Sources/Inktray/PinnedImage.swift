@@ -57,6 +57,8 @@ import UniformTypeIdentifiers
     private(set) var items: [UUID: PinnedImageController] = [:]
     var onRecognize: ((CGImage, Bool) -> Void)?
     var onOpenSettings: (() -> Void)?
+    var shouldConfirmClose: () -> Bool = { true }
+    var disableCloseConfirmation: () -> Void = {}
     private(set) var appearance = PinAppearance()
 
     func updateAppearance(_ value: PinAppearance) {
@@ -71,13 +73,15 @@ import UniformTypeIdentifiers
         item.onClose = { [weak self] id in self?.items[id] = nil }
         item.onRecognize = { [weak self] image, translate in self?.onRecognize?(image, translate) }
         item.onOpenSettings = { [weak self] in self?.onOpenSettings?() }
+        item.shouldConfirmClose = { [weak self] in self?.shouldConfirmClose() ?? true }
+        item.disableCloseConfirmation = { [weak self] in self?.disableCloseConfirmation() }
         items[item.id] = item
         item.show()
         return item
     }
 
     func closeAll() {
-        for item in Array(items.values) { item.close() }
+        for item in Array(items.values) { item.closeWithoutConfirmation() }
     }
 }
 
@@ -92,11 +96,14 @@ import UniformTypeIdentifiers
     var onRecognize: ((CGImage, Bool) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onEdit: ((CGImage) -> Bool)?
+    var shouldConfirmClose: () -> Bool = { true }
+    var disableCloseConfirmation: () -> Void = {}
     private(set) var appearance: PinAppearance
     private(set) var isExporting = false
     private var exportTask: Task<Void, Never>?
     private var savePanel: NSSavePanel?
     private var isClosed = false
+    private var isConfirmingClose = false
     private var zoom = PinnedWindowZoom()
 
     init(image: CGImage, frame: CGRect, appearance: PinAppearance = PinAppearance()) {
@@ -127,8 +134,26 @@ import UniformTypeIdentifiers
     }
 
     func show() { guard !isClosed else { return }; panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(imageView) }
-    @objc func close() { guard panel.attachedSheet == nil else { return }; panel.close() }
+    @objc func close() {
+        guard !isClosed, !isConfirmingClose, panel.attachedSheet == nil else { return }
+        guard shouldConfirmClose() else { closeWithoutConfirmation(); return }
+        imageView.endDrag(restoreHover: false)
+        isConfirmingClose = true
+        PinCloseConfirmation.present(for: panel, kind: .image) { [weak self] action, suppress in
+            guard let self, !isClosed else { return }
+            isConfirmingClose = false
+            guard case .close = action else { return }
+            if suppress { disableCloseConfirmation() }
+            closeWithoutConfirmation()
+        }
+    }
+    func closeWithoutConfirmation() {
+        guard !isClosed else { return }
+        if let sheet = panel.attachedSheet { panel.endSheet(sheet, returnCode: .cancel) }
+        panel.close()
+    }
     func windowWillClose(_ notification: Notification) {
+        imageView.endDrag(restoreHover: false)
         isClosed = true; exportTask?.cancel(); exportTask = nil; isExporting = false
         savePanel?.cancel(nil); savePanel = nil
         let callback = onClose
@@ -162,7 +187,7 @@ import UniformTypeIdentifiers
         style.addItem(item("显示边框", action: #selector(toggleBorder), checked: appearance.borderEnabled))
         let borderWidths = NSMenu()
         for width in [1, 2, 3, 4, 6] {
-            let choice = item("\(width) pt", action: #selector(setBorderWidth(_:)), checked: appearance.borderWidth == Double(width))
+            let choice = item("\(width) px", action: #selector(setBorderWidth(_:)), checked: appearance.borderWidth == Double(width))
             choice.tag = width; borderWidths.addItem(choice)
         }
         let widthItem = NSMenuItem(title: "边框宽度", action: nil, keyEquivalent: "")
@@ -180,7 +205,7 @@ import UniformTypeIdentifiers
         menu.addItem(item("窗口置顶", action: #selector(toggleTopmost), key: "t", checked: panel.level == .floating))
         menu.addItem(item("锁定位置", action: #selector(toggleLock), key: "l", checked: isLocked))
         menu.addItem(.separator())
-        menu.addItem(item("关闭贴图", action: #selector(close), key: "\u{1b}"))
+        menu.addItem(item("关闭贴图", action: #selector(close)))
         return menu
     }
 
@@ -232,6 +257,7 @@ import UniformTypeIdentifiers
 
     @objc func saveImage() {
         guard !isClosed, !isExporting, panel.attachedSheet == nil else { return }
+        imageView.endDrag(restoreHover: false)
         isExporting = true
         let save = NSSavePanel()
         save.allowedContentTypes = [.png, .jpeg]
@@ -271,7 +297,7 @@ import UniformTypeIdentifiers
     }
     @objc func editImage() {
         guard !isClosed, !isExporting, let onEdit else { return }
-        if onEdit(image) { close() }
+        if onEdit(image) { closeWithoutConfirmation() }
     }
     @objc func recognize() { onRecognize?(image, false) }
     @objc func translate() { onRecognize?(image, true) }
@@ -290,7 +316,10 @@ import UniformTypeIdentifiers
     @objc func openAppearanceSettings() { onOpenSettings?() }
     @objc func toggleShadow() { var value = appearance; value.shadowEnabled.toggle(); applyAppearance(value) }
     @objc func toggleTopmost() { panel.level = panel.level == .floating ? .normal : .floating }
-    @objc func toggleLock() { isLocked.toggle() }
+    @objc func toggleLock() {
+        isLocked.toggle()
+        imageView.positionLockDidChange()
+    }
     @objc func zoomIn() { resize(by: panel.frame.width / originalSize.width * 1.25) }
     @objc func zoomOut() { resize(by: panel.frame.width / originalSize.width / 1.25) }
     @objc func resetSize() { resize(by: 1) }
@@ -312,7 +341,12 @@ import UniformTypeIdentifiers
     weak var pin: PinnedImageController?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    override func cancelOperation(_ sender: Any?) { pin?.close() }
+    fileprivate func closeFromKeyboard(_ event: NSEvent?) {
+        guard isKeyWindow, attachedSheet == nil else { return }
+        if let event, event.type == .keyDown, event.isARepeat { return }
+        pin?.close()
+    }
+    override func cancelOperation(_ sender: Any?) { closeFromKeyboard(NSApp.currentEvent) }
     @objc func copy(_ sender: Any?) { pin?.copyImage() }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard attachedSheet == nil else { return super.performKeyEquivalent(with: event) }
@@ -321,7 +355,7 @@ import UniformTypeIdentifiers
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c": pin?.copyImage(); return true
             case "s": pin?.saveImage(); return true
-            case "w": pin?.close(); return true
+            case "w": closeFromKeyboard(event); return true
             default: break
             }
         }
@@ -331,19 +365,68 @@ import UniformTypeIdentifiers
 
 @MainActor private final class PinnedImageView: NSImageView {
     weak var pin: PinnedImageController?
+    private var dragOffset: CGPoint?
+
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var needsPanelToBecomeKey: Bool { true }
-    override func mouseDown(with event: NSEvent) {
-        window?.makeKeyAndOrderFront(nil); window?.makeFirstResponder(self)
-        if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
-        if pin?.isLocked == false { window?.performDrag(with: event) }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if pin?.isLocked == false {
+            addCursorRect(bounds, cursor: dragOffset == nil ? .openHand : .closedHand)
+        }
     }
+
+    func positionLockDidChange() {
+        if dragOffset != nil { endDrag() }
+        else { window?.invalidateCursorRects(for: self) }
+    }
+
+    func endDrag(restoreHover: Bool = true) {
+        guard dragOffset != nil else { return }
+        dragOffset = nil
+        window?.invalidateCursorRects(for: self)
+        let showsOpenHand = restoreHover && pin?.isLocked == false &&
+            window?.frame.contains(NSEvent.mouseLocation) == true
+        (showsOpenHand ? NSCursor.openHand : NSCursor.arrow).set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        endDrag()
+        if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
+        guard let window, window.attachedSheet == nil else { return }
+        if pin?.isLocked == false {
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            dragOffset = CGPoint(x: pointer.x - window.frame.minX, y: pointer.y - window.frame.minY)
+        }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(self)
+        if dragOffset != nil {
+            window.invalidateCursorRects(for: self)
+            NSCursor.closedHand.set()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let dragOffset, pin?.isLocked == false else { return }
+        // The view and its window move, so follow the pointer in global screen points.
+        let pointer = NSEvent.mouseLocation
+        window.setFrameOrigin(CGPoint(x: pointer.x - dragOffset.x, y: pointer.y - dragOffset.y))
+        // A window move can refresh cursor rects as it crosses a display boundary.
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseUp(with event: NSEvent) { endDrag() }
+
     override func rightMouseDown(with event: NSEvent) {
+        endDrag()
         window?.makeKeyAndOrderFront(nil); window?.makeFirstResponder(self)
         if let menu = pin?.makeMenu() { NSMenu.popUpContextMenu(menu, with: event, for: self) }
     }
     override func scrollWheel(with event: NSEvent) {
+        guard dragOffset == nil else { return }
         guard let pin, window?.isKeyWindow == true else {
             super.scrollWheel(with: event)
             return
@@ -358,9 +441,9 @@ import UniformTypeIdentifiers
             anchorInWindow: localPoint
         )
     }
-    override func cancelOperation(_ sender: Any?) { pin?.close() }
+    override func cancelOperation(_ sender: Any?) { window?.cancelOperation(sender) }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { pin?.close(); return }
+        if event.keyCode == 53 { (window as? PinnedImagePanel)?.closeFromKeyboard(event); return }
         if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "t": pin?.toggleTopmost(); return
@@ -371,31 +454,17 @@ import UniformTypeIdentifiers
         }
         super.keyDown(with: event)
     }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+        if dragOffset != nil { NSCursor.closedHand.set() }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let appearance = pin?.appearance else { return }
-        if appearance.borderEnabled {
-            drawBorder(color: PinAppearance.color(appearance.borderColor), width: appearance.borderWidth)
-        }
-        if window?.isKeyWindow == true && appearance.highlightStyle != .none {
-            let color = PinAppearance.color(appearance.highlightColor)
-            if appearance.highlightStyle == .glow {
-                // Draw the glow inside the image bounds; the panel keeps its exact
-                // screenshot frame and exported pixels remain independent of chrome.
-                for spread in stride(from: 7.0, through: 1.0, by: -1) {
-                    drawBorder(color: color.withAlphaComponent(0.035), width: appearance.highlightWidth + spread * 2)
-                }
-            }
-            drawBorder(color: color, width: appearance.highlightWidth)
-        }
-    }
-    private func drawBorder(color: NSColor, width: Double) {
-        color.setStroke()
-        let inset = CGFloat(width) / 2
-        let rect = bounds.insetBy(dx: inset, dy: inset)
-        guard rect.width > 0, rect.height > 0 else { return }
-        let border = NSBezierPath(rect: rect)
-        border.lineWidth = CGFloat(width); border.stroke()
+        guard let appearance = pin?.appearance, let window, let context = NSGraphicsContext.current?.cgContext else { return }
+        appearance.drawBorder(in: context, bounds: bounds, scale: window.backingScaleFactor,
+                              selected: window.isKeyWindow, includeRegularBorder: true)
     }
 }
 

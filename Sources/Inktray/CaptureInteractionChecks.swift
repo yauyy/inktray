@@ -79,6 +79,7 @@ import SwiftUI
             throw failure("Missing ready fixture surface")
         }
         try drag(view, from: start, to: end)
+        try checkSideToolbarHover(in: view, configuration: settings.captureToolbar)
         let selection = view.selection
         view.document.append(ImageMark(tool: .rectangle, points: [CGPoint(x: 100, y: 120), CGPoint(x: 160, y: 170)], color: .systemRed, width: 3))
         let markIDs = view.document.marks.map(\.id)
@@ -153,6 +154,7 @@ import SwiftUI
             "otherDisplayPixelArrivalPreservesSelection": otherDisplayResult,
             "lateViewMutationAfterCancelDoesNotReviveChrome": "passed",
             "firstMouseAccepted": "passed",
+            "sideToolbarHoverRequiresPointerMovementAndClearsOnExit": "passed",
             "chromePaddingAndCenterDoNotReselect": protectedRoles.sorted(),
             "chromeDragIntoCanvasDoesNotCreateMarks": "passed",
             "intentionalCanvasReselection": "passed",
@@ -162,6 +164,42 @@ import SwiftUI
             "eyedropperCopiesInsideSelectionAndRefreshesSource": "passed",
             "method": "generated fixtures, direct local NSEvent view handlers; not physical mouse acceptance"
         ]
+    }
+
+    private static func checkSideToolbarHover(in view: SelectionView, configuration: CaptureToolbarConfiguration) throws {
+        guard let side = visibleChrome(in: view).first(where: { $0.identifier?.rawValue == "capture-side" }) as? CaptureSideToolbarHost,
+              let window = side.window else { throw failure("Missing side-toolbar hover fixture") }
+        let items = configuration.visibleSideItems
+        try require(items.count >= 2, "Side-toolbar hover fixture needs at least two rows")
+        let bounds = CGRect(origin: .zero, size: side.bounds.size)
+        let first = CaptureChromeLayout.radiusButtonCenterY(side: bounds, itemCount: items.count)
+        let second = CaptureChromeLayout.radiusButtonCenterY(side: bounds, radiusIndex: 1, itemCount: items.count)
+        func move(to topY: CGFloat) throws {
+            let localY = side.isFlipped ? side.bounds.minY + topY : side.bounds.maxY - topY
+            let point = view.convert(CGPoint(x: side.bounds.midX, y: localY), from: side)
+            side.mouseMoved(with: try event(.mouseMoved, at: point, in: view))
+        }
+        try require(view.presentation.hoveredSideItem == nil, "An untouched side action was highlighted when the toolbar appeared")
+        try move(to: first)
+        try require(view.presentation.hoveredSideItem == items[0], "Pointer movement did not highlight the first side action")
+        try move(to: (first + second) / 2)
+        try require(view.presentation.hoveredSideItem == nil, "The gap between side actions retained a hover")
+        try move(to: second)
+        try require(view.presentation.hoveredSideItem == items[1], "Pointer movement did not highlight the second side action")
+        guard let exit = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                               context: nil, eventNumber: 2, trackingNumber: 0, userData: nil) else {
+            throw failure("Could not create side-toolbar exit event")
+        }
+        side.mouseExited(with: exit)
+        try require(view.presentation.hoveredSideItem == nil, "Leaving the side toolbar retained a hover")
+
+        try move(to: first)
+        let selection = view.selection
+        view.selection = .zero; view.onChange?()
+        try require(side.isHidden && view.presentation.hoveredSideItem == nil, "Hiding the toolbar retained a hover")
+        view.selection = selection; view.onChange?()
+        try require(!side.isHidden && view.presentation.hoveredSideItem == nil, "Reopening the toolbar restored a stale hover")
     }
 
     private static func checkEyedropper(settings: UserSettings, screen: NSScreen) throws {

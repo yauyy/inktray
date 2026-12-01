@@ -87,7 +87,10 @@ import AppKit
         instructions.preferredMaxLayoutWidth = contentWidth
         instructions.toolTip = conflictingCopy?.path
 
-        let repair = NSTextField(wrappingLabelWithString: "如果列表里的 Inktray 已开启且截图仍失败，请移除那条旧记录，再拖入下方应用、开启权限并重启。")
+        let repairText = AppVersion.isDevelopment
+            ? "开启「映译开发版」的权限后，点击下方按钮重启开发版。"
+            : "如果列表里的 Inktray 已开启且截图仍失败，请移除那条旧记录，再拖入下方应用、开启权限并重启。"
+        let repair = NSTextField(wrappingLabelWithString: repairText)
         repair.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         repair.textColor = .secondaryLabelColor
         repair.preferredMaxLayoutWidth = contentWidth
@@ -169,7 +172,7 @@ import AppKit
             image.widthAnchor.constraint(equalToConstant: 28),
             image.heightAnchor.constraint(equalToConstant: 28)
         ])
-        let name = NSTextField(labelWithString: bundleURL.lastPathComponent)
+        let name = NSTextField(labelWithString: AppVersion.displayName)
         name.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         name.lineBreakMode = .byTruncatingMiddle
         let hint = NSTextField(labelWithString: "拖到列表")

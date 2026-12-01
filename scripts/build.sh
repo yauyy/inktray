@@ -2,6 +2,15 @@
 set -euo pipefail
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
 scratch_dir="${INKTRAY_BUILD_CACHE:-$HOME/Library/Caches/Inktray/SwiftBuild}"
+mode=development
+if [[ "${1:-}" == --release ]]; then
+  mode=release
+  shift
+fi
+if [[ $# -gt 1 || "${1:-}" == --* ]]; then
+  print -u2 '用法：zsh scripts/build.sh [--release] [输出目录]'
+  exit 1
+fi
 destination="${1:-$project_dir/build}"
 swift build --package-path "$project_dir" --scratch-path "$scratch_dir" -c release
 binary_dir="$(swift build --package-path "$project_dir" --scratch-path "$scratch_dir" -c release --show-bin-path)"
@@ -20,7 +29,13 @@ staged_bundle="$staging/Inktray.app"
 bundle="$destination/Inktray.app"
 mkdir -p "$staged_bundle/Contents/MacOS" "$staged_bundle/Contents/Resources"
 cp "$binary_dir/Inktray" "$staged_bundle/Contents/MacOS/Inktray"
-cp "$project_dir/Resources/Info.plist" "$staged_bundle/Contents/Info.plist"
+staged_plist="$staged_bundle/Contents/Info.plist"
+cp "$project_dir/Resources/Info.plist" "$staged_plist"
+if [[ "$mode" == development ]]; then
+  /usr/bin/plutil -replace CFBundleIdentifier -string app.inktray.desktop.development "$staged_plist"
+  /usr/bin/plutil -replace CFBundleDisplayName -string '映译开发版' "$staged_plist"
+  /usr/bin/plutil -replace CFBundleName -string 'Inktray Development' "$staged_plist"
+fi
 cp "$project_dir/Resources/AppIcon.icns" "$staged_bundle/Contents/Resources/AppIcon.icns"
 cp -R "$project_dir/Resources/Pronunciation" "$staged_bundle/Contents/Resources/Pronunciation"
 python3 "$project_dir/scripts/local_signing.py" sign "$staged_bundle"

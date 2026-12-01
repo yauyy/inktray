@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-IDENTIFIER = "app.inktray.desktop"
+RELEASE_IDENTIFIER = "app.inktray.desktop"
+DEVELOPMENT_IDENTIFIER = "app.inktray.desktop.development"
 NAME = "Inktray Local Development"
 ROOT = Path(os.environ.get("INKTRAY_SIGNING_DIR", "~/Library/Application Support/Inktray/CodeSigning")).expanduser()
 
@@ -84,7 +85,7 @@ subjectKeyIdentifier = hash
         p12.chmod(0o600)
         run(["/usr/bin/security", "import", str(p12), "-k", str(keychain), "-f", "pkcs12", "-P", password, "-x", "-T", "/usr/bin/codesign"])
         run(["/usr/bin/security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password, str(keychain)])
-    config = {"name": NAME, "identifier": IDENTIFIER, "sha1": hashlib.sha1(certificate.read_bytes()).hexdigest().upper(), "trustSettingsChanged": False}
+    config = {"name": NAME, "identifier": RELEASE_IDENTIFIER, "sha1": hashlib.sha1(certificate.read_bytes()).hexdigest().upper(), "trustSettingsChanged": False}
     metadata.write_text(json.dumps(config, indent=2) + "\n")
     metadata.chmod(0o600)
     return config, keychain, password_file
@@ -97,8 +98,9 @@ def main():
     if not setup:
         bundle = Path(sys.argv[2]).resolve()
         with (bundle / "Contents/Info.plist").open("rb") as stream:
-            if plistlib.load(stream).get("CFBundleIdentifier") != IDENTIFIER:
-                raise RuntimeError("该签名工具仅用于 app.inktray.desktop。")
+            identifier = plistlib.load(stream).get("CFBundleIdentifier")
+        if identifier not in (RELEASE_IDENTIFIER, DEVELOPMENT_IDENTIFIER):
+            raise RuntimeError(f"该签名工具仅用于 {RELEASE_IDENTIFIER} 和 {DEVELOPMENT_IDENTIFIER}。")
         if not ROOT.is_dir():
             raise RuntimeError("固定签名身份目录缺失，构建已停止；请恢复原目录，不会自动生成新身份。")
     else:
@@ -113,8 +115,8 @@ def main():
                 return
             password = password_file.read_text()
             run(["/usr/bin/security", "unlock-keychain", "-p", password, str(keychain)])
-            requirement = f'identifier "{IDENTIFIER}" and certificate leaf = H"{config["sha1"]}"'
-            run(["/usr/bin/codesign", "--force", "--sign", config["sha1"], "--keychain", str(keychain), "--identifier", IDENTIFIER, "--timestamp=none", "--requirements", "=designated => " + requirement, str(bundle)])
+            requirement = f'identifier "{identifier}" and certificate leaf = H"{config["sha1"]}"'
+            run(["/usr/bin/codesign", "--force", "--sign", config["sha1"], "--keychain", str(keychain), "--identifier", identifier, "--timestamp=none", "--requirements", "=designated => " + requirement, str(bundle)])
             run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R=" + requirement, str(bundle)])
             print(f"Stable local signature verified: {config['sha1']}")
         finally:

@@ -100,7 +100,7 @@ zsh scripts/build.sh
 zsh scripts/check.sh
 ```
 
-应用输出到 `build/Inktray.app`，日常构建会复用固定的本地签名。本地打包使用 `zsh scripts/package-release.sh arm64 <输出目录>`。
+应用输出到 `build/Inktray.app`。首次使用时，在 macOS「录屏与系统录音」中允许「映译开发版」，然后重启开发版。后续构建会复用开发版的应用标识和固定本地签名。开发版和正式版各有独立的系统授权。本地打包使用 `zsh scripts/package-release.sh arm64 <输出目录>`。
 
 `Resources/Info.plist` 提供版本号和构建号。推送与版本一致的 `vX.Y.Z` 标签后，GitHub Actions 构建并验证 Apple Silicon DMG，然后上传到 Releases。发布签名从 Actions Secrets 的 `INKTRAY_CI_SIGNING_P12` 和 `INKTRAY_CI_SIGNING_PASSWORD` 读取。手动运行 **macOS DMG** 工作流可以在 Artifacts 中取得验证包。 [发布工作流](.github/workflows/release.yml)
 

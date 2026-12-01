@@ -8,6 +8,7 @@ import Combine
     @Published var isColorPicking = false
     @Published var isRadiusPopoverPresented = false
     @Published var isTranslating = false
+    @Published var hoveredSideItem: CaptureSideToolbarItem?
     @Published var hasTranslationOverlay = false
     @Published var isTranslationOverlayVisible = false
 }
