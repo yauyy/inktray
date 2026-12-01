@@ -215,7 +215,7 @@ enum AppVersion {
             arguments: CommandLine.arguments, event: launchEvent,
             loginItemEnabled: launchEvent == nil && SMAppService.mainApp.status == .enabled
         )
-        translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420))
+        translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420),type:TranslationWindow.self)
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
         preferencesWindow = makeWindow(title:"映译设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
@@ -310,8 +310,8 @@ enum AppVersion {
             show()
         }
     }
-    private func makeWindow(title: String, size: CGSize, minimum: CGSize) -> NSWindow {
-        let w = NSWindow(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+    private func makeWindow(title: String, size: CGSize, minimum: CGSize, type: NSWindow.Type = NSWindow.self) -> NSWindow {
+        let w = type.init(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         w.title = title; w.minSize = minimum; w.center(); w.delegate = self; w.isReleasedWhenClosed = false
         w.titlebarAppearsTransparent = true; w.backgroundColor = .windowBackgroundColor
         return w

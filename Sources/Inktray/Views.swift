@@ -115,7 +115,8 @@ struct TranslationView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Spacer()
+                Spacer().frame(height: 45)
+                    .overlay { TranslationWindowDragArea() }
                 Button("翻译记录") { showsHistory = true }
                     .font(.system(size: 12, weight: .medium))
                     .controlSize(.regular).interactivePointer()
@@ -253,10 +254,12 @@ struct TranslationView: View {
                 .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isCapturing || model.isBusy)
             Button { model.translate() } label: {
                 Text("翻译").font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 20).frame(height: 32).foregroundStyle(.white)
-                    .background(AppStyle.accent, in: RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.plain).interactivePointer().keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canTranslate).opacity(canTranslate ? 1 : 0.4)
+                    .padding(.horizontal, 20).frame(height: 32)
+                    .foregroundStyle(canTranslate ? .white : Color(nsColor: .labelColor))
+                    .background(canTranslate ? AppStyle.accent : Color(nsColor: .quaternaryLabelColor),
+                                in: RoundedRectangle(cornerRadius: 8))
+            }.buttonStyle(.borderless).interactivePointer().keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canTranslate)
         }
     }
 }
