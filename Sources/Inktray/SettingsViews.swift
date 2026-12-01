@@ -49,6 +49,8 @@ struct PreferencesView: View {
             SettingsCard {
                 SettingRow(title:"仅本机处理",detail:"开启后只允许系统 OCR 和本机模型服务") { Toggle("仅本机处理",isOn:$model.settings.localOnly).labelsHidden().toggleStyle(.switch).interactivePointer() }
                 Divider()
+                LaunchAtLoginSetting()
+                Divider()
                 SettingRow(title:"后台常驻",detail:"关闭窗口后仍可通过菜单栏和全局快捷键使用") { Text("已启用").foregroundStyle(.secondary).font(.system(size:12)) }
             }.onChange(of:model.settings.localOnly) { model.saveSettings() }
         case .appearance:

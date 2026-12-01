@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Combine
 import InktrayCore
+import ServiceManagement
 
 enum AppVersion {
     static var number: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1" }
@@ -206,6 +207,11 @@ enum AppVersion {
     private var pendingUpdate: PreparedAppUpdate?
     private var updateExitSignal: FileHandle?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchEvent = NSAppleEventManager.shared().currentAppleEvent
+        let startsInBackground = ApplicationBackgroundMode.shouldEnterAtLaunch(
+            arguments: CommandLine.arguments, event: launchEvent,
+            loginItemEnabled: launchEvent == nil && SMAppService.mainApp.status == .enabled
+        )
         translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420))
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
@@ -265,7 +271,7 @@ enum AppVersion {
         } else if CommandLine.arguments.contains(AppUpdateInstaller.failedArgument) {
             model.updates.installationFailed("更新未能完成，映译已恢复原版。可重试或从发布页手动安装。")
             model.openSettings(.about)
-        } else if CommandLine.arguments.contains("--background") {
+        } else if startsInBackground {
             ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
         } else {
             show()

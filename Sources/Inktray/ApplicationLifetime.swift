@@ -24,6 +24,15 @@ struct ApplicationQuitPolicy {
 }
 
 @MainActor enum ApplicationBackgroundMode {
+    static func shouldEnterAtLaunch(arguments: [String], event: NSAppleEventDescriptor?, loginItemEnabled: Bool = false) -> Bool {
+        if arguments.contains("--background") { return true }
+        // A login launch can arrive without an open-application event.
+        guard let event else { return loginItemEnabled }
+        guard event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
+
     static func enter(windows: [NSWindow]) {
         windows.forEach { $0.orderOut(nil) }
         // Keep the status item, shortcuts, pins and active capture controls alive.

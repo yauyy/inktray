@@ -1,7 +1,7 @@
 import AppKit
 import Carbon
 
-/// Exercises the real quit classifier and owned-window background transition.
+/// Exercises the launch and quit classifiers and owned-window background transition.
 /// Constructed Apple events are never dispatched; no Dock or system input is sent.
 @MainActor enum ApplicationLifetimeChecks {
     static func run(directory: URL) throws -> [String: Any] {
@@ -49,6 +49,23 @@ import Carbon
                                    forKeyword: AEKeyword(kAEQuitReason))
         try require(!policy.consumeTerminationRequest(event: attributeOnly),
                     "A reason outside the quit-event parameter was accepted")
+
+        let open = event(eventID: AEEventID(kAEOpenApplication))
+        try require(!ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: [], event: open, loginItemEnabled: true) &&
+                    !ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: [], event: nil),
+                    "An ordinary launch did not open the workspace")
+        open.setParam(NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)),
+                      forKeyword: AEKeyword(keyAEPropData))
+        try require(ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: [], event: open),
+                    "A login launch did not start in the menu bar")
+        try require(ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: [], event: nil, loginItemEnabled: true),
+                    "A launch without an event did not respect enabled login startup")
+        let reopen = event(eventID: AEEventID(kAEReopenApplication))
+        reopen.setParam(NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)),
+                        forKeyword: AEKeyword(keyAEPropData))
+        try require(!ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: [], event: reopen) &&
+                    ApplicationBackgroundMode.shouldEnterAtLaunch(arguments: ["--background"], event: nil),
+                    "Reopen or explicit background launch behavior changed")
 
         let pinImage = try fixture()
         let originalPolicy = NSApp.activationPolicy()
@@ -117,6 +134,10 @@ import Carbon
             "macOSQuitAllShutdownRestartLogoutAccepted": reasons.map(\.0),
             "unknownReasonAndUnrelatedEventsRejected": "passed",
             "systemQuitReasonUsesParameter": "passed",
+            "loginLaunchStartsInMenuBar": "passed: constructed open-application event",
+            "enabledLoginItemWithoutLaunchEventStartsInMenuBar": "passed",
+            "manualLaunchAndReopenKeepWorkspace": "passed: constructed Apple events",
+            "explicitBackgroundLaunchPreserved": "passed",
             "backgroundHidesOnlySuppliedOrdinaryWindows": "passed",
             "independentPinAndMediaPanelsPreserved": "passed",
             "accessoryAndRegularActivationPolicies": "passed",
