@@ -219,7 +219,7 @@ enum AppVersion {
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
         preferencesWindow = makeWindow(title:"映译设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
-        preferencesWindow.styleMask.insert(.fullSizeContentView)
+        preferencesWindow.titlebarAppearsTransparent = false
         preferencesWindow.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
         editorWindow = makeWindow(title:"映译 · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
         editorWindow.acceptsMouseMovedEvents = true
