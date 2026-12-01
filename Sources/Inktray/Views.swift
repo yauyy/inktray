@@ -95,6 +95,7 @@ struct InlineNotice: View {
                 if model.screenCapturePermissionIssue {
                     VStack(alignment:.trailing,spacing:6) {
                         Button("打开系统设置") { model.openScreenCaptureSettings() }.interactivePointer()
+                        Button("重启当前版本") { model.onScreenCaptureRestartRequested?() }.interactivePointer()
                         Button("定位当前应用") { model.revealCurrentApplication() }.interactivePointer()
                     }.buttonStyle(.plain).font(.system(size:12,weight:.medium)).foregroundStyle(AppStyle.accent).fixedSize()
                 }
@@ -107,12 +108,19 @@ struct InlineNotice: View {
 struct TranslationView: View {
     @ObservedObject var model: AppModel
     @ViewState private var expanded = false
+    @ViewState private var showsHistory = false
+    @ViewState private var sourceFocused = false
     private let languages = [("zh-Hans","中文(简体)"),("zh-Hant","中文(繁体)"),("en","英语"),("ja","日语"),("ko","韩语"),("fr","法语"),("de","德语")]
     private var canTranslate: Bool { model.translationReady && !model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.isBusy && !model.mediaActive }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Spacer()
+                Button("翻译记录") { showsHistory = true }
+                    .font(.system(size: 12, weight: .medium))
+                    .controlSize(.regular).interactivePointer()
+                    .keyboardShortcut("H", modifiers: [.command, .shift])
+                    .padding(.trailing, 6)
                 IconButton(symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: "切换对照布局", selected: expanded) { expanded.toggle() }
                 IconButton(symbol: model.translationPinned ? "pin.fill" : "pin", title: "窗口置顶", selected: model.translationPinned) { model.translationPinned.toggle() }
                 Menu {
@@ -159,6 +167,11 @@ struct TranslationView: View {
             }
             footer.padding(.horizontal, 20).padding(.vertical, 14)
         }.background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $showsHistory) {
+            TranslationHistoryView(model: model) { code in
+                languages.first(where: { $0.0 == code })?.1 ?? (code == "auto" ? "自动检测" : code)
+            }
+        }
         .onChange(of: model.translationDomain) { model.translationInputsChanged() }
         .onDisappear { model.speech.stop() }
     }
@@ -176,8 +189,13 @@ struct TranslationView: View {
     }
     private var inputPanel: some View {
         VStack(spacing: 0) {
-            TranslationTextArea(text: $model.sourceText, placeholder: "输入或粘贴文字")
-                .frame(minHeight: model.translatedText.isEmpty && !model.isBusy ? 135 : 70)
+            HStack {
+                panelTitle("原文")
+                Spacer()
+            }.frame(height: 28).padding(.horizontal, 18).padding(.top, 6)
+            TranslationTextArea(text: $model.sourceText, placeholder: "输入或粘贴文字",
+                                onFocusChange: { sourceFocused = $0 })
+                .frame(minHeight: model.translatedText.isEmpty && !model.isBusy ? 135 : 60)
             if !model.sourceText.isEmpty {
                 TranslationReadingFooter(speech: model.speech, settings: $model.settings.speech,
                                          text: model.sourceText, language: model.sourceLanguage, target: .source,
@@ -185,19 +203,20 @@ struct TranslationView: View {
                                          onSettingsChanged: { model.saveSettings() })
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AppStyle.card, in: RoundedRectangle(cornerRadius: 12))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .modifier(TranslationPanelSurface(editable: true, focused: sourceFocused))
     }
     private var outputPanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("译文").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                panelTitle("译文")
                 Spacer()
                 if !model.translatedText.isEmpty {
-                    Button { model.copyText(model.translatedText) } label: { InterfaceIcon(symbol: "document.on.document", size: 16) }
-                        .buttonStyle(.plain).interactivePointer().help("复制译文").accessibilityLabel("复制译文")
+                    Button { model.copyText(model.translatedText) } label: {
+                        InterfaceIcon(symbol: "document.on.document", size: 16)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }.buttonStyle(IconButtonStyle()).help("复制译文").accessibilityLabel("复制译文")
                 }
-            }.padding(.horizontal, 18).padding(.top, 14)
+            }.frame(height: 28).padding(.leading, 18).padding(.trailing, 12).padding(.top, 6)
             if model.isBusy {
                 HStack(spacing: 9) {
                     ProgressView().controlSize(.small)
@@ -215,8 +234,11 @@ struct TranslationView: View {
                 }
             }
         }.frame(maxWidth: .infinity, minHeight: 125, maxHeight: .infinity, alignment: .topLeading)
-            .background(AppStyle.card, in: RoundedRectangle(cornerRadius: 12))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .modifier(TranslationPanelSurface(editable: false))
+    }
+    private func panelTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
     }
     private var footer: some View {
         HStack(spacing: 16) {
@@ -225,7 +247,9 @@ struct TranslationView: View {
                     .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Button("截图翻译") { model.captureRegion(intent: .translate) }
+            Button("截图取字") { model.captureRegion(intent: .ocr, ocrDestination: .translation) }
+                .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isCapturing || model.isBusy)
+            Button("截图翻译") { model.captureRegion(intent: .translate, ocrDestination: .translation) }
                 .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isCapturing || model.isBusy)
             Button { model.translate() } label: {
                 Text("翻译").font(.system(size: 12, weight: .semibold))
@@ -234,6 +258,20 @@ struct TranslationView: View {
             }.buttonStyle(.plain).interactivePointer().keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canTranslate).opacity(canTranslate ? 1 : 0.4)
         }
+    }
+}
+
+private struct TranslationPanelSurface: ViewModifier {
+    let editable: Bool
+    var focused = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        let fill = editable ? Color(nsColor: .textBackgroundColor) : Color.primary.opacity(0.035)
+        let outline = focused ? Color(nsColor: .keyboardFocusIndicatorColor) : Color.primary.opacity(editable ? 0.24 : 0.12)
+        content.background(fill, in: shape)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(outline, lineWidth: focused ? 2 : 1).allowsHitTesting(false) }
     }
 }
 

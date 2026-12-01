@@ -1,13 +1,13 @@
 import Foundation
 
 enum CaptureMainToolbarItem: String, Codable, CaseIterable, Identifiable {
-    case select, shape, pen, arrow, text, number, obscure, scrollCapture, recording, undo, redo, pin, save, cancel, copy
+    case select, shape, pen, arrow, text, number, obscure, colorPicker, scrollCapture, recording, undo, redo, pin, save, cancel, copy
     static let additionalMediaItems: Set<CaptureMainToolbarItem> = [.scrollCapture, .recording]
     var id: String { rawValue }
     var title: String {
         switch self {
         case .select: "选择"; case .shape: "形状"; case .pen: "画笔"; case .arrow: "箭头"
-        case .text: "文字"; case .number: "序号"; case .obscure: "涂抹"
+        case .text: "文字"; case .number: "序号"; case .obscure: "涂抹"; case .colorPicker: "取色"
         case .undo: "撤销"; case .redo: "重做"; case .pin: "贴图"; case .save: "保存"
         case .cancel: "取消截图"; case .copy: "复制"
         case .scrollCapture: "长截图"; case .recording: "视频录制"
@@ -16,7 +16,7 @@ enum CaptureMainToolbarItem: String, Codable, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .select: "cursorarrow"; case .shape: "rectangle"; case .pen: "pencil"; case .arrow: "arrow.up.right"
-        case .text: "textformat"; case .number: "1.circle"; case .obscure: "paintbrush.pointed.fill"
+        case .text: "textformat"; case .number: "1.circle"; case .obscure: "paintbrush.pointed.fill"; case .colorPicker: "eyedropper"
         case .undo: "arrow.uturn.backward"; case .redo: "arrow.uturn.forward"; case .pin: "pin"
         case .save: "square.and.arrow.down"; case .cancel: "xmark"; case .copy: "document.on.document"
         case .scrollCapture: "scroll"; case .recording: "video"
@@ -53,8 +53,12 @@ struct CaptureToolbarConfiguration: Codable, Equatable {
 
     var normalized: Self {
         var result = self
+        // Insert the new tool beside long capture without disturbing existing placements.
+        if !result.mainItems.contains(.colorPicker), let longCaptureIndex = result.mainItems.firstIndex(of: .scrollCapture) {
+            result.mainItems.insert(.colorPicker, at: longCaptureIndex)
+        }
         var mainSeen = Set<CaptureMainToolbarItem>(), sideSeen = Set<CaptureSideToolbarItem>()
-        result.mainItems = (mainItems + CaptureMainToolbarItem.allCases).filter { mainSeen.insert($0).inserted }
+        result.mainItems = (result.mainItems + CaptureMainToolbarItem.allCases).filter { mainSeen.insert($0).inserted }
         result.sideItems = (sideItems + CaptureSideToolbarItem.allCases).filter { sideSeen.insert($0).inserted }
         return result
     }

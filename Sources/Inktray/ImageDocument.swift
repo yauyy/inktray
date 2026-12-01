@@ -367,6 +367,8 @@ import SwiftUI
 @MainActor final class CanvasView: NSView {
     var document: ImageDocument { didSet { if oldValue !== document { textEditor.commit(); connectDocument() } } }
     private var current: ImageMark?
+    private var shapeResize = ShapeAnnotationResize()
+    private var penStroke = PenStrokeConstraint()
     private var toolCursor = AnnotationCursor()
     private var imageRect: CGRect = .zero
     private var observation: AnyCancellable?
@@ -377,6 +379,8 @@ import SwiftUI
     init(document: ImageDocument) { self.document = document; super.init(frame: .zero); connectDocument() }
     required init?(coder: NSCoder) { nil }
     private func connectDocument() {
+        current = nil
+        shapeResize.cancel()
         toolCursor = AnnotationCursor()
         textEditor = AnnotationTextEditor(host: self, document: document)
         textEditor.onChange = { [weak self] in self?.needsDisplay = true }
@@ -395,20 +399,37 @@ import SwiftUI
     }
     override func resetCursorRects() {
         if !imageRect.isEmpty { addCursorRect(imageRect, cursor: toolCursor.cursor(document: document, pending: current)) }
+        if let rect = shapeHandlesRect {
+            for region in ShapeResizeGeometry.cursorRegions(in: rect) { addCursorRect(region.rect, cursor: region.handle.cursor) }
+        }
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) { toolCursor.moved(to: convert(event.locationInWindow, from: nil)) }
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         toolCursor.moved(to: point)
-        if imageRect.contains(point), !textEditor.isEditing { toolCursor.cursor(document: document, pending: current).set() }
+        if let rect = shapeHandlesRect, let handle = ShapeResizeGeometry.handle(at: point, in: rect) {
+            handle.cursor.set()
+        } else if imageRect.contains(point), !textEditor.isEditing {
+            toolCursor.cursor(document: document, pending: current).set()
+        }
+    }
+    private var assetToView: CGAffineTransform {
+        CGAffineTransform(a: imageRect.width / document.size.width, b: 0, c: 0,
+                          d: imageRect.height / document.size.height, tx: imageRect.minX, ty: imageRect.minY)
+    }
+    private var shapeHandlesRect: CGRect? {
+        guard current == nil, !textEditor.isEditing else { return nil }
+        return shapeResize.handlesRect(in: document, assetToView: assetToView, bounds: imageRect)
     }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill(); bounds.fill()
         let factor = min((bounds.width-40)/document.size.width, (bounds.height-150)/document.size.height, 1)
         let size = CGSize(width: document.size.width * max(0.01, factor), height: document.size.height * max(0.01, factor))
         imageRect = CGRect(x: (bounds.width-size.width)/2, y: (bounds.height-100-size.height)/2, width: size.width, height: size.height)
-        var marks = document.marks.filter { $0.id != textEditor.editingMarkID }
+        let resizedShape = shapeResize.draft(in: document)
+        var marks = document.marks.filter { $0.id != textEditor.editingMarkID && $0.id != resizedShape?.id }
+        if let resizedShape { marks.append(resizedShape) }
         if let current, current.tool != .crop { marks.append(current) }
         if let flat = ImageRenderer.render(image: document.image, marks: marks) {
             NSImage(cgImage: flat, size: document.size).draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -418,8 +439,13 @@ import SwiftUI
             let r = CGRect(x: imageRect.minX+current.rect.minX*scale, y: imageRect.minY+current.rect.minY*scale, width: current.rect.width*scale, height: current.rect.height*scale)
             NSColor.controlAccentColor.setStroke(); let path = NSBezierPath(rect: r); path.lineWidth = 2; path.stroke()
         }
+        if let rect = shapeHandlesRect { ShapeResizeGeometry.drawHandles(in: rect) }
     }
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, shapeResize.isResizing {
+            shapeResize.cancel(); window?.invalidateCursorRects(for: self); needsDisplay = true
+            return
+        }
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" { if event.modifierFlags.contains(.shift) { document.redo() } else { document.undo() }; needsDisplay = true; return }
         super.keyDown(with:event)
     }
@@ -432,12 +458,20 @@ import SwiftUI
     override func mouseDown(with event: NSEvent) {
         let location = convert(event.locationInWindow, from: nil)
         textEditor.commit()
+        if shapeResize.begin(at: location, in: document, assetToView: assetToView, bounds: imageRect) {
+            window?.makeFirstResponder(self)
+            return
+        }
         guard document.tool != .select, imageRect.contains(location) else { return }
         window?.makeFirstResponder(self)
         if document.tool == .text {
             textEditor.begin(at: location, pixelScale: document.size.width/imageRect.width, allowedRect: imageRect, imageOrigin: imageRect.origin); return
         }
         current = document.makeMark(at: point(event), pixelScale: document.size.width/imageRect.width)
+        if current?.tool == .pen {
+            penStroke = PenStrokeConstraint()
+            penStroke.setShift(event.modifierFlags.contains(.shift), lastPoint: current?.points.last)
+        }
         if current?.tool == .number {
             toolCursor.cursor(document: document, pending: current).set()
             window?.invalidateCursorRects(for: self)
@@ -445,11 +479,26 @@ import SwiftUI
         needsDisplay = true
     }
     override func mouseDragged(with event: NSEvent) {
-        guard current != nil else { return }
-        if current!.isBrush { current?.points.append(point(event)) } else { current?.points[1] = point(event) }
+        guard shapeResize.isResizing || current != nil else { return }
+        if shapeResize.isResizing {
+            shapeResize.update(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))
+        } else if current?.tool == .pen {
+            updatePen(with: event)
+        } else if current?.isBrush == true {
+            current?.points.append(point(event))
+        } else {
+            current?.points[1] = point(event)
+        }
         needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
+        if shapeResize.isResizing {
+            shapeResize.update(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))
+            if let mark = shapeResize.finish(in: document) { document.replace(mark) }
+            window?.invalidateCursorRects(for: self); needsDisplay = true
+            return
+        }
+        if current?.tool == .pen { updatePen(with: event) }
         guard var mark = current else { return }; current = nil
         let location = convert(event.locationInWindow, from: nil)
         toolCursor.didPlace(mark, at: location)
@@ -458,5 +507,20 @@ import SwiftUI
         else if mark.tool == .number || mark.tool == .mosaic || (mark.tool == .pen && mark.points.count > 2) || mark.rect.width > 1 || mark.rect.height > 1 { document.append(mark) }
         if mark.tool == .number, imageRect.contains(location) { toolCursor.cursor(document: document, pending: nil).set() }
         window?.invalidateCursorRects(for: self); needsDisplay = true
+    }
+    override func flagsChanged(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        if shapeResize.isResizing {
+            shapeResize.updateShift(shift); needsDisplay = true
+        } else if current?.tool == .pen {
+            penStroke.setShift(shift, lastPoint: current?.points.last)
+        } else {
+            super.flagsChanged(with: event)
+        }
+    }
+    private func updatePen(with event: NSEvent) {
+        let sample = point(event)
+        let imageBounds = CGRect(origin: .zero, size: document.size)
+        penStroke.append(sample, shift: event.modifierFlags.contains(.shift), bounds: imageBounds, to: &current!.points)
     }
 }

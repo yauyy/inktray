@@ -222,12 +222,14 @@ import AppKit
         try await wait { retryModel.modelLoading.isEmpty }
         try require(retryModel.error == nil, "读取模型成功后未清除旧错误横幅")
 
+        try await verifyScreenshotOCRRouting(directory: directory, client: client, config: inferenceConfig, image: image)
         try await verifyFieldTranslation(model: retryModel, client: client, config: inferenceConfig)
-        let targetModel = AppModel(storeDirectory: directory.appendingPathComponent("automatic-target-database"),
-                                   client: client, modelCredential: { _ in "" })
+        let targetDirectory = directory.appendingPathComponent("automatic-target-database-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: targetDirectory) }
+        let targetModel = AppModel(storeDirectory: targetDirectory, client: client, modelCredential: { _ in "" })
         targetModel.settings.translation = inferenceConfig
         targetModel.settings.ocr = inferenceConfig
-        try await verifyAutomaticTarget(model: targetModel, image: image)
+        try await verifyAutomaticTarget(model: targetModel, image: image, client: client, storeDirectory: targetDirectory)
         try await verifyOCRFilePaths(model: targetModel, client: client)
         try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
 
@@ -239,12 +241,119 @@ import AppKit
                 "legacyRemoteModeDisabledBeforeRequests": "passed", "inferenceRetryClearsOldErrorBeforeAndAfterSuccess": "passed",
                 "loopbackBypassesSystemProxy": "passed", "httpErrorDetailSurfaced": "passed", "catalogSuccessClearsStaleError": "passed",
                 "rejectedEmptyOrBusyInferencePreservesExistingError": "passed",
+                "screenshotOCRRespectsOriginAndPreservesClipboardOnFailure": "passed",
+                "systemOCRPixelFixtureRoutesToClipboardAndTranslation": "passed",
                 "fieldNamesTranslateWithoutChangingSourceOrEmbeddedCode": "passed",
                 "automaticTargetManualOverrideAndOCR": "passed",
+                "translationHistoryRecordsCompletedResultsAndRestoresOffline": "passed",
                 "ocrFilePathCorrectionRequiresPixelEvidence": "passed",
                 "fileNameTranslationAndVocabularyRetry": "passed",
                 "embeddedFilePathsSurvivePageTranslation": "passed",
                 "source": "URLProtocol fixtures and system OCR on generated pixels. No network, keychain access or external model inference."]
+    }
+
+    private static func verifyScreenshotOCRRouting(directory: URL, client: EngineClient, config: EngineConfig, image: CGImage) async throws {
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        let model = AppModel(storeDirectory: directory.appendingPathComponent("screenshot-ocr-database"),
+                             client: client, modelCredential: { _ in "" }, textPasteboard: clipboard)
+        model.settings.ocr = config
+        let oldDocument = ImageDocument(image: image)
+        let screenshot = ImageDocument(image: image)
+        model.setDocument(oldDocument, navigate: false)
+        model.sourceText = "翻译草稿"
+        model.translatedText = "Translation draft"
+        model.showSourceImage = true
+        model.page = .settings
+        var shows = 0
+        var navigations = 0
+        var feedback: [String] = []
+        model.showWindow = { shows += 1 }
+        model.onNavigate = { navigations += 1 }
+        model.onTransientFeedback = { if let message = $0 { feedback.append(message) } }
+        try require(clipboard.setString("原剪贴板", forType: .string), "未能创建 OCR 测试剪贴板")
+
+        func complete(_ intent: CaptureAction, destination: ScreenshotOCRDestination = .clipboard) async throws -> Int {
+            let index = CatalogFixtureProtocol.count
+            let session = model.prepareCaptureSession(intent: intent, ocrDestination: destination)
+            session.onFinish?(screenshot, .ocr, CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            try await wait { CatalogFixtureProtocol.count > index }
+            return index
+        }
+
+        let toolbar = try await complete(.edit)
+        respondWithText("已识别的文字", at: toolbar)
+        try await wait { !model.isBusy }
+        try require(clipboard.string(forType: .string) == "已识别的文字" && feedback.last == "已复制识别文字" &&
+                    model.page == .settings && shows == 0 && navigations == 0 && model.document === oldDocument &&
+                    model.sourceText == "翻译草稿" && model.translatedText == "Translation draft" && model.showSourceImage,
+                    "普通截图工具栏 OCR 未直接复制，或改变了已有工作界面")
+
+        let hotkey = try await complete(.ocr)
+        model.page = .translation
+        model.sourceText = "识别期间新写的草稿"
+        let navigationAfterManualChange = navigations
+        respondWithText("菜单或快捷键的结果", at: hotkey)
+        try await wait { !model.isBusy }
+        let expectedClipboard = "菜单或快捷键的结果"
+        try require(clipboard.string(forType: .string) == expectedClipboard && model.sourceText == "识别期间新写的草稿" &&
+                    navigations == navigationAfterManualChange && shows == 0 && model.document === oldDocument,
+                    "快捷键 OCR 受翻译页面或原文变化影响")
+
+        for (response, expectedFeedback) in [("   ", "截图中没有检测到文字"), (nil, "文字识别失败，请检查识别引擎")] {
+            let index = try await complete(.ocr)
+            if let response { respondWithText(response, at: index) }
+            else { CatalogFixtureProtocol.fail(at: index, code: .cannotConnectToHost) }
+            try await wait { !model.isBusy }
+            try require(clipboard.string(forType: .string) == expectedClipboard && feedback.last == expectedFeedback &&
+                        shows == 0 && navigations == navigationAfterManualChange,
+                        "截图 OCR 无结果或失败时覆盖了剪贴板、打开了窗口或缺少反馈")
+        }
+
+        let canceled = try await complete(.ocr)
+        let beforeCancelFeedback = feedback
+        model.cancelTask()
+        respondWithText("已取消的识别文本", at: canceled)
+        try await wait { !model.isBusy }
+        try require(clipboard.string(forType: .string) == expectedClipboard && beforeCancelFeedback == feedback,
+                    "取消 OCR 后复制了迟到结果或误报成功")
+
+        let superseded = try await complete(.ocr, destination: .translation)
+        model.page = .settings
+        respondWithText("离开翻译窗口后的结果", at: superseded)
+        try await wait { !model.isBusy }
+        try require(model.page == .settings && model.sourceText == "识别期间新写的草稿" && model.document === oldDocument && shows == 0,
+                    "OCR 结果覆盖了切换页面后的翻译草稿")
+
+        model.page = .translation
+        let beforeTranslationNavigation = navigations
+        let translation = try await complete(.translate, destination: .translation)
+        respondWithText("从翻译窗口发起的截图原文", at: translation)
+        try await wait { !model.isBusy }
+        try require(clipboard.string(forType: .string) == expectedClipboard && shows == 0 &&
+                    model.document === screenshot && model.sourceText == "从翻译窗口发起的截图原文" &&
+                    model.translatedText.isEmpty && model.showSourceImage && navigations == beforeTranslationNavigation,
+                    "翻译窗口截图取字未带回原文，或错误地改动了剪贴板")
+
+        model.settings.ocr = .ocr
+        let fixtureText = "SCREEN OCR 98241"
+        let fixtureImage = try filePathFixture(lines: [fixtureText])
+        let fixtureDocument = ImageDocument(image: fixtureImage)
+        let fixtureFrame = CGRect(x: 0, y: 0, width: fixtureImage.width, height: fixtureImage.height)
+        let ordinary = model.prepareCaptureSession(intent: .ocr)
+        ordinary.onFinish?(fixtureDocument, .ocr, fixtureFrame)
+        try await wait { !model.isBusy }
+        try require(clipboard.string(forType: .string) == fixtureText && model.document === screenshot &&
+                    model.sourceText == "从翻译窗口发起的截图原文" && shows == 0,
+                    "系统 OCR 普通截图未复制文字，或覆盖了翻译原文")
+
+        try require(clipboard.setString(expectedClipboard, forType: .string), "未能恢复 OCR 测试剪贴板")
+        let fromTranslation = model.prepareCaptureSession(intent: .ocr, ocrDestination: .translation)
+        fromTranslation.onFinish?(fixtureDocument, .ocr, fixtureFrame)
+        try await wait { !model.isBusy }
+        try require(model.sourceText == fixtureText && model.document === fixtureDocument &&
+                    clipboard.string(forType: .string) == expectedClipboard && shows == 0,
+                    "系统 OCR 从翻译窗口截图未填入原文，或覆盖了剪贴板")
     }
 
     private static func verifyOCRFilePaths(model: AppModel, client: EngineClient) async throws {
@@ -356,7 +465,7 @@ import AppKit
         }
     }
 
-    private static func verifyAutomaticTarget(model: AppModel, image: CGImage) async throws {
+    private static func verifyAutomaticTarget(model: AppModel, image: CGImage, client: EngineClient, storeDirectory: URL) async throws {
         func requireTarget(_ target: String, at index: Int, sourceHint: String? = nil) throws {
             let prompt = try chatMessage(at: index, role: "system")
             try require(prompt.contains("into \(EngineClient.languageDisplayName(target))."), "翻译请求没有使用目标语种 \(target)")
@@ -365,13 +474,20 @@ import AppKit
         func translate(_ input: String, to target: String, result: String, sourceHint: String? = nil) async throws {
             model.sourceText = input
             try require(model.effectiveTargetLanguage == target, "原文处理后目标语种不符：\(input)")
+            let previousHistory = model.translationHistory
             let index = CatalogFixtureProtocol.count
             model.translate()
             try await wait { CatalogFixtureProtocol.count > index || !model.isBusy }
             try requireTarget(target, at: index, sourceHint: sourceHint)
             respondWithText(result, at: index)
             try await wait { !model.isBusy }
-            try require(model.error == nil && model.translatedText == result, "自动或手动目标语种的翻译结果未显示")
+            try require(model.error == nil && model.sourceText == input && model.translatedText == result,
+                        "自动或手动目标语种的翻译结果未显示，或翻译改动了原文")
+            guard let entry = model.translationHistory.first else { throw failure("翻译成功后缺少记录") }
+            try require(model.translationHistoryError == nil && model.translationHistory.dropFirst().elementsEqual(previousHistory) &&
+                        entry.sourceText == input && entry.translatedText == result &&
+                        entry.sourceLanguage == model.sourceLanguage && entry.targetLanguage == target,
+                        "翻译记录没有保存原文、译文及本次语种")
         }
 
         let simplified = "这是中文说明 productId"
@@ -392,16 +508,45 @@ import AppKit
         try await translate(english, to: "ja", result: "製品番号を確認してください。")
         try require(model.targetLanguage == "ja", "替换原文覆盖了手动目标语种")
         model.targetLanguage = "auto"
+        model.sourceLanguage = "en"
         try await translate(english, to: "zh-Hans", result: "保存订单前请核对产品编号。")
 
+        let completedHistory = model.translationHistory
         let stale = CatalogFixtureProtocol.count
         model.translate()
         try await wait { CatalogFixtureProtocol.count > stale }
         model.targetLanguage = "de"
         respondWithText("过期的中文译文", at: stale)
         try await wait { !model.isBusy }
-        try require(model.translatedText.isEmpty, "目标改变后旧译文仍显示")
+        try require(model.translatedText.isEmpty && model.translationHistory == completedHistory,
+                    "目标改变后旧译文仍显示或写入了翻译记录")
 
+        let canceled = CatalogFixtureProtocol.count
+        model.translate()
+        try await wait { CatalogFixtureProtocol.count > canceled }
+        model.cancelTask()
+        respondWithText("Canceled translation", at: canceled)
+        try await wait { !model.isBusy }
+        try require(model.sourceText == english && model.translatedText.isEmpty && model.translationHistory == completedHistory,
+                    "主动取消翻译后修改了原文、显示了结果或写入了翻译记录")
+
+        let reopened = AppModel(storeDirectory: storeDirectory, client: client, modelCredential: { _ in "" })
+        reopened.sourceText = "尚未翻译的原文"
+        reopened.loadTranslationHistory()
+        try require(reopened.translationHistoryError == nil && reopened.translationHistory == completedHistory && reopened.sourceText == "尚未翻译的原文",
+                    "重新打开记录时缺少记录或覆盖了编辑中的原文")
+        guard let entry = reopened.translationHistory.first else { throw failure("重新启动后找不到最近一条翻译记录") }
+        let beforeRestore = CatalogFixtureProtocol.count
+        reopened.restoreTranslation(entry)
+        try require(!reopened.isBusy && CatalogFixtureProtocol.count == beforeRestore &&
+                    reopened.sourceText == english && reopened.translatedText == "保存订单前请核对产品编号。" &&
+                    reopened.sourceLanguage == "en" && reopened.targetLanguage == "zh-Hans",
+                    "恢复记录未还原原文、译文及语种，或再次启动了翻译")
+        reopened.loadTranslationHistory()
+        try require(reopened.translationHistory == completedHistory && model.sourceText == english,
+                    "恢复记录改变了已保存的历史或原会话的原文")
+
+        model.sourceLanguage = "auto"
         model.targetLanguage = "auto"
         let ocrIndex = CatalogFixtureProtocol.count
         let capture = Task { try await model.translateImageInPlace(image) }
@@ -412,8 +557,11 @@ import AppKit
         try requireTarget("en", at: ocrIndex + 1)
         respondWithText("Keep the original format.", at: ocrIndex + 1)
         let overlay = try await capture.value
-        try require(overlay.sourceText == traditional && overlay.translatedText == "Keep the original format.",
+        try require(overlay.sourceText == traditional && overlay.translatedText == "Keep the original format." &&
+                    overlay.sourceLanguage == "auto" && overlay.targetLanguage == "en",
                     "原位截图翻译没有按识别到的中文选择目标")
+        try require(model.sourceText == english && model.translationHistory == completedHistory,
+                    "原位截图结果还未显示就写入了记录或覆盖了翻译窗口原文")
 
         model.sourceLanguage = "zh-Hant"
         try require(model.effectiveTargetLanguage == "en", "手动指定的原文语种未参与自动目标选择")

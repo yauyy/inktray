@@ -143,6 +143,7 @@ import SwiftUI
         ready.cancel()
 
         let toolbarConfigurationChecks = try checkToolbarConfiguration(settings: settings, screen: fixtureScreen, image: image)
+        try checkEyedropper(settings: settings, screen: fixtureScreen)
 
         return [
             "pendingFirstDragPreserved": "passed",
@@ -158,8 +159,58 @@ import SwiftUI
             "transparentOptionsMarginsAllowInlineText": "passed",
             "expandedOptionsRemainInsideReservedArea": "passed",
             "toolbarConfiguration": toolbarConfigurationChecks,
+            "eyedropperCopiesInsideSelectionAndRefreshesSource": "passed",
             "method": "generated fixtures, direct local NSEvent view handlers; not physical mouse acceptance"
         ]
+    }
+
+    private static func checkEyedropper(settings: UserSettings, screen: NSScreen) throws {
+        var settings = settings
+        settings.colorValueFormat = .rgb
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        let coordinator = CaptureCoordinator(settings: settings)
+        defer { coordinator.cancel() }
+        var completed = false
+        coordinator.onFinish = { _, _, _ in completed = true }
+        coordinator.onCopySampledColor = { text in
+            clipboard.clearContents()
+            return clipboard.setString(text, forType: .string)
+        }
+        func flatImage(red: CGFloat, green: CGFloat) throws -> CGImage {
+            let area = CGRect(x: 0, y: 0, width: 32, height: 24)
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: Int(area.width), height: Int(area.height), bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw failure("Eyedropper fixture context failed")
+            }
+            context.setFillColor(NSColor(srgbRed: red, green: green, blue: 0, alpha: 1).cgColor)
+            context.fill(area)
+            guard let image = context.makeImage() else { throw failure("Eyedropper fixture image failed") }
+            return image
+        }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        coordinator.startFixture(try flatImage(red: 1, green: 0))
+        guard let view = newSelectionView(after: existing, screen: screen) else { throw failure("Missing eyedropper fixture surface") }
+        try drag(view, from: CGPoint(x: 130, y: 140), to: CGPoint(x: 430, y: 320))
+        let selection = view.selection
+        let middle = CGPoint(x: selection.midX, y: selection.midY)
+        view.setColorPicking(true)
+        try drag(view, from: CGPoint(x: 35, y: 60), to: middle)
+        try require(clipboard.string(forType: .string) == nil && view.selection == selection,
+                    "A click outside the selection sampled a color or replaced the selection")
+        try drag(view, from: middle, to: CGPoint(x: middle.x + 10, y: middle.y))
+        try require(clipboard.string(forType: .string) == "rgb(255, 0, 0)" && view.feedback == "已复制 rgb(255, 0, 0)",
+                    "Taking a color did not copy using the saved color format and confirm inside the capture")
+        try require(view.selection == selection && view.document.marks.isEmpty && view.presentation.isColorPicking && !completed,
+                    "Taking a color changed the screenshot or ended the capture")
+        try require(view.replaceBackground(try flatImage(red: 0, green: 1)), "The eyedropper fixture background did not refresh")
+        try drag(view, from: middle, to: middle)
+        try require(clipboard.string(forType: .string) == "rgb(0, 255, 0)", "The eyedropper sampled stale pixels after refresh")
+        view.setColorPicking(false)
+        view.document.tool = .pen
+        try drag(view, from: middle, to: CGPoint(x: middle.x + 30, y: middle.y + 20))
+        try require(view.document.marks.count == 1 && !view.presentation.isColorPicking, "Turning off the eyedropper did not restore annotation input")
     }
 
     private static func checkToolbarConfiguration(settings: UserSettings, screen: NSScreen, image: CGImage) throws -> [String: Any] {

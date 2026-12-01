@@ -34,7 +34,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
     private var items: [Item] { configuration[keyPath: order] }
     private var hiddenItems: Set<Item> { configuration[keyPath: hidden] }
     private var visibleItems: [Item] { items.filter { !hiddenItems.contains($0) } }
-    private var itemWidth: CGFloat { isHorizontal ? 30 : CaptureChromeLayout.sideButtonSize }
+    private var itemWidth: CGFloat { isHorizontal ? 27 : CaptureChromeLayout.sideButtonSize }
     private var spacing: CGFloat { isHorizontal ? 1 : CaptureChromeLayout.gap }
     private var defaultOrder: [Item] { CaptureToolbarConfiguration()[keyPath: order] }
 

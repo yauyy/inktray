@@ -11,6 +11,11 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
     var symbol: String { switch self { case .home: "square.grid.2x2"; case .image: "crop.rotate"; case .translation: "character.bubble"; case .settings: "slider.horizontal.3" } }
 }
 
+enum ScreenshotOCRDestination {
+    case clipboard
+    case translation
+}
+
 @MainActor final class AppModel: ObservableObject {
     let updates = AppUpdateModel()
     @Published var page = WorkspacePage.translation { didSet { if oldValue != page { speech.stop(); onNavigate?() } } }
@@ -33,6 +38,8 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         inputRevision += 1; translatedText = ""; if taskKind == "translation" { task?.cancel() }
     } }
     @Published var translatedText = "" { didSet { if oldValue != translatedText, speech.activeTarget == .translation { speech.stop() } } }
+    @Published private(set) var translationHistory: [TranslationHistoryEntry] = []
+    @Published private(set) var translationHistoryError: String?
     @Published var sourceLanguage = "auto" { didSet {
         guard oldValue != sourceLanguage else { return }
         if speech.activeTarget == .source { speech.stop() }
@@ -57,6 +64,8 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
     private(set) var store: SettingsStore?
     private let client: EngineClient
     private let modelCredential: (String) throws -> String
+    private let textPasteboard: NSPasteboard
+    private let screenColorPicker: ScreenColorPicker
     private struct ModelConnection: Hashable {
         let mode: String
         let endpoint: String
@@ -85,17 +94,24 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
     var suspendShortcuts: ((Bool) -> Void)?
     var onSettingsChanged: (() -> Void)?
     var showWindow: (() -> Void)?
+    var onScreenCaptureRestartRequested: (() -> Void)?
+    var setScreenCapturePermissionGuideVisible: ((Bool) -> Void)?
     var onCaptureFailure: ((String, Bool) -> Void)?
+    var onTransientFeedback: ((String?) -> Void)?
 
     init(storeDirectory: URL? = nil, client: EngineClient = EngineClient(), modelCredential: @escaping (String) throws -> String = Credentials.read,
-         speech: TranslationSpeechController? = nil) {
+         speech: TranslationSpeechController? = nil, textPasteboard: NSPasteboard = .general,
+         screenColorPicker: ScreenColorPicker? = nil) {
         self.client = client
         self.modelCredential = modelCredential
         self.speech = speech ?? TranslationSpeechController()
+        self.textPasteboard = textPasteboard
+        self.screenColorPicker = screenColorPicker ?? ScreenColorPicker()
         do { let store = try SettingsStore(directory: storeDirectory); self.store = store; settings = try store.load() }
         catch { self.error = error.localizedDescription }
     }
-    func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false) {
+    func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false, ocrDestination: ScreenshotOCRDestination = .clipboard) {
+        guard !screenColorPicker.isSampling else { return }
         if focusMediaCapture() { return }
         if let coordinator { coordinator.focus(); return }
         guard !isBusy, !isCapturing else { error = "请先完成或取消当前任务。"; return }
@@ -107,7 +123,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         ScreenCapturePermission.shared.requestOnceIfNeeded()
         if screenCapturePermissionIssue { error = nil }
         let display = selectDisplay ? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }).map { ScreenCaptureService.screenID($0) } : nil
-        let capture = prepareCaptureSession(intent:intent, display:display)
+        let capture = prepareCaptureSession(intent: intent, display: display, ocrDestination: ocrDestination)
         do { try capture.prepare() }
         catch { captureFailed(error, session:capture); return }
         // Keep existing application windows on the desktop. The capture layer
@@ -119,13 +135,21 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         }
     }
     /// Shared session wiring also supports controlled lifecycle checks without TCC or desktop capture.
-    func prepareCaptureSession(intent:CaptureAction = .edit, display:CGDirectDisplayID? = nil) -> CaptureCoordinator {
+    func prepareCaptureSession(intent: CaptureAction = .edit, display: CGDirectDisplayID? = nil,
+                               ocrDestination: ScreenshotOCRDestination = .clipboard) -> CaptureCoordinator {
+        setScreenCapturePermissionGuideVisible?(false)
+        onTransientFeedback?(nil)
         isCapturing = true
         let capture = CaptureCoordinator(settings: settings, primaryAction: intent, initialDisplayID: display); coordinator = capture
         capture.onAnnotationDefaultsChange = { [weak self] defaults in self?.rememberAnnotationDefaults(defaults) }
+        capture.onCopySampledColor = { [weak self] color in self?.copyText(color) ?? false }
         capture.onTranslateInPlace = { [weak self] image in
             guard let self else { throw CancellationError() }
             return try await self.translateImageInPlace(image)
+        }
+        capture.onTranslationDisplayed = { [weak self] overlay in
+            self?.recordTranslation(sourceText: overlay.sourceText, translatedText: overlay.translatedText,
+                                    source: overlay.sourceLanguage, target: overlay.targetLanguage)
         }
         capture.onOpenTranslationInWindow = { [weak self, weak capture] doc, source, translated in
             guard let self, let capture, self.coordinator === capture else { return }
@@ -148,9 +172,10 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
             if action == .copy { self.copyImage(image) }
             else if action == .pin, let snapshot = image.flattened() { _ = self.pinImage?(snapshot, frame) }
             else if action == .save { self.saveImage(image) }
-            else if action == .ocr || action == .translate {
+            else if action == .ocr { self.recognizeScreenshot(image, destination: ocrDestination) }
+            else if action == .translate {
                 self.setDocument(image, navigate: false)
-                self.page = .translation; self.showSourceImage = true; self.showWindow?(); self.recognize(thenTranslate: action == .translate)
+                self.page = .translation; self.showSourceImage = true; self.showWindow?(); self.recognize(thenTranslate: true)
             }
             else if action == .edit { self.setDocument(image, navigate: false); self.page = .image; self.showWindow?() }
             else if action == .scrollCapture || action == .recording { self.beginMediaCapture(image: image, action: action, frame: frame) }
@@ -195,9 +220,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
                         self.setDocument(ImageDocument(image: result), navigate: false); self.page = .image; self.showWindow?()
                     case .copy: self.copyImage(ImageDocument(image: result))
                     case .save: self.presentLongCaptureResult(result, region: finalRegion)?.saveImage()
-                    case .ocr:
-                        self.setDocument(ImageDocument(image: result), navigate: false)
-                        self.page = .translation; self.showSourceImage = true; self.showWindow?(); self.recognize()
+                    case .ocr: self.recognizeScreenshot(ImageDocument(image: result))
                     }
                 }
                 session.show(); session.start()
@@ -278,6 +301,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
     func openScreenCaptureSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else { return }
         NSWorkspace.shared.open(url)
+        setScreenCapturePermissionGuideVisible?(true)
     }
     func revealCurrentApplication() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
@@ -368,27 +392,80 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         } catch { self.error = error.localizedDescription }
     }
     func recognize(thenTranslate: Bool = false) {
-        document?.commitPendingText?()
+        recognize(document, screenshotDestination: nil, thenTranslate: thenTranslate)
+    }
+
+    func recognizeScreenshot(_ snapshot: ImageDocument, destination: ScreenshotOCRDestination = .clipboard) {
+        recognize(snapshot, screenshotDestination: destination, thenTranslate: false)
+    }
+
+    private func recognize(_ requestedDocument: ImageDocument?, screenshotDestination: ScreenshotOCRDestination?, thenTranslate: Bool) {
+        requestedDocument?.commitPendingText?()
         guard !mediaActive else { error = "请先完成长截图或停止录制，再识别文字。"; return }
-        guard !isBusy, let doc = document else { return }
+        guard !isBusy, let doc = requestedDocument else { return }
+        let copiesToClipboard = screenshotDestination == .clipboard
         let config = settings.ocr
-        guard config.mode != .remoteAPI else { error = EngineMode.remoteUnavailableMessage; return }
-        guard let image = doc.flattened() else { return }
+        guard config.mode != .remoteAPI else {
+            error = EngineMode.remoteUnavailableMessage
+            if copiesToClipboard { onTransientFeedback?("请先切换到可用的文字识别引擎") }
+            return
+        }
+        guard let image = doc.flattened() else {
+            if copiesToClipboard { onTransientFeedback?("无法读取截图") }
+            return
+        }
         let revision = doc.revision, inputVersion = inputRevision, localOnly = settings.localOnly
-        let languageHint = sourceLanguage
-        error = nil; isBusy = true; taskKind = "ocr"; status = "正在识别当前图片…"
+        let languageHint = copiesToClipboard ? "auto" : sourceLanguage
+        let requestPage = page
+        error = nil; isBusy = true; taskKind = "ocr"
+        status = screenshotDestination == nil ? "正在识别当前图片…" : "正在识别截图…"
         task = Task {
             defer { if taskKind == "ocr" { isBusy = false; taskKind = "" } }
             do {
                 let key = config.mode == .systemOCR ? "" : try modelCredential("ocr")
                 let result = try await client.recognize(image, config: config, credential: key, localOnly: localOnly, languageHint: languageHint)
                 try Task.checkCancellation()
-                guard document === doc, doc.revision == revision, inputRevision == inputVersion else { return }
-                sourceText = result; translatedText = ""; showSourceImage = true; page = .translation
+                guard doc.revision == revision else { return }
+                if copiesToClipboard {
+                    if result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        status = "截图中没有检测到文字"
+                    } else if copyText(result) {
+                        status = "已复制识别文字"
+                    } else {
+                        status = "写入剪贴板失败"
+                    }
+                    onTransientFeedback?(status)
+                    return
+                }
+                guard inputRevision == inputVersion else { return }
+                if screenshotDestination == .translation {
+                    guard page == requestPage else { return }
+                    guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        status = "截图中没有检测到文字"
+                        error = status
+                        return
+                    }
+                    // The snapshot stays separate until OCR succeeds. Adoption
+                    // must not cancel the recognition task applying its result.
+                    task = nil
+                    setDocument(doc, navigate: false)
+                } else {
+                    guard document === doc else { return }
+                }
+                sourceText = result; translatedText = ""; showSourceImage = true
+                if screenshotDestination == nil { page = .translation }
                 status = result.isEmpty ? "图片中没有检测到文字" : "已识别 \(result.count) 字符 · \(config.mode == .systemOCR ? "系统 OCR" : config.model)"
                 if thenTranslate && !result.isEmpty { isBusy = false; taskKind = ""; translate(); return }
             } catch is CancellationError { status = "已取消识别" }
-            catch { if Task.isCancelled { status = "已取消识别" } else { self.error = error.localizedDescription; status = "识别失败" } }
+            catch {
+                if Task.isCancelled {
+                    status = "已取消识别"
+                } else {
+                    self.error = error.localizedDescription
+                    status = "识别失败"
+                    if copiesToClipboard { onTransientFeedback?("文字识别失败，请检查识别引擎") }
+                }
+            }
         }
     }
     func translateImageInPlace(_ image: CGImage) async throws -> CaptureTranslationOverlay {
@@ -401,6 +478,13 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         let target = targetLanguage
         let domain = translationDomain
         let translationKey = try modelCredential("translation")
+
+        func withLanguages(_ overlay: CaptureTranslationOverlay) -> CaptureTranslationOverlay {
+            var result = overlay
+            result.sourceLanguage = source
+            result.targetLanguage = EngineClient.resolvedTargetLanguage(for: overlay.sourceText, source: source, selectedTarget: target)
+            return result
+        }
 
         if ocrConfig.mode == .systemOCR {
             let recognition = Task.detached(priority: .userInitiated) {
@@ -421,7 +505,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
                 localOnly: localOnly, domain: domain
             ) {
                 try Task.checkCancellation()
-                return CaptureTranslationOverlay.make(image: image, blocks: blocks, translatedBlocks: translatedBlocks)
+                return withLanguages(.make(image: image, blocks: blocks, translatedBlocks: translatedBlocks))
             }
             let joined = blocks.map(\.text).joined(separator: "\n")
             let fallback = try await client.translate(
@@ -430,7 +514,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
                 localOnly: localOnly, domain: domain
             )
             try Task.checkCancellation()
-            return CaptureTranslationOverlay.fallback(sourceText: joined, translatedText: fallback)
+            return withLanguages(.fallback(sourceText: joined, translatedText: fallback))
         }
 
         let ocrKey = try modelCredential("ocr")
@@ -446,7 +530,7 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
             localOnly: localOnly, domain: domain
         )
         try Task.checkCancellation()
-        return CaptureTranslationOverlay.fallback(sourceText: trimmed, translatedText: translated)
+        return withLanguages(.fallback(sourceText: trimmed, translatedText: translated))
     }
 
     func translate() {
@@ -463,8 +547,45 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
                 let result = try await client.translate(input, source: source, target: target, config: config, credential: key, localOnly: localOnly, domain: domain)
                 try Task.checkCancellation(); guard inputRevision == revision else { return }
                 translatedText = result; status = "翻译完成 · \(config.model)"
+                let resolvedTarget = EngineClient.resolvedTargetLanguage(for: input, source: source, selectedTarget: target)
+                recordTranslation(sourceText: input, translatedText: result, source: source, target: resolvedTarget)
             } catch is CancellationError { status = "已取消翻译" }
             catch { if Task.isCancelled { status = "输入已变化，旧翻译已取消" } else { self.error = error.localizedDescription; status = "翻译失败" } }
+        }
+    }
+    func loadTranslationHistory() {
+        updateTranslationHistory { try $0.load() }
+    }
+    @discardableResult func removeTranslationHistoryEntry(_ entry: TranslationHistoryEntry) -> Bool {
+        updateTranslationHistory { try $0.remove(id: entry.id) }
+    }
+    var canRestoreTranslation: Bool { !isBusy && !isCapturing && !mediaActive }
+    func restoreTranslation(_ entry: TranslationHistoryEntry) {
+        guard canRestoreTranslation else { return }
+        sourceLanguage = entry.sourceLanguage
+        targetLanguage = entry.targetLanguage
+        sourceText = entry.sourceText
+        translatedText = entry.translatedText
+        showSourceImage = false
+        error = nil
+        status = "已打开翻译记录"
+    }
+    private func recordTranslation(sourceText: String, translatedText: String, source: String, target: String) {
+        guard !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let entry = TranslationHistoryEntry(sourceText: sourceText, translatedText: translatedText,
+                                            sourceLanguage: source, targetLanguage: target)
+        updateTranslationHistory { try $0.record(entry) }
+    }
+    @discardableResult private func updateTranslationHistory(_ update: (TranslationHistoryStore) throws -> [TranslationHistoryEntry]) -> Bool {
+        do {
+            guard let store else { throw StoreError.database }
+            translationHistory = try update(TranslationHistoryStore(directory: store.directory))
+            translationHistoryError = nil
+            return true
+        } catch {
+            translationHistoryError = error.localizedDescription
+            return false
         }
     }
     func cancelTask() { task?.cancel(); status = "正在取消，等待当前运行器结束…" }
@@ -556,5 +677,28 @@ enum WorkspacePage: String, CaseIterable, Identifiable {
         sourceLanguage = target; targetLanguage = source
         if !result.isEmpty { sourceText = result }
     }
-    func copyText(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string); status = "文字已复制" }
+    var canPickScreenColor: Bool { !isCapturing && !mediaActive && !screenColorPicker.isSampling }
+
+    func pickScreenColor() {
+        guard canPickScreenColor else { return }
+        onTransientFeedback?(nil)
+        screenColorPicker.pick { [weak self] color in
+            guard let self, let color else { return }
+            guard let value = settings.colorValueFormat.string(for: color) else {
+                onTransientFeedback?("无法读取颜色")
+                return
+            }
+            onTransientFeedback?(copyText(value) ? "已复制 \(value)" : "写入剪贴板失败")
+        }
+    }
+
+    @discardableResult func copyText(_ text: String) -> Bool {
+        textPasteboard.clearContents()
+        guard textPasteboard.setString(text, forType: .string) else {
+            error = "写入剪贴板失败。"
+            return false
+        }
+        status = "文字已复制"
+        return true
+    }
 }

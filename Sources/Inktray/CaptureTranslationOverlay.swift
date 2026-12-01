@@ -34,6 +34,8 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
     let blocks: [CaptureTranslatedBlock]
     let sourceText: String
     let translatedText: String
+    var sourceLanguage = "auto"
+    var targetLanguage = "auto"
 
     var isEmpty: Bool {
         blocks.isEmpty && translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

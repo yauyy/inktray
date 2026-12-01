@@ -8,6 +8,7 @@ struct TranslationTextArea: NSViewRepresentable {
     var placeholder = ""
     var editable = true
     var accessibilityLabel = "原文输入"
+    var onFocusChange: ((Bool) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> TranslationScrollView {
@@ -22,6 +23,8 @@ struct TranslationTextArea: NSViewRepresentable {
         input.isEditable = editable
         input.allowsUndo = editable
         input.placeholder = placeholder
+        input.focusDidChange = onFocusChange
+        input.focusRingType = onFocusChange == nil ? .default : .none
         input.setAccessibilityLabel(accessibilityLabel)
         // Do not replace text storage during Chinese/Japanese composition.
         if input.string != text && !input.hasMarkedText() {
@@ -65,7 +68,7 @@ struct TranslationTextArea: NSViewRepresentable {
         input.textContainer?.widthTracksTextView = true
         input.textContainer?.heightTracksTextView = false
         input.textContainer?.lineFragmentPadding = 0
-        input.textContainerInset = NSSize(width: 18, height: 16)
+        input.textContainerInset = NSSize(width: 18, height: 10)
         input.font = .systemFont(ofSize: 18)
         input.textColor = .labelColor
         input.insertionPointColor = .controlAccentColor
@@ -96,7 +99,45 @@ struct TranslationTextArea: NSViewRepresentable {
 
 @MainActor final class TranslationInputView: NSTextView {
     private let editingUndoManager = UndoManager()
+    var focusDidChange: ((Bool) -> Void)?
     override var undoManager: UndoManager? { editingUndoManager }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let notifications = NotificationCenter.default
+        let focusEvents: [Notification.Name] = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification]
+        for event in focusEvents {
+            notifications.removeObserver(self, name: event, object: nil)
+            if let window {
+                notifications.addObserver(self, selector: #selector(windowFocusDidChange(_:)), name: event, object: window)
+            }
+        }
+        reportFocus()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { reportFocus() }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { reportFocus() }
+        return accepted
+    }
+
+    @objc private func windowFocusDidChange(_ notification: Notification) { reportFocus() }
+
+    private func reportFocus() {
+        guard focusDidChange != nil else { return }
+        // AppKit updates firstResponder after calling its focus overrides.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.focusDidChange?(self.window?.isKeyWindow == true && self.window?.firstResponder === self)
+        }
+    }
+
     @objc func undo(_ sender: Any?) { if isEditable && allowsUndo { editingUndoManager.undo() } }
     @objc func redo(_ sender: Any?) { if isEditable && allowsUndo { editingUndoManager.redo() } }
     override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

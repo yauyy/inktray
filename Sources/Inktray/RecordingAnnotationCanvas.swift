@@ -11,6 +11,8 @@ import AppKit
     private var isInteractive = false
     private var numberToolIsActive = false
     private var current: ImageMark?
+    private var penStroke = PenStrokeConstraint()
+    private var shapeResize = ShapeAnnotationResize()
     private var toolCursor = AnnotationCursor()
     private var tracking: NSTrackingArea?
     private var cursorTracking: NSTrackingArea?
@@ -20,6 +22,7 @@ import AppKit
     private var documentRevision = -1
     private var editingID: UUID?
     private var committed: [RecordingAnnotationLayer] = []
+    private var lastCommittedLayerID: UUID?
     private var displayed: [RecordingAnnotationLayer] = []
     private var preview: RecordingAnnotationPreview?
     private var revision = 0
@@ -55,6 +58,7 @@ import AppKit
             isInteractive = interactive
             window?.ignoresMouseEvents = !interactive
         }
+        if !interactive || !document.tool.isResizableShape { cancelShapeResize() }
         let wasShowingNumberCursor = numberToolIsActive
         let showsNumberCursor = isInteractive && document.tool == .number
         // A nonactivating panel needs to own the cursor before the first click.
@@ -69,6 +73,7 @@ import AppKit
 
     func escape() -> Bool {
         if textEditor.isEditing { textEditor.cancel(); return true }
+        if cancelShapeResize() { return true }
         if current != nil {
             current = nil
             window?.invalidateCursorRects(for: self)
@@ -102,6 +107,12 @@ import AppKit
     override func resetCursorRects() {
         if isInteractive {
             addCursorRect(bounds, cursor: numberToolIsActive ? Self.blankCursor : toolCursor.cursor(document: document, pending: current))
+            if let rect = shapeHandlesRect {
+                for region in ShapeResizeGeometry.cursorRegions(in: rect) {
+                    let area = region.rect.intersection(bounds)
+                    if !area.isEmpty { addCursorRect(area, cursor: region.handle.cursor) }
+                }
+            }
         }
     }
 
@@ -195,13 +206,28 @@ import AppKit
         } else {
             textEditor.commit()
             window?.makeFirstResponder(self)
+            if current == nil,
+               shapeResize.begin(at: point, in: document, assetToView: assetToView, bounds: bounds) {
+                if let rect = shapeHandlesRect { ShapeResizeGeometry.handle(at: point, in: rect)?.cursor.set() }
+                return
+            }
             current = document.makeMark(at: assetPoint(point), pixelScale: document.size.width / bounds.width)
+            penStroke = PenStrokeConstraint()
+            if current?.tool == .pen {
+                penStroke.setShift(event.modifierFlags.contains(.shift), lastPoint: current?.points.last)
+            }
+            window?.invalidateCursorRects(for: self)
             publishMarks()
             updateNumberPreview()
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if shapeResize.isResizing {
+            shapeResize.update(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))
+            publishMarks()
+            return
+        }
         guard current != nil else { return }
         updateStroke(with: event)
         publishMarks()
@@ -209,6 +235,13 @@ import AppKit
     }
 
     override func mouseUp(with event: NSEvent) {
+        if shapeResize.isResizing {
+            shapeResize.update(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))
+            if let resized = shapeResize.finish(in: document) { document.replace(resized) }
+            else { publishMarks() }
+            window?.invalidateCursorRects(for: self)
+            return
+        }
         guard current != nil else { return }
         updateStroke(with: event)
         let mark = current
@@ -227,9 +260,23 @@ import AppKit
         window?.invalidateCursorRects(for: self)
     }
 
+    override func flagsChanged(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        if shapeResize.isResizing {
+            shapeResize.updateShift(shift)
+            publishMarks()
+        } else if current?.tool == .pen {
+            penStroke.setShift(shift, lastPoint: current?.points.last)
+        }
+        super.flagsChanged(with: event)
+    }
+
     private func updateStroke(with event: NSEvent) {
         let point = assetPoint(convert(event.locationInWindow, from: nil))
-        if current?.isBrush == true {
+        if current?.tool == .pen {
+            penStroke.append(point, shift: event.modifierFlags.contains(.shift),
+                             bounds: CGRect(origin: .zero, size: document.size), to: &current!.points)
+        } else if current?.isBrush == true {
             if current?.points.last != point { current?.points.append(point) }
         } else {
             current?.points[1] = point
@@ -241,15 +288,45 @@ import AppKit
                 y: min(document.size.height, max(0, point.y * document.size.height / bounds.height)))
     }
 
+    private var assetToView: CGAffineTransform {
+        CGAffineTransform(a: bounds.width / document.size.width, b: 0, c: 0,
+                          d: bounds.height / document.size.height, tx: bounds.minX, ty: bounds.minY)
+    }
+
+    private var shapeHandlesRect: CGRect? {
+        guard isInteractive, current == nil else { return nil }
+        return shapeResize.handlesRect(in: document, assetToView: assetToView, bounds: bounds)
+    }
+
+    @discardableResult private func cancelShapeResize() -> Bool {
+        guard shapeResize.isResizing else { return false }
+        shapeResize.cancel()
+        window?.invalidateCursorRects(for: self)
+        publishMarks()
+        return true
+    }
+
     private func publishMarks() {
         guard outputSize.width > 0, outputSize.height > 0 else { return }
         do {
             if documentRevision != document.revision || editingID != textEditor.editingMarkID {
                 editingID = textEditor.editingMarkID
-                committed = try document.marks.filter { $0.id != editingID }.compactMap(rasterize)
+                let marks = document.marks.filter { $0.id != editingID }
+                var layers = try marks.dropLast().compactMap(rasterize)
+                if let last = marks.last, let layer = try rasterize(last) {
+                    layers.append(layer)
+                    lastCommittedLayerID = last.id
+                } else {
+                    lastCommittedLayerID = nil
+                }
+                committed = layers
                 documentRevision = document.revision
             }
             displayed = committed
+            if let draft = shapeResize.draft(in: document) {
+                if lastCommittedLayerID == draft.id { displayed.removeLast() }
+                if let layer = try rasterize(draft) { displayed.append(layer) }
+            }
             if let current, let drawing = try rasterize(current) { displayed.append(drawing) }
             var encoded = displayed
             if let draft = textEditor.editingMark, !draft.text.isEmpty, let drawing = try rasterize(draft) {
@@ -279,5 +356,7 @@ import AppKit
             let image = NSImage(cgImage: effect ?? layer.image, size: layer.rect.size)
             image.draw(in: layer.rect.applying(scale), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
+        // Guides are drawn into this window only. The encoder receives mark layers.
+        if let rect = shapeHandlesRect { ShapeResizeGeometry.drawHandles(in: rect) }
     }
 }

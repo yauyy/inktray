@@ -98,10 +98,23 @@ enum CaptureChromeChecks {
     private static func checkConfiguration() throws -> [String: Any] {
         let defaults = CaptureToolbarConfiguration()
         try require(defaults.hiddenMainItems.isEmpty && defaults.visibleMainItems.contains(.scrollCapture) &&
-                    defaults.visibleMainItems.contains(.recording) && defaults.mainItems.last == .copy,
-                    "Long capture and recording are not visible by default, or copy lost its final position")
+                    defaults.visibleMainItems.contains(.recording) && defaults.visibleMainItems.contains(.colorPicker) &&
+                    defaults.mainItems.last == .copy,
+                    "Capture actions are not visible by default, or copy lost its final position")
         let legacy = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: Data("{}".utf8))
         try require(legacy == defaults, "Missing toolbar configuration fields do not retain legacy defaults")
+        let legacyDefaultOrder = defaults.mainItems.filter { $0 != .colorPicker }
+        let legacyDefaultData = try JSONSerialization.data(withJSONObject: ["mainItems": legacyDefaultOrder.map(\.rawValue)])
+        let migratedDefaults = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: legacyDefaultData)
+        try require(migratedDefaults == defaults, "An older default toolbar did not add the color picker before long capture")
+        let legacyCustomData = Data(#"{"mainItems":["recording","copy","scrollCapture","undo"]}"#.utf8)
+        let migratedCustom = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: legacyCustomData)
+        try require(Array(migratedCustom.mainItems.prefix(5)) == [.recording, .copy, .colorPicker, .scrollCapture, .undo],
+                    "Adding the color picker moved existing items in a customized toolbar")
+        let trailingColorPicker = legacyDefaultOrder + [.colorPicker]
+        let trailingData = try JSONSerialization.data(withJSONObject: ["mainItems": trailingColorPicker.map(\.rawValue)])
+        let trailing = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: trailingData)
+        try require(trailing.mainItems == trailingColorPicker, "An explicitly placed color picker moved from the end of the toolbar")
         let persisted = Data(#"{"mainItems":["copy","future-main","copy","shape","select"],"sideItems":["translate","radius","future-side","refresh","translate"],"hiddenMainItems":["undo","future-main","shape"],"hiddenSideItems":["ocr","future-side"]}"#.utf8)
         let decoded = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: persisted)
         try require(Array(decoded.mainItems.prefix(3)) == [.copy, .shape, .select] && Set(decoded.mainItems).count == CaptureMainToolbarItem.allCases.count,
@@ -113,6 +126,15 @@ enum CaptureChromeChecks {
         try require(roundTrip == decoded && roundTrip.mainItems.contains(.shape), "Saving toolbar visibility discarded the hidden control's position")
         try require(decoded.visibleMainItems.contains(.scrollCapture) && decoded.visibleMainItems.contains(.recording),
                     "A legacy toolbar still implicitly hides newly available capture modes")
+        try require(decoded.visibleMainItems.contains(.colorPicker), "Older toolbar settings hide the new color picker")
+        var hiddenColorPicker = defaults
+        hiddenColorPicker.mainItems = [.colorPicker] + defaults.mainItems.filter { $0 != .colorPicker }
+        hiddenColorPicker.hiddenMainItems = [.colorPicker]
+        let savedColorPicker = try JSONDecoder().decode(CaptureToolbarConfiguration.self, from: JSONEncoder().encode(hiddenColorPicker))
+        try require(savedColorPicker == hiddenColorPicker && savedColorPicker.mainItems.first == .colorPicker &&
+                    !savedColorPicker.visibleMainItems.contains(.colorPicker) &&
+                    CaptureChromeLayout.toolbarSize.width - CaptureChromeLayout.toolbarSize(configuration: savedColorPicker).width == 34,
+                    "The color picker lost its order or visibility, or the toolbar reserved the wrong width")
         var hiddenMedia = defaults
         hiddenMedia.mainItems.removeAll { $0 == .recording }
         hiddenMedia.mainItems.insert(.recording, at: 0)
@@ -166,6 +188,7 @@ enum CaptureChromeChecks {
         let hidden = CaptureChromeLayout.arrange(selection: selection, bounds: bounds, manualOrigin: nil, showsSide: false, showsMain: false, configuration: custom)
         try require([hidden.toolbar, hidden.options, hidden.side, hidden.radius].allSatisfy(\.isEmpty), "Hidden toolbar hosts reserve transparent canvas space")
         return ["legacyDefaults": "passed", "mediaVisibleByDefault": "passed", "mediaHideAndReorderPersist": "passed",
+                "colorPickerVisibilityOrderAndWidth": "passed", "colorPickerLegacyPlacement": "passed",
                 "unknownItemsAndDuplicates": "passed", "roundTripPreservesHiddenOrder": "passed",
                 "dynamicSizes": "passed", "reorderedRadiusAnchors": configurationsChecked, "independentVisibility": "passed"]
     }

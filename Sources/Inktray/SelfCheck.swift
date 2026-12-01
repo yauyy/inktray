@@ -65,18 +65,19 @@ import Carbon
                   customized.scrollCaptureAxis == .horizontal, customized.scrollCaptureAutomaticCrop,
                   customized.captureToolbar == settings.captureToolbar else { throw StoreError.database }
             let combination = ShortcutBinding(keyCode:UInt32(kVK_F18),modifiers:UInt32(cmdKey|controlKey|optionKey),key:"F18")
+            let colorShortcut = ShortcutAction.screenColor.rawValue
             var duplicateRejected = false
-            do { try ShortcutBinding.validate(["capture":combination,"translation":combination]) } catch { duplicateRejected = true }
+            do { try ShortcutBinding.validate(["capture":combination,colorShortcut:combination]) } catch { duplicateRejected = true }
             guard duplicateRejected else { throw StoreError.database }
             let shortcutManager = GlobalShortcuts(); shortcutManager.install()
             defer { shortcutManager.stop() }
-            try shortcutManager.apply(["capture":combination])
+            try shortcutManager.apply([colorShortcut:combination])
             let blocker = GlobalShortcuts(); blocker.install(); defer { blocker.stop() }
             let occupied = ShortcutBinding(keyCode:UInt32(kVK_F19),modifiers:UInt32(cmdKey|controlKey|optionKey),key:"F19")
             try blocker.apply(["capture":occupied])
             var conflictRejected = false
-            do { try shortcutManager.apply(["capture":occupied]) } catch { conflictRejected = true }
-            guard conflictRejected, shortcutManager.bindings["capture"] == combination, shortcutManager.registeredCount == 1 else { throw StoreError.database }
+            do { try shortcutManager.apply([colorShortcut:occupied]) } catch { conflictRejected = true }
+            guard conflictRejected, shortcutManager.bindings[colorShortcut] == combination, shortcutManager.registeredCount == 1 else { throw StoreError.database }
             shortcutManager.suspend(true); guard shortcutManager.registeredCount == 0 else { throw StoreError.database }; shortcutManager.suspend(false)
             guard shortcutManager.registeredCount == 1 else { throw StoreError.database }
             let model = AppModel(storeDirectory:directory.appendingPathComponent("ui-database")); model.setImage(restored); model.page = .home
@@ -139,12 +140,21 @@ import Carbon
             let captureLifecycleReport = try CaptureLifecycleChecks.run(directory:directory)
             let captureOutputReport = try CaptureReviewChecks.rendering(directory:directory)
             let captureInteractionReport = try CaptureInteractionChecks.run()
+            let captureEscapeReport = try CaptureEscapeChecks.run()
             let captureRenderReport = try CaptureRenderChecks.run()
             let windowDetectionReport = try CaptureWindowDetectionChecks.run(directory: directory)
             let annotationDefaultsReport = try AnnotationDefaultsChecks.run()
             let translationViewReport = try TranslationViewChecks.run(directory: directory)
+            let translationHistoryReport = try TranslationHistoryChecks.run(directory: directory)
+            let screenColorReport = try ScreenColorPickerChecks.run(directory: directory.appendingPathComponent("screen-color"))
+            let capturePixelSamplerReport = try CapturePixelSamplerChecks.run()
+            let colorValueFormatReport = try ColorValueFormatChecks.run()
             let ocrAccuracyReport = try SystemOCRChecks.run(directory: directory)
             let annotationReport = try AnnotationChecks.run(directory: directory)
+            let annotationGestureReport = try AnnotationGestureChecks.run(directory: directory)
+            let shapeResizeReport = try ShapeResizeChecks.run()
+            let penConstraintReport = try PenStrokeConstraintChecks.run()
+            let recordingAnnotationInteractionReport = try RecordingAnnotationInteractionChecks.run()
             let inlineTextReport = try InlineTextEditorChecks.run(directory: directory)
             var deniedRequests = 0
             let deniedPermission = ScreenCapturePermission(preflight: { false }, request: { deniedRequests += 1; return false })
@@ -168,10 +178,19 @@ import Carbon
             finalReport["applicationLifetime"] = applicationLifetimeReport
             finalReport["captureRoundedOutput"] = captureOutputReport
             finalReport["captureInteraction"] = captureInteractionReport
+            finalReport["captureEscape"] = captureEscapeReport
+            finalReport["annotationGestures"] = annotationGestureReport
+            finalReport["shapeResize"] = shapeResizeReport
+            finalReport["penStrokeConstraint"] = penConstraintReport
+            finalReport["recordingAnnotationInteraction"] = recordingAnnotationInteractionReport
             finalReport["captureRender"] = captureRenderReport
             finalReport["captureWindowDetection"] = windowDetectionReport
             finalReport["annotationDefaults"] = annotationDefaultsReport
             finalReport["translationView"] = translationViewReport
+            finalReport["translationHistory"] = translationHistoryReport
+            finalReport["screenColor"] = screenColorReport
+            finalReport["capturePixelSampler"] = capturePixelSamplerReport
+            finalReport["colorValueFormat"] = colorValueFormatReport
             finalReport["systemOCRAccuracy"] = ocrAccuracyReport
             finalReport["toolbarSettingsMigrationAndPersistence"] = "passed: legacy defaults and customized SQLite round trip"
             try JSONSerialization.data(withJSONObject:finalReport,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("report.json"))

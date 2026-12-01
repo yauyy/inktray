@@ -23,6 +23,44 @@ struct ApplicationQuitPolicy {
     }
 }
 
+@MainActor enum ApplicationRelaunch {
+    static func scheduleAfterExit(bundleURL: URL) throws {
+        let application = bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard application.isFileURL, application.pathExtension.lowercased() == "app",
+              try application.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            throw NSError(domain: "Inktray.ApplicationRelaunch", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "无法定位当前映译应用。"])
+        }
+
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", relaunchScript, "inktray-relaunch",
+                            String(ProcessInfo.processInfo.processIdentifier), application.path]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        try helper.run()
+    }
+
+    // A child is reparented when its original parent exits. Checking that relationship avoids
+    // treating an unrelated process with a reused PID as the app we are waiting for.
+    private static let relaunchScript = """
+    set -eu
+    parent_pid=$1
+    application_path=$2
+    attempts=0
+    while [ "$attempts" -lt 150 ]; do
+        current_parent=$(/bin/ps -p "$$" -o ppid=)
+        if [ "$current_parent" -ne "$parent_pid" ]; then
+            exec /usr/bin/open -n -a "$application_path"
+        fi
+        attempts=$((attempts + 1))
+        /bin/sleep 0.1
+    done
+    exit 1
+    """
+}
+
 @MainActor enum ApplicationBackgroundMode {
     static func shouldEnterAtLaunch(arguments: [String], event: NSAppleEventDescriptor?, loginItemEnabled: Bool = false) -> Bool {
         if arguments.contains("--background") { return true }

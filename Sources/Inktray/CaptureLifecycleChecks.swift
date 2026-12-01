@@ -5,7 +5,9 @@ import AppKit
 /// surface verifies that existing visible/hidden windows keep their state.
 @MainActor enum CaptureLifecycleChecks {
     static func run(directory:URL) throws -> [String:Any] {
-        let model = AppModel(storeDirectory:directory.appendingPathComponent("capture-lifecycle-database"))
+        let storeDirectory = directory.appendingPathComponent("capture-lifecycle-database-\(UUID().uuidString)")
+        let model = AppModel(storeDirectory: storeDirectory)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
         var windowShows = 0, navigations = 0
         var failures: [(String,Bool)] = []
         model.showWindow = { windowShows += 1 }
@@ -101,42 +103,83 @@ import AppKit
         try require(windowShows == 0 && navigations == beforeNavigation,"Capture failure opened a translation/editor/settings window")
 
         // In-place capture translation must stay inside the capture overlay without opening the translation window.
+        model.loadTranslationHistory()
+        try require(model.translationHistory.isEmpty && model.translationHistoryError == nil,
+                    "Canceling or exporting a capture wrote a translation record")
         let inPlaceImage = try fixture(width: 240, height: 120)
-        let inPlaceCapture = model.prepareCaptureSession(intent: .translate)
-        inPlaceCapture.startFixture(inPlaceImage)
+        func prepareInPlace() throws -> (CaptureCoordinator, SelectionView) {
+            guard let screen = NSScreen.main else { throw failure("Missing screen for capture fixture") }
+            let capture = model.prepareCaptureSession(intent: .translate, display: ScreenCaptureService.screenID(screen))
+            capture.startFixture(inPlaceImage)
+            guard let view = capture.currentSelectionView else {
+                capture.cancel()
+                throw failure("In-place translation did not create a capture selection")
+            }
+            view.selection = CGRect(x: 20, y: 20, width: 160, height: 80)
+            view.onChange?()
+            return (capture, view)
+        }
+        let (inPlaceCapture, view) = try prepareInPlace()
+        defer { inPlaceCapture.cancel() }
         inPlaceCapture.onTranslateInPlace = { image in
-            CaptureTranslationOverlay.make(
+            var overlay = CaptureTranslationOverlay.make(
                 image: image,
                 blocks: [RecognizedTextBlock(normalizedRect: CGRect(x: 0.1, y: 0.2, width: 0.8, height: 0.4), text: "Hello world")],
                 translatedBlocks: ["你好世界"]
             )
+            overlay.sourceLanguage = "en"
+            overlay.targetLanguage = "zh-Hans"
+            return overlay
         }
-        if let view = inPlaceCapture.currentSelectionView ?? NSApp.windows.compactMap({ ($0 as? CaptureWindow)?.contentView as? SelectionView }).first {
-            view.selection = CGRect(x: 20, y: 20, width: 160, height: 80)
-            view.onChange?()
-            inPlaceCapture.translateInPlace()
-            let deadline = Date().addingTimeInterval(2)
-            while view.presentation.isTranslating && Date() < deadline {
-                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            }
-            try require(model.isCapturing && windowShows == 0, "In-place capture translation closed capture or opened a window")
-            try require(view.presentation.hasTranslationOverlay && view.presentation.isTranslationOverlayVisible &&
-                        view.translationOverlay?.translatedText == "你好世界",
-                        "In-place capture translation did not apply overlay to the selection")
-            let withOverlay = view.croppedImage(includeTranslationOverlay: true)
-            let withoutOverlay = view.croppedImage(includeTranslationOverlay: false)
-            try require(withOverlay != nil && withoutOverlay != nil, "In-place translated selection failed to crop")
-            // Clicking translate again toggles visibility back to the original image without closing capture.
-            inPlaceCapture.translateInPlace()
-            try require(model.isCapturing && !view.presentation.isTranslationOverlayVisible && view.presentation.hasTranslationOverlay,
-                        "Second translate click did not toggle overlay visibility")
+        inPlaceCapture.translateInPlace()
+        try waitUntil { !view.presentation.isTranslating }
+        try require(model.isCapturing && windowShows == 0, "In-place capture translation closed capture or opened a window")
+        try require(view.presentation.hasTranslationOverlay && view.presentation.isTranslationOverlayVisible &&
+                    view.translationOverlay?.translatedText == "你好世界",
+                    "In-place capture translation did not apply overlay to the selection")
+        let withOverlay = view.croppedImage(includeTranslationOverlay: true)
+        let withoutOverlay = view.croppedImage(includeTranslationOverlay: false)
+        try require(withOverlay != nil && withoutOverlay != nil, "In-place translated selection failed to crop")
+        let acceptedHistory = model.translationHistory
+        guard acceptedHistory.count == 1, let record = acceptedHistory.first else {
+            throw failure("Displayed in-place translation did not create one history entry")
         }
+        try require(record.sourceText == "Hello world" && record.translatedText == "你好世界" &&
+                    record.sourceLanguage == "en" && record.targetLanguage == "zh-Hans",
+                    "In-place translation history did not keep the overlay text and languages")
+        inPlaceCapture.translateInPlace()
+        try require(model.isCapturing && !view.presentation.isTranslationOverlayVisible && view.presentation.hasTranslationOverlay,
+                    "Second translate click did not toggle overlay visibility")
+        inPlaceCapture.translateInPlace()
+        try require(view.presentation.isTranslationOverlayVisible && model.translationHistory == acceptedHistory,
+                    "Toggling the overlay changed translation history")
         inPlaceCapture.cancel()
+
+        let (canceledCapture, canceledView) = try prepareInPlace()
+        defer { canceledCapture.cancel() }
+        var started = false
+        canceledCapture.onTranslateInPlace = { _ in
+            started = true
+            try? await Task.sleep(for: .seconds(2))
+            return .fallback(sourceText: "Canceled capture", translatedText: "已取消的截图")
+        }
+        canceledCapture.translateInPlace()
+        try waitUntil { started }
+        canceledCapture.cancel()
+        try waitUntil { !canceledView.presentation.isTranslating }
+        model.loadTranslationHistory()
+        try require(!model.isCapturing && !canceledView.presentation.hasTranslationOverlay &&
+                    model.translationHistoryError == nil && model.translationHistory == acceptedHistory,
+                    "Closing a capture before translation completed changed the overlay or recorded its late result")
+        try require(windowShows == 0 && model.sourceText == "保留原文" && model.translatedText == "Keep translation" &&
+                    model.showSourceImage && model.document === previousDocument,
+                    "In-place translation history modified the independent translation content")
 
         return ["cancelNeverPresentsOrNavigates":"passed", "captureOCRAndTranslationCancelIndependent":"passed",
                 "cancelClearsBusyAndIsIdempotent":"passed", "translationContentPreserved":"passed",
                 "failuresUseIndependentCallback":"passed", "lateCanceledFailureIgnored":"passed",
                 "inPlaceCaptureTranslationStaysInOverlay":"passed",
+                "inPlaceTranslationHistoryRecordsDisplayedResultOnly":"passed",
                 "capturePreservesVisibleAndHiddenWindows":"passed: generated overlay, no screen pixels requested",
                 "copyAndPinPreserveDocumentTranslationAndWindowState":"passed: controlled completion callbacks; clipboard restored",
                 "copyAndPinUseCapturedSnapshot":"passed",
@@ -154,7 +197,17 @@ import AppKit
         }
         return image
     }
+    private static func waitUntil(_ condition: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        try require(condition(), "Capture translation fixture timed out")
+    }
     private static func require(_ value:Bool,_ message:String) throws {
-        if !value { throw NSError(domain:"self-check.capture-lifecycle",code:1,userInfo:[NSLocalizedDescriptionKey:message]) }
+        if !value { throw failure(message) }
+    }
+    private static func failure(_ message: String) -> NSError {
+        NSError(domain: "self-check.capture-lifecycle", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

@@ -46,7 +46,7 @@ def main():
     text = text.replace('<svg id="shape-icon">', '<svg id="shape-icon" viewBox="0 0 24 24">')
     REVIEW.write_text(text)
 
-    labels = {"inktray-brand":"映译品牌 / 菜单栏", "select":"选择", "rectangle":"矩形", "ellipse":"椭圆", "pen":"画笔", "arrow":"箭头", "text":"文字", "number":"序号", "mosaic":"马赛克", "undo":"撤销", "redo":"重做", "pin":"置顶 / 贴图", "save":"保存", "close":"关闭", "copy":"复制", "more":"更多", "ocr":"文字识别", "translate":"翻译", "refresh":"刷新", "radius":"圆角", "settings":"设置", "appearance":"外观", "keyboard":"快捷键", "info":"关于", "warning":"提示", "check":"选中", "swap":"交换语言", "cpu":"模型", "send":"发送", "expand":"展开 / 缩放", "contract":"收起", "rotate":"旋转", "grip":"拖动", "chevron":"下拉", "bold":"粗体", "capture":"截图"}
+    labels = {"inktray-brand":"映译品牌 / 菜单栏", "select":"选择", "rectangle":"矩形", "ellipse":"椭圆", "pen":"画笔", "eyedropper":"取色", "arrow":"箭头", "text":"文字", "number":"序号", "mosaic":"马赛克", "undo":"撤销", "redo":"重做", "pin":"置顶 / 贴图", "save":"保存", "close":"关闭", "copy":"复制", "more":"更多", "ocr":"文字识别", "translate":"翻译", "refresh":"刷新", "radius":"圆角", "settings":"设置", "appearance":"外观", "keyboard":"快捷键", "info":"关于", "warning":"提示", "check":"选中", "swap":"交换语言", "cpu":"模型", "send":"发送", "expand":"展开 / 缩放", "contract":"收起", "rotate":"旋转", "grip":"拖动", "chevron":"下拉", "bold":"粗体", "capture":"截图"}
     sheet = '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">

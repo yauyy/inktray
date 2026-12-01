@@ -217,33 +217,41 @@ extension CaptureMainToolbarItem {
 struct CaptureAnnotationButton: View {
     @ObservedObject var document: ImageDocument
     let item: CaptureMainToolbarItem
+    var showsToolSelection = true
+    var onAnnotationToolSelected: () -> Void = {}
 
     var body: some View {
         if item == .shape {
             HStack(spacing: -2) {
                 IconButton(symbol: document.tool == .ellipse ? "circle" : "rectangle", title: "形状",
-                           selected: [.rectangle, .ellipse].contains(document.tool)) {
-                    document.tool = document.tool == .ellipse ? .ellipse : .rectangle
+                           selected: showsToolSelection && [.rectangle, .ellipse].contains(document.tool)) {
+                    selectShape(document.tool == .ellipse ? .ellipse : .rectangle)
                 }
                 CaptureToolbarMenu(title: "选择形状") {
-                    Button("矩形") { document.tool = .rectangle }
-                    Button("椭圆") { document.tool = .ellipse }
+                    Button("矩形") { selectShape(.rectangle) }
+                    Button("椭圆") { selectShape(.ellipse) }
                 } label: {
                     CaptureToolbarMenuIcon(symbol: "chevron.down", size: 12)
                         .frame(width: 12, height: 28).contentShape(Rectangle())
                 }
             }.frame(width: 42)
         } else {
-            IconButton(symbol: item.symbol, title: item.title, selected: item.markTool == document.tool) {
+            IconButton(symbol: item.symbol, title: item.title, selected: showsToolSelection && item.markTool == document.tool) {
+                onAnnotationToolSelected()
                 if let tool = item.markTool { document.tool = tool }
                 else if item == .undo { document.undo() }
                 else if item == .redo { document.redo() }
             }.disabled(!item.available(in: document))
         }
     }
+
+    private func selectShape(_ tool: MarkTool) {
+        onAnnotationToolSelected()
+        document.tool = tool
+    }
 }
 
-struct CaptureToolbarView: View {
+@MainActor struct CaptureToolbarView: View {
     @ObservedObject var document: ImageDocument
     let primary: CaptureAction
     let onAction: (CaptureAction) -> Void
@@ -255,36 +263,45 @@ struct CaptureToolbarView: View {
     var onRadiusPreset: ((CGFloat) -> Void)? = nil
     var onCopyTranslation: (() -> Void)? = nil
     var onOpenTranslationWindow: (() -> Void)? = nil
-    var presentation: CapturePresentation? = nil
+    var onColorPicker: () -> Void = {}
+    var onAnnotationToolSelected: () -> Void = {}
+    @ObservedObject var presentation = CapturePresentation()
     var configuration = CaptureToolbarConfiguration()
     var body: some View {
         HStack(spacing: 2) {
             CaptureDragHandle(onDrag: onDrag, onReset: onResetPosition).frame(width: 16, height: 32)
             ForEach(configuration.visibleMainItems) { item in
                 if CaptureMainToolbarItem.annotationItems.contains(item) {
-                    CaptureAnnotationButton(document: document, item: item)
+                    CaptureAnnotationButton(document: document, item: item,
+                                            showsToolSelection: !presentation.isColorPicking,
+                                            onAnnotationToolSelected: onAnnotationToolSelected)
                 } else {
-                    IconButton(symbol: item.symbol, title: item.title) { perform(item) }
+                    let isActive = item == .colorPicker && presentation.isColorPicking
+                    IconButton(symbol: item.symbol, title: isActive ? "取消取色" : item.title, selected: isActive) {
+                        perform(item)
+                    }
                 }
             }
             CaptureToolbarMenu(title: "更多操作") {
                 ForEach(configuration.normalized.mainItems.filter { configuration.hiddenMainItems.contains($0) }) { item in
                     if item == .shape {
                         Menu(item.title) {
-                            Button("矩形") { document.tool = .rectangle }
-                            Button("椭圆") { document.tool = .ellipse }
+                            Button("矩形") { onAnnotationToolSelected(); document.tool = .rectangle }
+                            Button("椭圆") { onAnnotationToolSelected(); document.tool = .ellipse }
                         }
                     } else {
                         Button { perform(item) } label: {
-                            Label { Text(item.title) } icon: { Image(nsImage: InterfaceIcons.image(symbol: item.symbol)) }
+                            Label {
+                                Text(item == .colorPicker && presentation.isColorPicking ? "取消取色" : item.title)
+                            } icon: { Image(nsImage: InterfaceIcons.image(symbol: item.symbol)) }
                         }
                             .disabled(!item.available(in: document))
                     }
                 }
                 if !configuration.hiddenMainItems.isEmpty { Divider() }
                 Button("文字识别") { onAction(.ocr) }
-                Button(presentation?.hasTranslationOverlay == true ? (presentation?.isTranslationOverlayVisible == true ? "隐藏原位译文" : "显示原位译文") : "截图翻译") { onAction(.translate) }
-                if presentation?.hasTranslationOverlay == true {
+                Button(presentation.hasTranslationOverlay ? (presentation.isTranslationOverlayVisible ? "隐藏原位译文" : "显示原位译文") : "截图翻译") { onAction(.translate) }
+                if presentation.hasTranslationOverlay {
                     if let onCopyTranslation { Button("复制译文") { onCopyTranslation() } }
                     if let onOpenTranslationWindow { Button("在翻译窗口中打开") { onOpenTranslationWindow() } }
                 }
@@ -309,11 +326,13 @@ struct CaptureToolbarView: View {
     }
 
     private func perform(_ item: CaptureMainToolbarItem) {
+        if CaptureMainToolbarItem.annotationItems.contains(item) { onAnnotationToolSelected() }
         if let tool = item.markTool { document.tool = tool; return }
         switch item {
         case .undo: document.undo(); case .redo: document.redo()
         case .pin: onAction(.pin); case .save: onAction(.save); case .copy: onAction(.copy); case .cancel: onCancel()
         case .scrollCapture: onAction(.scrollCapture); case .recording: onAction(.recording)
+        case .colorPicker: onColorPicker()
         default: break
         }
     }

@@ -4,11 +4,11 @@ import SwiftUI
 import InktrayCore
 
 enum ShortcutAction: String, CaseIterable, Identifiable {
-    case capture, translation, captureOCR, captureTranslation, display
+    case capture, translation, captureOCR, captureTranslation, display, screenColor
     var id: String { rawValue }
     var number: UInt32 { UInt32(Self.allCases.firstIndex(of: self)! + 1) }
-    var title: String { switch self { case .capture: "截图"; case .translation: "文字翻译"; case .captureOCR: "截图取字"; case .captureTranslation: "截图翻译"; case .display: "显示器截图" } }
-    var detail: String { switch self { case .capture: "框选后直接标注、复制或保存"; case .translation: "唤出独立翻译窗口"; case .captureOCR: "框选完成后识别文字"; case .captureTranslation: "框选完成后识别并翻译"; case .display: "截取鼠标所在显示器" } }
+    var title: String { switch self { case .capture: "截图"; case .translation: "文字翻译"; case .captureOCR: "截图取字"; case .captureTranslation: "截图翻译"; case .display: "显示器截图"; case .screenColor: "屏幕取色" } }
+    var detail: String { switch self { case .capture: "框选后直接标注、复制或保存"; case .translation: "唤出独立翻译窗口"; case .captureOCR: "识别截图文字并复制到剪贴板"; case .captureTranslation: "框选完成后识别并翻译"; case .display: "截取鼠标所在显示器"; case .screenColor: "点击屏幕上的颜色并复制色值" } }
 }
 struct ShortcutBinding: Codable, Equatable, Hashable {
     var keyCode: UInt32

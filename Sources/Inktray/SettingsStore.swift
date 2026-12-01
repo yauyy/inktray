@@ -77,12 +77,13 @@ struct UserSettings: Codable {
     }
     var copyClosesCapture = true
     var imageFormat = "png"
+    var colorValueFormat = ColorValueFormat.hex
     var scrollCaptureAxis = ScrollCaptureAxis.vertical
     var scrollCaptureAutomaticCrop = false
     var pinAppearance = PinAppearance()
     var shortcuts = ShortcutBinding.defaults
     init() {}
-    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance }
+    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
@@ -107,6 +108,7 @@ struct UserSettings: Codable {
                                                 numberDiameter: try c.decodeIfPresent(CGFloat.self, forKey: .annotationNumberDiameter) ?? 30)
         copyClosesCapture = try c.decodeIfPresent(Bool.self, forKey: .copyClosesCapture) ?? true
         imageFormat = try c.decodeIfPresent(String.self, forKey: .imageFormat) ?? "png"
+        colorValueFormat = (try? c.decode(ColorValueFormat.self, forKey: .colorValueFormat)) ?? .hex
         scrollCaptureAxis = try c.decodeIfPresent(ScrollCaptureAxis.self, forKey: .scrollCaptureAxis) ?? .vertical
         scrollCaptureAutomaticCrop = try c.decodeIfPresent(Bool.self, forKey: .scrollCaptureAutomaticCrop) ?? false
         shortcuts = try c.decodeIfPresent([String: ShortcutBinding].self, forKey: .shortcuts) ?? ShortcutBinding.defaults

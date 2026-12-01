@@ -201,9 +201,12 @@ enum AppVersion {
     private var editorWindow: NSWindow!
     private var statusItem: NSStatusItem!
     private let shortcuts = GlobalShortcuts()
+    private let transientFeedback = TransientFeedback()
+    private let screenCapturePermissionGuide = ScreenCapturePermissionGuide()
     private var editorObservation: AnyCancellable?
     private let pins = PinnedImageStore()
     private var quitPolicy = ApplicationQuitPolicy()
+    private var pendingScreenCaptureRestart = false
     private var pendingUpdate: PreparedAppUpdate?
     private var updateExitSignal: FileHandle?
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -216,7 +219,8 @@ enum AppVersion {
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
         preferencesWindow = makeWindow(title:"映译设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
-        preferencesWindow.contentView = NSHostingView(rootView:PreferencesView(model:model))
+        preferencesWindow.styleMask.insert(.fullSizeContentView)
+        preferencesWindow.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
         editorWindow = makeWindow(title:"映译 · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
         editorWindow.acceptsMouseMovedEvents = true
         editorObservation = model.$document.sink { [weak self] document in
@@ -228,20 +232,39 @@ enum AppVersion {
         pins.onRecognize = { [weak self] image, translate in
             guard let self else { return }
             guard !model.isBusy, !model.isCapturing, !model.mediaActive else { NSSound.beep(); return }
+            if !translate {
+                model.recognizeScreenshot(ImageDocument(image: image))
+                return
+            }
             model.setDocument(ImageDocument(image: image), navigate: false)
             model.page = .translation; model.showSourceImage = true; show()
-            model.recognize(thenTranslate: translate)
+            model.recognize(thenTranslate: true)
         }
+        model.onTransientFeedback = { [weak self] message in self?.transientFeedback.show(message) }
         model.onNavigate = { [weak self] in self?.show() }
         model.showWindow = { [weak self] in self?.show() }
+        model.onScreenCaptureRestartRequested = { [weak self] in self?.restartForScreenCapturePermission() }
+        screenCapturePermissionGuide.onRestart = { [weak self] in self?.restartForScreenCapturePermission() }
+        model.setScreenCapturePermissionGuideVisible = { [weak self] visible in
+            guard let self else { return }
+            if visible { screenCapturePermissionGuide.show() }
+            else { screenCapturePermissionGuide.close() }
+        }
         model.onCaptureFailure = { [weak self] message, permissionIssue in
-            let alert = NSAlert(); alert.messageText = "截图失败"; alert.informativeText = message
-            alert.alertStyle = .warning; alert.addButton(withTitle:"知道了")
-            if permissionIssue { alert.addButton(withTitle:"打开系统设置") }
+            let alert = NSAlert()
+            alert.messageText = permissionIssue ? "屏幕权限尚未生效" : "截图失败"
+            alert.informativeText = message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "知道了")
+            if permissionIssue {
+                alert.addButton(withTitle: "打开系统设置")
+                alert.addButton(withTitle: "重启当前版本")
+            }
             let focus = DialogFocus()
             let response = alert.runModal()
             focus.restore()
             if response == .alertSecondButtonReturn { self?.model.openScreenCaptureSettings() }
+            if permissionIssue, response == .alertThirdButtonReturn { self?.restartForScreenCapturePermission() }
         }
         model.onPinChanged = { [weak self] flag in self?.translationWindow.level = flag ? .floating : .normal }
         model.updates.installationBlocker = { [weak self] in self?.updateBlocker() }
@@ -259,7 +282,14 @@ enum AppVersion {
         makeMenus(); applyAppearance()
         shortcuts.onAction = { [weak self] action in
             guard let self else { return }
-            switch action { case .capture:model.captureRegion(); case .translation:translate(); case .captureOCR:model.captureRegion(intent:.ocr); case .captureTranslation:model.captureRegion(intent:.translate); case .display:model.captureDisplay() }
+            switch action {
+            case .capture: capture()
+            case .translation: translate()
+            case .captureOCR: captureOCR()
+            case .captureTranslation: captureTranslation()
+            case .display: displayCapture()
+            case .screenColor: pickScreenColor()
+            }
         }
         shortcuts.onFailure = { [weak self] message in self?.model.shortcutFailure = true; self?.model.shortcutMessage = message }
         shortcuts.install()
@@ -292,6 +322,8 @@ enum AppVersion {
         translate(); return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let restartAfterExit = pendingScreenCaptureRestart
+        pendingScreenCaptureRestart = false
         if let update = pendingUpdate {
             pendingUpdate = nil
             do {
@@ -327,6 +359,14 @@ enum AppVersion {
             recording.focus(); recording.closeSafely()
             return .terminateCancel
         }
+        if restartAfterExit {
+            do {
+                try ApplicationRelaunch.scheduleAfterExit(bundleURL: Bundle.main.bundleURL)
+            } catch {
+                model.error = "未能自动重启。请从录屏权限助手显示的位置重新打开映译。"
+                return .terminateCancel
+            }
+        }
         return .terminateNow
     }
     private func updateBlocker() -> String? {
@@ -354,6 +394,10 @@ enum AppVersion {
         quitPolicy.requestExplicitQuit()
         NSApp.terminate(nil)
     }
+    private func restartForScreenCapturePermission() {
+        pendingScreenCaptureRestart = true
+        quitApplication()
+    }
     @objc func show() {
         ApplicationBackgroundMode.restore()
         let window = model.page == .settings ? preferencesWindow : model.page == .image ? editorWindow : translationWindow
@@ -365,6 +409,7 @@ enum AppVersion {
     @objc func displayCapture() { model.captureDisplay() }
     @objc func scrollCapture() { model.captureRegion(intent: .scrollCapture) }
     @objc func videoCapture() { model.captureRegion(intent: .recording) }
+    @objc func pickScreenColor() { model.pickScreenColor() }
     @objc func stopRecording() { model.stopRecording() }
     @objc func pauseRecording() { model.pauseOrResumeRecording() }
     @objc func translate() { model.page = .translation; show() }
@@ -391,6 +436,7 @@ enum AppVersion {
         file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片…",action:#selector(openImage),key:"o")); file.addItem(item("保存图片…",action:#selector(saveImage),key:"s"))
         file.insertItem(item("长截图…", action:#selector(scrollCapture), key:""), at:3)
         file.insertItem(item("视频录制…", action:#selector(videoCapture), key:""), at:4)
+        file.insertItem(item(ShortcutAction.screenColor.title, action:#selector(pickScreenColor), key:""), at:5)
         file.addItem(.separator())
         file.addItem(item("暂停录制", action:#selector(pauseRecording), key:""))
         file.addItem(item("结束录制并预览", action:#selector(stopRecording), key:""))
@@ -399,7 +445,24 @@ enum AppVersion {
         for (title,selector,key) in [("撤销",#selector(CanvasView.undo(_:)),"z"),("重做",#selector(CanvasView.redo(_:)),"Z"),("剪切",#selector(NSText.cut(_:)),"x"),("复制",#selector(NSText.copy(_:)),"c"),("粘贴",#selector(NSText.paste(_:)),"v"),("全选",#selector(NSText.selectAll(_:)),"a")] { edit.addItem(NSMenuItem(title:title,action:selector,keyEquivalent:key)) }
         NSApp.mainMenu = main
         statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength); statusItem.button?.image = InterfaceIcons.statusItemImage(); statusItem.button?.setAccessibilityLabel("映译")
-        let tray = NSMenu(); tray.addItem(item("截图",action:#selector(capture),key:"")); tray.addItem(item("截图取字",action:#selector(captureOCR),key:"")); tray.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); tray.addItem(item("显示器截图",action:#selector(displayCapture),key:"")); tray.addItem(item("长截图",action:#selector(scrollCapture),key:"")); tray.addItem(item("视频录制",action:#selector(videoCapture),key:"")); tray.addItem(item("暂停录制",action:#selector(pauseRecording),key:"")); tray.addItem(item("结束录制并预览",action:#selector(stopRecording),key:"")); tray.addItem(.separator()); tray.addItem(item("文字翻译",action:#selector(translate),key:"")); tray.addItem(item("打开图片",action:#selector(openImage),key:"")); tray.addItem(item("设置",action:#selector(settings),key:"")); tray.addItem(item("检查更新",action:#selector(checkForUpdates),key:"")); tray.addItem(.separator()); tray.addItem(item("退出",action:#selector(quitApplication),key:"")); tray.delegate = self; statusItem.menu = tray
+        let tray = NSMenu()
+        tray.addItem(item("截图",action:#selector(capture),key:""))
+        tray.addItem(item("截图取字",action:#selector(captureOCR),key:""))
+        tray.addItem(item("截图翻译",action:#selector(captureTranslation),key:""))
+        tray.addItem(item("显示器截图",action:#selector(displayCapture),key:""))
+        tray.addItem(item("长截图",action:#selector(scrollCapture),key:""))
+        tray.addItem(item("视频录制",action:#selector(videoCapture),key:""))
+        tray.addItem(item("暂停录制",action:#selector(pauseRecording),key:""))
+        tray.addItem(item("结束录制并预览",action:#selector(stopRecording),key:""))
+        tray.addItem(.separator())
+        tray.addItem(item(ShortcutAction.screenColor.title,action:#selector(pickScreenColor),key:""))
+        tray.addItem(item("文字翻译",action:#selector(translate),key:""))
+        tray.addItem(item("打开图片",action:#selector(openImage),key:""))
+        tray.addItem(item("设置",action:#selector(settings),key:""))
+        tray.addItem(item("检查更新",action:#selector(checkForUpdates),key:""))
+        tray.addItem(.separator())
+        tray.addItem(item("退出",action:#selector(quitApplication),key:""))
+        tray.delegate = self; statusItem.menu = tray
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         let recording = model.recordingController
@@ -417,6 +480,7 @@ enum AppVersion {
         }
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(pickScreenColor) { return model.canPickScreenColor }
         if menuItem.action == #selector(pauseRecording) || menuItem.action == #selector(stopRecording) {
             let recording = model.recordingController
             if menuItem.action == #selector(stopRecording), recording?.countdownRemaining != nil { return true }

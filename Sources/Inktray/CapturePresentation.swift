@@ -5,6 +5,7 @@ import Combine
 @MainActor final class CapturePresentation: ObservableObject {
     @Published var cornerRadius: CGFloat = 0
     @Published var isRefreshing = false
+    @Published var isColorPicking = false
     @Published var isRadiusPopoverPresented = false
     @Published var isTranslating = false
     @Published var hasTranslationOverlay = false

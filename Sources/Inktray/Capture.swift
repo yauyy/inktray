@@ -92,8 +92,10 @@ enum CaptureWindowList {
     var onCancel: (() -> Void)?
     /// Reports the annotation stroke and brush widths whenever the user changes them.
     var onAnnotationDefaultsChange: ((AnnotationDefaults) -> Void)?
+    var onCopySampledColor: ((String) -> Bool)?
     /// Translates the cropped selection in place without closing capture or opening the translation window.
     var onTranslateInPlace: ((CGImage) async throws -> CaptureTranslationOverlay)?
+    var onTranslationDisplayed: ((CaptureTranslationOverlay) -> Void)?
     /// Optional handoff when the user explicitly chooses "Open in Translation Window" from the More menu.
     var onOpenTranslationInWindow: ((ImageDocument, String, String) -> Void)?
     private let settings: UserSettings
@@ -117,6 +119,7 @@ enum CaptureWindowList {
     private var selectedView: SelectionView?
     private var keyMonitor: Any?
     private var globalKeyMonitor: Any?
+    private var lastEscapeKeyDownTimestamp: TimeInterval?
     private var screenObserver: NSObjectProtocol?
     private var cursorPushed = false
     private var active = true
@@ -196,8 +199,10 @@ enum CaptureWindowList {
             window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
             let view = SelectionView(image:image,screen:screen,settings:settings,isImageReady:imageReady)
             view.onChange = { [weak self,weak view] in if let view { self?.selectionChanged(view) } }
+            view.onEscape = { [weak self, weak window] in self?.handleEscape(in: window) ?? false }
             view.onSelectionInvalidated = { [weak self] in self?.translateTask?.cancel(); self?.translateTask = nil }
             view.onComplete = { [weak self] in self?.complete(self?.primaryAction == .edit ? .copy : self?.primaryAction ?? .copy) }
+            view.onCopySampledColor = { [weak self] in self?.onCopySampledColor?($0) ?? false }
             if primaryAction == .scrollCapture || primaryAction == .recording {
                 view.onSelectionCommitted = { [weak self, weak view] in
                     guard let self, let view, view.selection.width >= 1, view.selection.height >= 1 else { return }
@@ -209,40 +214,28 @@ enum CaptureWindowList {
                 guard let self, let document = view?.document else { return }
                 self.onAnnotationDefaultsChange?(document.annotationDefaults)
             }
-            window.contentView = view; windows.append(window); views.append(view); window.orderFrontRegardless()
+            window.contentView = view; window.initialFirstResponder = view
+            windows.append(window); views.append(view); window.orderFrontRegardless()
         }
         focus()
         loadWindows()
         if let initialDisplayID, let view = views.first(where: { ScreenCaptureService.screenID($0.screen) == initialDisplayID }) { view.selection = view.bounds; view.needsDisplay = true; selectionChanged(view) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
             guard let self else { return event }
-            if event.keyCode == 53, selectedView?.presentation.isRadiusPopoverPresented == true {
-                selectedView?.presentation.isRadiusPopoverPresented = false
-                selectedView?.window?.makeFirstResponder(selectedView)
-                return nil
-            }
-            // The in-place editor owns IME composition, multiline Return, undo,
-            // and Esc cancellation. Never swallow candidate-selection keys.
-            if NSApp.keyWindow?.firstResponder is NSTextView {
-                if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
-                return event
-            }
-            // Esc ends the capture, with or without a selection (user confirmed 2026-11-12).
-            if event.keyCode == 53 { cancel(); return nil }
-            if event.keyCode == 36 { complete(primaryAction == .edit ? .copy : primaryAction); return nil }
-            if let offset = Self.nudgeOffset(keyCode: event.keyCode, modifiers: event.modifierFlags),
-               let view = selectedView, NSApp.keyWindow?.firstResponder === view,
-               view.presentation.isRadiusPopoverPresented == false, view.nudgeSelection(by: offset) { return nil }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" { if event.modifierFlags.contains(.shift) { selectedView?.document.redo() } else { selectedView?.document.undo() }; return nil }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" { complete(.copy); return nil }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
-            return event
+            return self.handleKeyDown(event)
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching:.keyDown) { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self, self.active else { return }
-                if event.keyCode == 53 { self.cancel() }
+                if event.keyCode == 53 { _ = self.handleEscapeKeyDown(event, in: NSApp.keyWindow) }
                 else if event.keyCode == 36 { self.complete(self.primaryAction == .edit ? .copy : self.primaryAction) }
+            }
+        }
+        // Menu tracking can restore the previous key window after the action returns.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.active, !self.windows.contains(where: \.isKeyWindow) else { return }
+                self.focus()
             }
         }
         NSCursor.crosshair.push(); cursorPushed = true
@@ -253,6 +246,46 @@ enum CaptureWindowList {
         screenObserver = NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main) { [weak self] _ in
             Task { @MainActor in if Self.displayLayout() != layout { self?.cancel() } }
         }
+    }
+    func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard active, event.type == .keyDown else { return event }
+        let source = event.window ?? NSApp.keyWindow
+        if event.keyCode == 53 {
+            return handleEscapeKeyDown(event, in: source) ? nil : event
+        }
+        // The in-place editor owns IME composition, multiline Return and undo.
+        if source?.firstResponder is NSTextView {
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
+            return event
+        }
+        if event.keyCode == 36 { complete(primaryAction == .edit ? .copy : primaryAction); return nil }
+        if let offset = Self.nudgeOffset(keyCode: event.keyCode, modifiers: event.modifierFlags),
+           let view = selectedView, source?.firstResponder === view,
+           view.presentation.isRadiusPopoverPresented == false, view.nudgeSelection(by: offset) { return nil }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" { if event.modifierFlags.contains(.shift) { selectedView?.document.redo() } else { selectedView?.document.undo() }; return nil }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" { complete(.copy); return nil }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "s" { complete(.save); return nil }
+        return event
+    }
+
+    private func handleEscapeKeyDown(_ event: NSEvent, in source: NSWindow?) -> Bool {
+        if event.isARepeat || lastEscapeKeyDownTimestamp == event.timestamp { return true }
+        guard handleEscape(in: source) else { return false }
+        lastEscapeKeyDownTimestamp = event.timestamp
+        return true
+    }
+
+    private func handleEscape(in source: NSWindow?) -> Bool {
+        guard active else { return false }
+        if let view = selectedView, view.presentation.isRadiusPopoverPresented {
+            view.presentation.isRadiusPopoverPresented = false
+            view.focusForKeyboard()
+            return true
+        }
+        if let source, windows.contains(where: { $0 === source }),
+           let view = source.contentView as? SelectionView, view.hasFocusedAnnotationEditor { return false }
+        cancel()
+        return true
     }
     /// Arrow keys move the selection by one point; Shift moves ten. Other
     /// modifier combinations stay with the system and focused controls.
@@ -273,8 +306,7 @@ enum CaptureWindowList {
         let view = selectedView ?? views.first(where: { $0.screen.frame.contains(NSEvent.mouseLocation) }) ?? views.first
         // Never call NSApp.activate here: activating the application raises any
         // open translation/settings/editor window above the user's target app.
-        view?.window?.makeKeyAndOrderFront(nil)
-        if let view { view.window?.makeFirstResponder(view) }
+        view?.focusForKeyboard()
     }
     func cancel() { guard active else { return }; close(); onCancel?() }
     struct DisplayLayout: Equatable { let id: CGDirectDisplayID; let frame: CGRect; let scale: CGFloat }
@@ -361,6 +393,7 @@ enum CaptureWindowList {
                 } else {
                     view.applyTranslationOverlay(overlay)
                     view.feedback = "已原位翻译 · 再次点击翻译可切换原文"
+                    self.onTranslationDisplayed?(overlay)
                 }
                 view.needsDisplay = true
             } catch is CancellationError {
@@ -397,7 +430,7 @@ enum CaptureWindowList {
         let changedScreen = selectedView !== view
         if changedScreen { selectedView?.commitTextEditing() }
         selectedView = view
-        views.filter { $0 !== view }.forEach { $0.selection = .zero; $0.needsDisplay = true }
+        views.filter { $0 !== view }.forEach { $0.setColorPicking(false); $0.selection = .zero; $0.needsDisplay = true }
         if pendingMediaCompletion, view.isImageReady, !view.isDraggingSelection {
             complete(primaryAction); return
         }
@@ -420,6 +453,14 @@ enum CaptureWindowList {
                     onRadiusPreset: { [weak view] in view?.presentation.cornerRadius = $0 },
                     onCopyTranslation: { [weak self] in self?.copyTranslationText() },
                     onOpenTranslationWindow: { [weak self] in self?.openTranslationInWindow() },
+                    onColorPicker: { [weak self, weak view] in
+                        if let view { view.setColorPicking(!view.presentation.isColorPicking) }
+                        self?.layoutChrome()
+                    },
+                    onAnnotationToolSelected: { [weak self, weak view] in
+                        view?.setColorPicking(false)
+                        self?.layoutChrome()
+                    },
                     presentation: view.presentation,
                     configuration: configuration))
                 host.sizingOptions = []; host.identifier = NSUserInterfaceItemIdentifier("capture-toolbar"); view.addSubview(host); toolbar = host
@@ -454,7 +495,7 @@ enum CaptureWindowList {
                                                 showsSide: sideToolbar != nil, showsMain: toolbar != nil, configuration: settings.captureToolbar)
         toolbar?.isHidden = false
         toolbar?.frame = frames.toolbar
-        optionsBar?.isHidden = [.select, .crop].contains(view.document.tool)
+        optionsBar?.isHidden = view.presentation.isColorPicking || [.select, .crop].contains(view.document.tool)
         if let optionsBar, !optionsBar.isHidden {
             // The layout reserves the widest tool to keep the main/side bars
             // stable. Only the visible options surface may intercept input;
@@ -477,6 +518,7 @@ enum CaptureWindowList {
         translateTask?.cancel(); translateTask = nil
         view.clearTranslationOverlay()
         view.commitTextEditing()
+        view.updateColorPreview(at: nil)
         view.presentation.isRadiusPopoverPresented = false
         view.presentation.isRefreshing = true; view.feedback = "正在刷新截图…"; view.needsDisplay = true
         refreshTask = Task { @MainActor [weak self, weak view] in
@@ -516,14 +558,18 @@ enum CaptureWindowList {
     var selection = CGRect.zero
     var feedback = ""
     var onChange: (() -> Void)?
+    var onEscape: (() -> Bool)?
     var onSelectionInvalidated: (() -> Void)?
     var onComplete: (() -> Void)?
     var onSelectionCommitted: (() -> Void)?
+    var onCopySampledColor: ((String) -> Bool)?
     private var start = CGPoint.zero
     private var original = CGRect.zero
     private var resizeAnchor = CGPoint.zero
     private var dragging = -1
     private var current: ImageMark?
+    private var shapeResize = ShapeAnnotationResize()
+    private var penStroke = PenStrokeConstraint()
     private var toolCursor = AnnotationCursor()
     private var cached: CGImage?
     private var cachedRevision = -1
@@ -532,6 +578,8 @@ enum CaptureWindowList {
     private var baseWrapper: NSImage?
     private var cachedWrapper: NSImage?
     private var pointer = CGPoint.zero
+    private var colorSampler: CapturePixelSampler?
+    private var colorPreview: (value: String, color: NSColor, frame: CGRect)?
     private(set) var isDraggingSelection = false
     struct DetectedWindow { let rect: CGRect; let owner: String }
     /// Windows on this display, front to back, clipped to the view.
@@ -547,12 +595,27 @@ enum CaptureWindowList {
     private lazy var textEditor = AnnotationTextEditor(host: self, document: document)
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override var needsPanelToBecomeKey: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func cancelOperation(_ sender: Any?) {
+        if onEscape?() != true { super.cancelOperation(sender) }
+    }
+    var hasFocusedAnnotationEditor: Bool { textEditor.isEditing && window?.firstResponder is NSTextView }
+    func focusForKeyboard() {
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
+    }
     init(image: CGImage,screen: NSScreen,settings: UserSettings,isImageReady: Bool = true) {
         self.screen = screen; self.settings = settings; self.isImageReady = isImageReady; document = ImageDocument(image:image)
         document.applyAnnotationDefaults(settings.annotationDefaults)
         super.init(frame:CGRect(origin:.zero,size:screen.frame.size))
-        document.onMutation = { [weak self] in self?.clearTranslationOverlay(); self?.needsDisplay = true }
+        document.onMutation = { [weak self] in
+            guard let self else { return }
+            self.colorSampler = nil
+            self.updateColorPreview(at: nil)
+            self.clearTranslationOverlay()
+            self.needsDisplay = true
+        }
         textEditor.onChange = { [weak self] in self?.cachedRevision = -1; self?.cachedLiveID = nil; self?.needsDisplay = true }
         appearanceObservation = presentation.$cornerRadius.dropFirst().sink { [weak self] _ in
             self?.commitTextEditing(); self?.needsDisplay = true
@@ -634,7 +697,7 @@ enum CaptureWindowList {
     }
     /// Selection keyboard nudge, in view points, kept inside the display.
     @discardableResult func nudgeSelection(by offset: CGPoint) -> Bool {
-        guard !selection.isEmpty, current == nil, !isDraggingSelection else { return false }
+        guard !selection.isEmpty, current == nil, !isDraggingSelection, !shapeResize.isResizing else { return false }
         let origin = CGPoint(x: min(bounds.width - selection.width, max(0, selection.minX + offset.x)),
                              y: min(bounds.height - selection.height, max(0, selection.minY + offset.y)))
         // At a display edge the key is still consumed: it belongs to the selection.
@@ -676,7 +739,7 @@ enum CaptureWindowList {
     private var selectionPath: NSBezierPath { NSBezierPath(roundedRect:selection,xRadius:effectiveCornerRadius,yRadius:effectiveCornerRadius) }
     override func resetCursorRects() {
         let area = selection.intersection(bounds)
-        if document.tool == .number && !area.isEmpty {
+        if (presentation.isColorPicking || document.tool == .number) && !area.isEmpty {
             // A full-window crosshair can win over the numbered cursor where
             // the two cursor rectangles overlap.
             let surrounding = [
@@ -689,11 +752,16 @@ enum CaptureWindowList {
         } else {
             addCursorRect(bounds, cursor: .crosshair)
         }
-        if !area.isEmpty { addCursorRect(area, cursor: toolCursor.cursor(document: document, pending: current)) }
+        if !area.isEmpty {
+            addCursorRect(area, cursor: presentation.isColorPicking ? Self.eyedropperCursor : toolCursor.cursor(document: document, pending: current))
+        }
         // With the selection tool, edges and handles show the matching resize cursor.
-        if !selection.isEmpty, document.tool == .select {
+        if !presentation.isColorPicking, !selection.isEmpty, document.tool == .select {
             for index in [1, 3, 5, 7] { if let strip = edgeHitRect(index) { addCursorRect(strip, cursor: Self.resizeCursor(forHandle: index)) } }
             for index in 0..<8 where handleRects[index] != nil || index % 2 == 0 { addCursorRect(handleHitRect(index), cursor: Self.resizeCursor(forHandle: index)) }
+        }
+        if let rect = shapeHandlesRect {
+            for region in ShapeResizeGeometry.cursorRegions(in: rect) { addCursorRect(region.rect, cursor: region.handle.cursor) }
         }
         for child in subviews where !child.isHidden && (child.identifier?.rawValue.hasPrefix("capture-") ?? false) {
             addCursorRect(child.frame, cursor: .arrow)
@@ -766,9 +834,8 @@ enum CaptureWindowList {
         if baseWrapper == nil { baseWrapper = NSImage(cgImage:image,size:bounds.size) }
         baseWrapper?.draw(in:bounds,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
         if !selection.isEmpty {
-            // While a size slider restyles the latest mark, every other mark is
-            // composed once and only that mark is redrawn, in its own region.
-            let live = current == nil ? document.liveAdjustedMark : nil
+            // Compose the other marks once while the latest shape or stroke changes.
+            let live = current == nil ? (shapeResize.draft(in: document) ?? document.liveAdjustedMark) : nil
             if let live {
                 if cachedLiveID != live.id {
                     let others = document.marks.dropLast().filter { $0.id != textEditor.editingMarkID }
@@ -808,7 +875,8 @@ enum CaptureWindowList {
         }
         if !selection.isEmpty {
             selectionColor.setStroke(); let border = selectionPath; border.lineWidth = 1; border.stroke()
-            if document.tool == .select { drawSelectionHandles() }
+            if !presentation.isColorPicking, document.tool == .select { drawSelectionHandles() }
+            if let rect = shapeHandlesRect { ShapeResizeGeometry.drawHandles(in: rect) }
             if settings.captureInfo || !feedback.isEmpty, let pixels = CaptureGeometry.pixelRect(selection,viewSize:bounds.size,imageSize:document.size) {
                 let text = feedback.isEmpty ? "\(Int(pixels.minX)),\(Int(pixels.minY))  \(Int(pixels.width)) × \(Int(pixels.height)) px" : feedback
                 drawLabel(text,at:CGPoint(x:selection.minX,y:max(8,selection.minY-29)))
@@ -818,6 +886,7 @@ enum CaptureWindowList {
             drawLabel(detectedWindows.isEmpty ? "拖动框选 · Esc 退出" : "拖动框选或单击窗口 · Esc 退出",at:CGPoint(x:bounds.midX,y:24),centered:true)
         }
         if settings.captureMagnifier && (selection.isEmpty || isDraggingSelection) { drawMagnifier() }
+        if let colorPreview, colorPreview.frame.intersects(dirtyRect) { drawColorPreview(colorPreview) }
     }
     private func drawLabel(_ text: String,at anchor: CGPoint,centered: Bool = false) {
         let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.monospacedSystemFont(ofSize:11,weight:.medium),.foregroundColor:NSColor.white]
@@ -853,20 +922,117 @@ enum CaptureWindowList {
         NSColor.systemBlue.setStroke(); let cross = NSBezierPath(); cross.move(to:CGPoint(x:target.midX,y:target.minY)); cross.line(to:CGPoint(x:target.midX,y:target.maxY)); cross.move(to:CGPoint(x:target.minX,y:target.midY)); cross.line(to:CGPoint(x:target.maxX,y:target.midY)); cross.lineWidth = 1; cross.stroke()
     }
     private func pixelPoint(_ p: CGPoint) -> CGPoint { CGPoint(x:p.x*document.size.width/bounds.width,y:p.y*document.size.height/bounds.height) }
+    private var assetToView: CGAffineTransform {
+        CGAffineTransform(scaleX: bounds.width / document.size.width, y: bounds.height / document.size.height)
+    }
+    private var shapeHandlesRect: CGRect? {
+        guard !presentation.isColorPicking, isImageReady, current == nil, !isDraggingSelection else { return nil }
+        return shapeResize.handlesRect(in: document, assetToView: assetToView, bounds: selection)
+    }
     private func isOverCaptureChrome(_ point: CGPoint) -> Bool {
         subviews.contains { !$0.isHidden && ($0.identifier?.rawValue.hasPrefix("capture-") ?? false) && $0.frame.contains(point) }
     }
-    private func updateNumberHover(at point: CGPoint) {
+    func setColorPicking(_ active: Bool) {
+        guard active != presentation.isColorPicking else { return }
+        if active {
+            guard isImageReady, !presentation.isRefreshing, selection.width >= 2, selection.height >= 2 else { return }
+            commitTextEditing()
+            presentation.isRadiusPopoverPresented = false
+            focusForKeyboard()
+        }
+        presentation.isColorPicking = active
+        feedback = ""
+        if !active { colorSampler = nil }
+        updateColorPreview(at: active ? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) } : nil)
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
+    private func sampledColor(at point: CGPoint) -> (value: String, color: NSColor)? {
+        guard presentation.isColorPicking, isImageReady, !presentation.isRefreshing,
+              bounds.contains(point), selectionPath.contains(point), !isOverCaptureChrome(point) else { return nil }
+        if colorSampler == nil {
+            // Use the visible annotation composite, without interface chrome or the eyedropper itself.
+            let rendered = document.marks.isEmpty ? image : document.flattened()
+            guard let rendered else { return nil }
+            colorSampler = CapturePixelSampler(image: rendered)
+        }
+        let pixel = pixelPoint(point)
+        guard let color = colorSampler?.color(atPixelX: Int(floor(pixel.x)), y: Int(floor(pixel.y))),
+              let value = settings.colorValueFormat.string(for: color) else { return nil }
+        return (value, color)
+    }
+
+    private static let colorPreviewAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.labelColor
+    ]
+
+    func updateColorPreview(at point: CGPoint?) {
+        if let old = colorPreview?.frame { setNeedsDisplay(old.insetBy(dx: -2, dy: -2)) }
+        colorPreview = nil
+        guard let point, let sample = sampledColor(at: point) else { return }
+        let textWidth = (sample.value as NSString).size(withAttributes: Self.colorPreviewAttributes).width
+        let width = ceil(textWidth) + 32, height: CGFloat = 26, offset: CGFloat = 22
+        let x = point.x + offset + width <= bounds.maxX - 8 ? point.x + offset : point.x - offset - width
+        let y = point.y + offset + height <= bounds.maxY - 8 ? point.y + offset : point.y - offset - height
+        let frame = CGRect(x: max(bounds.minX + 8, x), y: max(bounds.minY + 8, y), width: width, height: height)
+        colorPreview = (sample.value, sample.color, frame)
+        setNeedsDisplay(frame.insetBy(dx: -2, dy: -2))
+    }
+
+    private func drawColorPreview(_ preview: (value: String, color: NSColor, frame: CGRect)) {
+        let frame = preview.frame
+        let background = NSBezierPath(roundedRect: frame, xRadius: 6, yRadius: 6)
+        NSColor.windowBackgroundColor.setFill(); background.fill()
+        NSColor.separatorColor.setStroke(); background.stroke()
+        let swatchRect = CGRect(x: frame.minX + 7, y: frame.midY - 6, width: 12, height: 12)
+        let swatch = NSBezierPath(roundedRect: swatchRect, xRadius: 3, yRadius: 3)
+        preview.color.setFill(); swatch.fill()
+        NSColor.separatorColor.setStroke(); swatch.stroke()
+        let attributes = Self.colorPreviewAttributes
+        let height = (preview.value as NSString).size(withAttributes: attributes).height
+        (preview.value as NSString).draw(at: CGPoint(x: swatchRect.maxX + 6, y: frame.midY - height / 2), withAttributes: attributes)
+    }
+
+    private static let eyedropperCursor: NSCursor = {
+        let size = CGSize(width: 28, height: 28)
+        let hotspot = CGPoint(x: 4, y: 24)
+        let outline = InterfaceIcons.image(symbol: "eyedropper", size: 21, color: .white)
+        let icon = InterfaceIcons.image(symbol: "eyedropper", size: 21, color: .black)
+        let image = NSImage(size: size, flipped: true) { _ in
+            let rect = CGRect(x: 3, y: 1, width: 21, height: 21)
+            for offset in [CGPoint(x: -1, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: -1), CGPoint(x: 0, y: 1)] {
+                outline.draw(in: rect.offsetBy(dx: offset.x, dy: offset.y), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+            icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            let point = NSBezierPath(ovalIn: CGRect(x: hotspot.x - 1.5, y: hotspot.y - 1.5, width: 3, height: 3))
+            NSColor.white.setStroke(); point.stroke()
+            NSColor.black.setFill(); point.fill()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: hotspot)
+    }()
+    private func updateAnnotationHover(at point: CGPoint) {
         toolCursor.moved(to: point)
-        guard isImageReady, document.tool == .number, !isOverCaptureChrome(point) else { return }
+        guard isImageReady, !isOverCaptureChrome(point) else { return }
+        if let rect = shapeHandlesRect, let handle = ShapeResizeGeometry.handle(at: point, in: rect) {
+            handle.cursor.set()
+            return
+        }
+        guard document.tool == .number || document.tool.isResizableShape else { return }
         if selection.contains(point) { toolCursor.cursor(document: document, pending: current).set() }
         else if bounds.contains(point) { NSCursor.crosshair.set() }
     }
-    override func mouseEntered(with event: NSEvent) { updateNumberHover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseEntered(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if presentation.isColorPicking { updateColorPreview(at: point) }
+        else { updateAnnotationHover(at: point) }
+    }
     override func mouseMoved(with event: NSEvent) {
         let previous = pointer
         pointer = convert(event.locationInWindow,from:nil)
-        updateNumberHover(at: pointer)
+        if presentation.isColorPicking { updateColorPreview(at: pointer); return }
+        updateAnnotationHover(at: pointer)
         if !isDraggingSelection { setHoveredWindow(windowIndex(at: pointer)) }
         // Only the magnifier follows the pointer; redraw its old and new area.
         guard selection.isEmpty, isImageReady, settings.captureMagnifier else { return }
@@ -874,8 +1040,9 @@ enum CaptureWindowList {
     }
     override func mouseExited(with event: NSEvent) {
         // Leaving for another display must not leave a stale magnifier behind.
+        if presentation.isColorPicking { updateColorPreview(at: nil) }
         toolCursor.moved(to: convert(event.locationInWindow, from: nil))
-        guard !isDraggingSelection, current == nil else { return }
+        guard !isDraggingSelection, !shapeResize.isResizing, current == nil else { return }
         setHoveredWindow(nil)
         invalidateMagnifier(at: pointer); pointer = .zero
     }
@@ -885,17 +1052,29 @@ enum CaptureWindowList {
         // holes to its parent. Chrome never starts a canvas selection gesture.
         guard !isOverCaptureChrome(point) else { return }
         if presentation.isRadiusPopoverPresented { presentation.isRadiusPopoverPresented = false; return }
+        if presentation.isColorPicking {
+            guard let sample = sampledColor(at: point) else { return }
+            focusForKeyboard()
+            feedback = onCopySampledColor?(sample.value) == true ? "已复制 \(sample.value)" : "写入剪贴板失败"
+            needsDisplay = true
+            return
+        }
         start = point; pointer = start; feedback = ""
         if document.tool == .text && selection.contains(start) {
             window?.makeKeyAndOrderFront(nil)
             textEditor.begin(at: start, pixelScale: document.size.width / bounds.width, allowedRect: selection, cornerRadius: effectiveCornerRadius)
             return
         }
-        textEditor.commit(); window?.makeKeyAndOrderFront(nil); window?.makeFirstResponder(self)
+        textEditor.commit(); focusForKeyboard()
         if event.clickCount == 2 && document.tool == .select && selection.contains(start) { onComplete?(); return }
         if document.tool != .select && !selection.isEmpty {
+            if isImageReady, shapeResize.begin(at: start, in: document, assetToView: assetToView, bounds: selection) { return }
             guard selection.contains(start) else { return }
             current = document.makeMark(at: pixelPoint(start), pixelScale: document.size.width / bounds.width)
+            if current?.tool == .pen {
+                penStroke = PenStrokeConstraint()
+                penStroke.setShift(event.modifierFlags.contains(.shift), lastPoint: current?.points.last)
+            }
             if current?.tool == .number {
                 toolCursor.cursor(document: document, pending: current).set()
                 window?.invalidateCursorRects(for: self)
@@ -912,7 +1091,23 @@ enum CaptureWindowList {
     }
     override func mouseDragged(with event: NSEvent) {
         let p = convert(event.locationInWindow,from:nil), point = CGPoint(x:min(bounds.width,max(0,p.x)),y:min(bounds.height,max(0,p.y))); pointer = point
-        if current != nil { let clipped = CGPoint(x:min(selection.maxX,max(selection.minX,point.x)),y:min(selection.maxY,max(selection.minY,point.y))); if current?.tool == .pen || current?.isBrush == true { current?.points.append(pixelPoint(clipped)) } else { current?.points[1] = pixelPoint(clipped) }; needsDisplay = true; return }
+        if presentation.isColorPicking { updateColorPreview(at: p); return }
+        if shapeResize.isResizing {
+            shapeResize.update(at: p, shift: event.modifierFlags.contains(.shift))
+            needsDisplay = true
+            return
+        }
+        if let tool = current?.tool {
+            if tool == .pen {
+                updatePen(at: point, shift: event.modifierFlags.contains(.shift))
+            } else {
+                let sample = clippedPixelPoint(point)
+                if current?.isBrush == true { current?.points.append(sample) }
+                else { current?.points[1] = sample }
+            }
+            needsDisplay = true
+            return
+        }
         guard isDraggingSelection else { return }
         if pendingWindowClick != nil {
             guard hypot(point.x - start.x, point.y - start.y) > Self.windowClickSlop else { return }
@@ -932,12 +1127,21 @@ enum CaptureWindowList {
         needsDisplay = true; onChange?()
     }
     override func mouseUp(with event: NSEvent) {
+        if presentation.isColorPicking { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let shift = event.modifierFlags.contains(.shift)
+        if shapeResize.isResizing {
+            shapeResize.update(at: point, shift: shift)
+            if let mark = shapeResize.finish(in: document) { document.replace(mark) }
+            window?.invalidateCursorRects(for: self); needsDisplay = true
+            return
+        }
+        if current?.tool == .pen { updatePen(at: point, shift: shift) }
         if let mark = current {
             current = nil
-            let point = convert(event.locationInWindow, from: nil)
             toolCursor.didPlace(mark, at: point)
             if mark.tool == .number || mark.isBrush || mark.points.count > 2 || mark.rect.width > 1 || mark.rect.height > 1 { document.append(mark) }
-            if mark.tool == .number { updateNumberHover(at: point) }
+            if mark.tool == .number { updateAnnotationHover(at: point) }
         }
         if let index = pendingWindowClick, index < detectedWindows.count {
             selection = detectedWindows[index].rect; hoveredWindow = nil
@@ -946,5 +1150,24 @@ enum CaptureWindowList {
         isDraggingSelection = false; needsDisplay = true; onChange?()
         window?.invalidateCursorRects(for: self)
         onSelectionCommitted?()
+    }
+    override func flagsChanged(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        if shapeResize.isResizing {
+            shapeResize.updateShift(shift); needsDisplay = true
+        } else if current?.tool == .pen {
+            penStroke.setShift(shift, lastPoint: current?.points.last)
+        } else {
+            super.flagsChanged(with: event)
+        }
+    }
+    private func clippedPixelPoint(_ point: CGPoint) -> CGPoint {
+        pixelPoint(CGPoint(x: min(selection.maxX, max(selection.minX, point.x)),
+                           y: min(selection.maxY, max(selection.minY, point.y))))
+    }
+    private func updatePen(at point: CGPoint, shift: Bool) {
+        let sample = clippedPixelPoint(point)
+        let pixelBounds = selection.applying(assetToView.inverted())
+        penStroke.append(sample, shift: shift, bounds: pixelBounds, to: &current!.points)
     }
 }
