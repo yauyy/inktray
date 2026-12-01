@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import InktrayCore
 
 enum AppVersion {
     static var number: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1" }
@@ -8,6 +9,12 @@ enum AppVersion {
 
 @main struct InktrayApp {
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == AppUpdateInstaller.helperArgument {
+            let arguments = Array(CommandLine.arguments.dropFirst(2))
+            Task { @MainActor in exit(await AppUpdateInstaller.complete(arguments: arguments)) }
+            RunLoop.main.run()
+            return
+        }
         let app = NSApplication.shared; app.setActivationPolicy(.regular)
         if CommandLine.arguments.contains("--check-auto-scroll-access") {
             print(CGPreflightPostEventAccess() ? "granted" : "not-granted"); return
@@ -196,6 +203,8 @@ enum AppVersion {
     private var editorObservation: AnyCancellable?
     private let pins = PinnedImageStore()
     private var quitPolicy = ApplicationQuitPolicy()
+    private var pendingUpdate: PreparedAppUpdate?
+    private var updateExitSignal: FileHandle?
     func applicationDidFinishLaunching(_ notification: Notification) {
         translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420))
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
@@ -229,6 +238,12 @@ enum AppVersion {
             if response == .alertSecondButtonReturn { self?.model.openScreenCaptureSettings() }
         }
         model.onPinChanged = { [weak self] flag in self?.translationWindow.level = flag ? .floating : .normal }
+        model.updates.installationBlocker = { [weak self] in self?.updateBlocker() }
+        model.updates.restartToInstall = { [weak self] update in
+            guard let self else { throw CoreError.message("映译无法准备重启，请重试。") }
+            self.pendingUpdate = update
+            NSApp.terminate(nil)
+        }
         model.applyShortcuts = { [weak self] bindings in try self?.shortcuts.apply(bindings) }
         model.suspendShortcuts = { [weak self] in self?.shortcuts.suspend($0) }
         model.onSettingsChanged = { [weak self] in
@@ -244,7 +259,13 @@ enum AppVersion {
         shortcuts.install()
         do { try shortcuts.apply(model.settings.shortcuts); model.hotkeyStatus = "已注册的快捷键可在其他应用中使用。" }
         catch { model.hotkeyStatus = error.localizedDescription; model.shortcutFailure = true; model.shortcutMessage = error.localizedDescription }
-        if CommandLine.arguments.contains("--background") {
+        if CommandLine.arguments.contains(AppUpdateInstaller.updatedArgument) {
+            model.updates.installationCompleted()
+            model.openSettings(.about)
+        } else if CommandLine.arguments.contains(AppUpdateInstaller.failedArgument) {
+            model.updates.installationFailed("更新未能完成，映译已恢复原版。可重试或从发布页手动安装。")
+            model.openSettings(.about)
+        } else if CommandLine.arguments.contains("--background") {
             ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
         } else {
             show()
@@ -265,6 +286,20 @@ enum AppVersion {
         translate(); return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let update = pendingUpdate {
+            pendingUpdate = nil
+            do {
+                if let message = updateBlocker() { throw CoreError.message(message) }
+                let signal = try update.startHelper()
+                try signal.write(contentsOf: Data([1]))
+                updateExitSignal = signal
+                return .terminateNow
+            } catch {
+                update.discard()
+                model.updates.installationFailed(error.localizedDescription)
+                return .terminateCancel
+            }
+        }
         guard quitPolicy.consumeTerminationRequest(event: NSAppleEventManager.shared().currentAppleEvent) else {
             model.speech.stop()
             ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
@@ -287,6 +322,15 @@ enum AppVersion {
             return .terminateCancel
         }
         return .terminateNow
+    }
+    private func updateBlocker() -> String? {
+        if model.isCapturing || model.mediaActive || model.isBusy || model.pinnedRecordingRequiringAttention != nil {
+            return "请先完成截图、录屏或正在运行的任务，再安装更新。"
+        }
+        if editorWindow?.isVisible == true && (model.document?.revision ?? 0) > 0 {
+            return "请保存正在编辑的图片并关闭编辑窗口，再安装更新。"
+        }
+        return nil
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === translationWindow { model.speech.stop() }
