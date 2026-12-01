@@ -15,19 +15,11 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }} DMG
-    runs-on: ${{ matrix.runner }}
+    name: Build Apple Silicon DMG
+    runs-on: macos-15
     timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,11 +44,9 @@ jobs:
         run: bash scripts/import-ci-signing.sh "$RUNNER_TEMP/inktray-signing"
       - name: Build and verify DMG
         shell: bash
-        env:
-          PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
           export INKTRAY_SIGNING_DIR="$RUNNER_TEMP/inktray-signing"
-          zsh scripts/package-release.sh "$PACKAGE_ARCH" "$RUNNER_TEMP/inktray-dmg"
+          zsh scripts/package-release.sh arm64 "$RUNNER_TEMP/inktray-dmg"
       - name: Delete temporary signing keychain
         if: always()
         shell: bash
@@ -76,13 +66,13 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: inktray-dmg-${{ matrix.arch }}
-          path: ${{ runner.temp }}/inktray-dmg/*.dmg
+          name: inktray-dmg-arm64
+          path: ${{ runner.temp }}/inktray-dmg/*-arm64.dmg
           if-no-files-found: error
           compression-level: 0
 
   publish:
-    name: Publish both DMGs to GitHub Releases
+    name: Publish Apple Silicon DMG to GitHub Releases
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
@@ -92,8 +82,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: inktray-dmg-*
-          merge-multiple: true
+          name: inktray-dmg-arm64
           path: ${{ runner.temp }}/inktray-dmg
       - name: Publish version
         shell: bash
@@ -104,16 +93,13 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           apple="Inktray-$version-macOS-arm64.dmg"
-          intel="Inktray-$version-macOS-x86_64.dmg"
           test -s "$apple"
-          test -s "$intel"
 
           if gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$RUNNER_TEMP/release.json"; then
-            if jq -e --arg apple "$apple" --arg intel "$intel" '
-              (.assets | map(select(.state == "uploaded") | .name)) as $names
-              | (.isDraft == false and ($names | index($apple) != null and index($intel) != null))
+            if jq -e --arg apple "$apple" '
+              .isDraft == false and any(.assets[]; .state == "uploaded" and .name == $apple)
             ' "$RUNNER_TEMP/release.json" > /dev/null; then
-              echo "Release already contains both DMGs."
+              echo "Release already contains the Apple Silicon DMG."
               exit 0
             fi
             echo "::error::A draft or incomplete release already exists for this tag. Review its assets before publishing."
@@ -125,19 +111,14 @@ jobs:
 
           ### 下载与安装
 
-          需要 macOS 15 或更新版本。在「 → 关于本机」查看芯片或处理器，下载对应的 DMG。
-
-          - Apple 芯片选择 arm64。
-          - Intel 处理器选择 x86_64。
-
-          打开 DMG，把「映译」拖到「应用程序」。
+          适用于运行 macOS 15 或更新版本的 Apple 芯片 Mac。下载 arm64 DMG，将「映译」拖到「应用程序」，再从那里打开。
 
           ### SHA-256
           EOF
           printf '\n```text\n' >> "$RUNNER_TEMP/release-notes.md"
-          sha256sum "$apple" "$intel" >> "$RUNNER_TEMP/release-notes.md"
+          sha256sum "$apple" >> "$RUNNER_TEMP/release-notes.md"
           printf '```\n' >> "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" \
-            "$apple#Apple 芯片 (arm64) · DMG" "$intel#Intel 芯片 (x86_64) · DMG" \
+            "$apple#Apple 芯片 (arm64) · DMG" \
             --title "映译 $version · 开发签名版" --notes-file "$RUNNER_TEMP/release-notes.md" \
             --verify-tag

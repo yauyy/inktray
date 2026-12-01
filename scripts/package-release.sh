@@ -1,8 +1,8 @@
 #!/bin/zsh
 set -euo pipefail
 
-if [[ $# != 2 || ( "$1" != arm64 && "$1" != x86_64 ) ]]; then
-  print -u2 '用法：zsh scripts/package-release.sh <arm64|x86_64> <输出目录>'
+if [[ $# != 2 || "$1" != arm64 ]]; then
+  print -u2 '用法：zsh scripts/package-release.sh arm64 <输出目录>（仅打包 Apple 芯片版本）'
   exit 1
 fi
 

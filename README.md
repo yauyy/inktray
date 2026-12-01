@@ -6,12 +6,7 @@
 
 ## 下载与安装
 
-需要 macOS 15 或更新版本。打开「 → 关于本机」，根据「芯片」或「处理器」选择对应的安装包。 [下载最新版](https://github.com/yauyy/inktray/releases/latest)
-
-| 关于本机显示 | 下载的 DMG |
-| --- | --- |
-| Apple 芯片 | 文件名以 `-arm64.dmg` 结尾 |
-| Intel 处理器 | 文件名以 `-x86_64.dmg` 结尾 |
+新版安装包适用于运行 macOS 15 或更新版本的 Apple 芯片 Mac。打开「 → 关于本机」可查看芯片型号。下载文件名以 `-arm64.dmg` 结尾的安装包。 [下载最新版](https://github.com/yauyy/inktray/releases/latest)
 
 打开 DMG，把「映译」拖到「应用程序」，再从「应用程序」里打开映译。
 
@@ -39,9 +34,11 @@
 
 ## 检查更新
 
-右键点击菜单栏图标并选择「检查更新」，或在「设置 → 关于」点击同名按钮。出现「安装更新」时，点击即可下载适合当前芯片的 DMG。映译会核对校验值和应用签名，安装完成后自动重启。
+从菜单栏选择「检查更新」，或在「设置 → 关于」检查。发现新版后点击「更新并重启」，即可查看下载进度，也可以中途取消。映译会校验安装包和签名，等旧版本退出后原位安装。重新打开后，「关于」会显示已安装的版本号。
 
-更新前请保存正在编辑的图片，并结束截图或录屏。旧版界面如果仅显示「查看发布页」，可先下载新版 DMG，按上方步骤手动安装。 [版本记录](https://github.com/yauyy/inktray/releases)
+想在菜单里收到新版提醒，可以在「设置 → 关于」开启「自动检查更新」。开启后每天向 GitHub 查询一次版本，点击更新后才下载安装包。
+
+更新前请保存正在编辑的图片，并结束截图或录屏。如果旧版点击更新后仍显示原版本，可从发布页下载 arm64 DMG，退出映译后替换「应用程序」中的旧版一次。 [版本记录](https://github.com/yauyy/inktray/releases)
 
 ## 开发与发布
 
@@ -60,7 +57,7 @@ zsh scripts/check.sh
 
 应用输出到 `build/Inktray.app`。本地构建会复用固定签名身份，使截图权限可以跨构建继续使用。
 
-版本号和构建号由 `Resources/Info.plist` 提供。推送与版本号一致的 `vX.Y.Z` 标签后，GitHub Actions 会用独立的固定开发签名构建并验证两种 DMG，再上传到该标签的 GitHub Release。手动运行 **macOS DMG** 可以从运行记录的 Artifacts 下载包做验证。 [发布工作流](.github/workflows/release.yml)
+版本号和构建号由 `Resources/Info.plist` 提供。推送与版本号一致的 `vX.Y.Z` 标签后，GitHub Actions 会用独立的固定开发签名构建 Apple 芯片 DMG，验证架构和签名后将它上传到该标签的 GitHub Release。手动运行 **macOS DMG** 可以从运行记录的 Artifacts 下载包做验证。 [发布工作流](.github/workflows/release.yml)
 
 自动打包从仓库的 Actions Secrets 读取 `INKTRAY_CI_SIGNING_P12` 和 `INKTRAY_CI_SIGNING_PASSWORD`。
 

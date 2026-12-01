@@ -9,41 +9,52 @@ import InktrayCore
     }
 
     enum Installation: Equatable {
-        case idle, preparing, restarting, completed, failed(String)
-
-        var message: String? {
-            switch self {
-            case .idle: nil
-            case .preparing: "正在下载并校验安装包…"
-            case .restarting: "即将安装并重启映译…"
-            case .completed: "更新已安装。"
-            case .failed(let message): message
-            }
-        }
+        case idle, preparing(AppUpdatePreparationProgress), cancelling, restarting, completed, failed(String)
     }
 
     @Published private(set) var state = State.idle
     @Published private(set) var installation = Installation.idle
+    let monitor = AppUpdateMonitor()
     private let client = AppUpdateClient()
+    private var preparation: Task<Void, Never>?
     var installationBlocker: (() -> String?)?
     var restartToInstall: ((PreparedAppUpdate) throws -> Void)?
 
     var isWorking: Bool {
-        state == .checking || installation == .preparing || installation == .restarting
+        switch installation {
+        case .preparing, .cancelling, .restarting: true
+        default: state == .checking
+        }
     }
 
     func check() {
         guard !isWorking else { return }
+        monitor.manualCheckStarted()
         installation = .idle
         state = .checking
         let repository = Bundle.main.object(forInfoDictionaryKey: "InktrayUpdateRepository") as? String ?? ""
         Task {
             do {
-                state = .result(try await client.check(repository: repository, installedVersion: AppVersion.number))
+                let result = try await client.check(repository: repository, installedVersion: AppVersion.number)
+                monitor.recordManualResult(result)
+                state = .result(result)
             } catch {
                 state = .failed(error.localizedDescription)
             }
         }
+    }
+
+    func showFromMenu() {
+        guard !isWorking else { return }
+        if let available = monitor.available {
+            if state != .result(available) {
+                state = .result(available)
+                installation = .idle
+            }
+            return
+        }
+        if case .result(.available) = state, case .failed = installation { return }
+        check()
     }
 
     func install() {
@@ -53,11 +64,15 @@ import InktrayCore
             installation = .failed(reason)
             return
         }
-        installation = .preparing
-        Task {
+        installation = .preparing(.downloading(0))
+        preparation = Task {
+            defer { preparation = nil }
             do {
-                let update = try await AppUpdateInstaller.prepare(version: version, package: package, client: client)
+                let update = try await AppUpdateInstaller.prepare(version: version, package: package, client: client) { progress in
+                    await self.showProgress(progress)
+                }
                 do {
+                    try Task.checkCancellation()
                     installation = .restarting
                     try restartToInstall(update)
                 } catch {
@@ -65,9 +80,19 @@ import InktrayCore
                     throw error
                 }
             } catch {
-                installationFailed(error.localizedDescription)
+                installation = Task.isCancelled ? .idle : .failed(error.localizedDescription)
             }
         }
+    }
+
+    private func showProgress(_ progress: AppUpdatePreparationProgress) {
+        if !Task.isCancelled { installation = .preparing(progress) }
+    }
+
+    func cancelDownload() {
+        guard case .preparing(.downloading) = installation else { return }
+        installation = .cancelling
+        preparation?.cancel()
     }
 
     func installationFailed(_ message: String) { installation = .failed(message) }
@@ -87,60 +112,85 @@ struct AppUpdateSettings: View {
                     Text("版本 \(AppVersion.number)").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
-                Button {
-                    updates.check()
-                } label: {
-                    HStack(spacing: 6) {
-                        if updates.state == .checking { ProgressView().controlSize(.small) }
-                        Text(updates.state == .checking ? "正在检查…" : "检查更新")
-                    }
+                if !updates.isWorking {
+                    Button("检查更新", action: updates.check)
+                        .interactivePointer()
                 }
-                .interactivePointer()
-                .disabled(updates.isWorking)
             }
             .padding(.vertical, 16)
+            if updates.state != .idle || updates.installation != .idle {
+                Divider()
+                updateStatus
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 14)
+            }
+            Divider()
+            AppUpdateMonitoringToggle(monitor: updates.monitor)
+        }
+    }
 
+    @ViewBuilder private var updateStatus: some View {
+        switch updates.installation {
+        case .preparing(.downloading(let percent)):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("正在下载更新…")
+                    Text("\(percent)%").monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消", action: updates.cancelDownload).interactivePointer()
+                }
+                ProgressView(value: Double(percent), total: 100)
+                    .accessibilityLabel("更新下载进度")
+            }
+        case .cancelling: busy("正在取消下载…")
+        case .preparing(.verifying): busy("正在验证安装包和应用签名…")
+        case .restarting: busy("正在安装，即将重新打开映译…")
+        case .completed: Label("已更新至 \(AppVersion.number)", systemImage: "checkmark.circle")
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 10) {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .result(.available(_, let page, _)) = updates.state {
+                    HStack(spacing: 12) {
+                        Button("重试安装", action: updates.install).interactivePointer()
+                        Link("查看发布页", destination: page).interactivePointer()
+                    }
+                }
+            }
+        case .idle:
             switch updates.state {
-            case .idle, .checking:
-                if let message = updates.installation.message { status(message) }
-            case .result(.current):
-                status("当前已是最新版本。")
-            case .result(.noRelease):
-                status("更新源暂无正式发布。")
-            case .result(.available(let version, let page, let package)):
-                status("发现新版本 \(version)。", page: page, canInstall: package != nil)
+            case .idle: EmptyView()
+            case .checking: busy("正在检查更新…")
+            case .result(.current): Text("当前已是最新版本。").foregroundStyle(.secondary)
+            case .result(.noRelease): Text("暂无正式版本。").foregroundStyle(.secondary)
             case .failed(let message):
-                status(message)
+                Label(message, systemImage: "exclamationmark.circle")
+            case .result(.available(let version, let page, let package)):
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("发现新版本 \(version)").fontWeight(.medium)
+                        if package == nil {
+                            Text(AppUpdateClient.nativeArchitecture == "x86_64"
+                                 ? "新版仅提供 Apple 芯片安装包。"
+                                 : "暂无可验证的安装包，请查看发布页。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Link("查看发布页", destination: page).interactivePointer()
+                    }
+                    Spacer(minLength: 0)
+                    if package != nil {
+                        Button("更新并重启", action: updates.install)
+                            .buttonStyle(.borderedProminent).interactivePointer()
+                    }
+                }
             }
         }
     }
 
-    private func status(_ message: String, page: URL? = nil, canInstall: Bool = false) -> some View {
-        VStack(spacing: 0) {
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    Text(message)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    if let page { Link("查看发布页", destination: page).interactivePointer() }
-                    if canInstall {
-                        Button("安装更新") { updates.install() }
-                            .buttonStyle(.borderedProminent)
-                            .interactivePointer()
-                            .disabled(updates.isWorking)
-                    }
-                }
-                if page != nil, let progress = updates.installation.message {
-                    HStack(spacing: 6) {
-                        if updates.isWorking { ProgressView().controlSize(.small) }
-                        Text(progress).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .font(.system(size: 12))
-            .padding(.vertical, 14)
+    private func busy(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(message).foregroundStyle(.secondary)
         }
     }
 }

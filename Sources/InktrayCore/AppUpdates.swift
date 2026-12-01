@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 public struct AppUpdatePackage: Equatable, Sendable {
     public let downloadURL: URL
@@ -69,7 +70,8 @@ public struct AppUpdateClient {
         return .available(version: version, page: page, package: package)
     }
 
-    public func download(_ package: AppUpdatePackage, to destination: URL) async throws {
+    public func download(_ package: AppUpdatePackage, to destination: URL,
+                         progress: @Sendable (Int) async -> Void = { _ in }) async throws {
         guard destination.isFileURL else { throw CoreError.message("无法确定安装包的保存位置。") }
 
         var request = URLRequest(url: package.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
@@ -103,15 +105,22 @@ public struct AppUpdateClient {
             var chunk = Data()
             chunk.reserveCapacity(chunkSize)
             var remaining = package.byteCount
+            var lastPercent = 0
             var hasher = SHA256()
             for try await byte in bytes {
                 guard remaining > 0 else { throw CoreError.message("安装包大小与 GitHub 发布记录不符。") }
                 remaining -= 1
                 chunk.append(byte)
                 if chunk.count == chunkSize {
+                    try Task.checkCancellation()
                     try file.write(contentsOf: chunk)
                     hasher.update(data: chunk)
                     chunk.removeAll(keepingCapacity: true)
+                    let percent = Int((package.byteCount - remaining) * 100 / package.byteCount)
+                    if percent > lastPercent, percent < 100 {
+                        lastPercent = percent
+                        await progress(percent)
+                    }
                 }
             }
             guard remaining == 0 else { throw CoreError.message("安装包大小与 GitHub 发布记录不符。") }
@@ -122,6 +131,7 @@ public struct AppUpdateClient {
             try Task.checkCancellation()
             try file.close()
             try files.moveItem(at: temporary, to: destination)
+            await progress(100)
         } catch let error as CoreError {
             throw error
         } catch {
@@ -131,13 +141,17 @@ public struct AppUpdateClient {
         }
     }
 
-    private static var nativeArchitecture: String {
+    public static var nativeArchitecture: String {
         #if arch(arm64)
-        "arm64"
+        return "arm64"
         #elseif arch(x86_64)
-        "x86_64"
+        // A copy running under Rosetta can update to the native Apple Silicon build.
+        var translated: Int32 = 0
+        var size = MemoryLayout.size(ofValue: translated)
+        let result = sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0)
+        return result == 0 && translated == 1 ? "arm64" : "x86_64"
         #else
-        ""
+        return ""
         #endif
     }
 

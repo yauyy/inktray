@@ -49,7 +49,10 @@ struct PreferencesView: View {
                             Text(detail).font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
-                    InlineNotice(model: model)
+                    // The updater presents its own status, including failures after relaunch.
+                    if model.settingsSection != .about {
+                        InlineNotice(model: model)
+                    }
                     content
                 }
                 .frame(maxWidth: 680, alignment: .leading)

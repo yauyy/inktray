@@ -1,5 +1,6 @@
 import Foundation
 import InktrayCore
+import CryptoKit
 
 func runAppUpdateChecks() async throws {
     let configuration = URLSessionConfiguration.ephemeral
@@ -53,9 +54,26 @@ func runAppUpdateChecks() async throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let destination = directory.appendingPathComponent("valid.dmg")
-    try await updates.download(apple, to: destination)
+    let progress = UpdateProgressLog()
+    try await updates.download(apple, to: destination) { await progress.append($0) }
     let downloaded = try Data(contentsOf: destination)
     check(downloaded == Data("abc".utf8), "The validated installer is moved to its destination")
+    let percentages = await progress.values
+    check(percentages.last == 100, "A verified download reports completion")
+
+    let large = try await fixturePackage(updates, repository: "cancellation", architecture: "arm64")
+    let cancelled = Task {
+        try await updates.download(large, to: directory.appendingPathComponent("cancelled.dmg")) { percent in
+            if percent < 100 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+    }
+    do {
+        try await cancelled.value
+        check(false, "Cancellation stops a partially downloaded update")
+    } catch is CancellationError {
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        check(files == ["valid.dmg"], "Cancellation removes the partially downloaded update")
+    }
 
     for (repository, message) in [
         ("bad-digest", "安装包校验失败，请重新下载。"),
@@ -76,6 +94,12 @@ func runAppUpdateChecks() async throws {
 }
 
 private let fixtureDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+private let cancellationBody = Data(repeating: 42, count: 256 * 1024)
+
+private actor UpdateProgressLog {
+    private(set) var values: [Int] = []
+    func append(_ percent: Int) { values.append(percent) }
+}
 
 private func fixturePackage(_ updates: AppUpdateClient, repository: String, architecture: String) async throws -> AppUpdatePackage {
     let result = try await updates.check(repository: "fixture/\(repository)", installedVersion: "0.9.9", architecture: architecture)
@@ -98,7 +122,8 @@ private final class UpdateFixture: URLProtocol {
         }
         if url.host == "github.com" {
             let responseURL = url.path.hasPrefix("/fixture/untrusted-response/") ? URL(string: "https://example.invalid/file.dmg")! : url
-            respond(at: responseURL, status: 200, body: Data("abc".utf8))
+            let body = url.path.hasPrefix("/fixture/cancellation/") ? cancellationBody : Data("abc".utf8)
+            respond(at: responseURL, status: 200, body: body)
             return
         }
         guard url.host == "api.github.com" else {
@@ -149,6 +174,9 @@ private final class UpdateFixture: URLProtocol {
         }
         let apple = asset("arm64", "uploaded", 3, fixtureDigest)
         switch repository {
+        case "cancellation":
+            let digest = SHA256.hash(data: cancellationBody).map { String(format: "%02x", $0) }.joined()
+            return "[\(asset("arm64", "uploaded", cancellationBody.count, digest))]"
         case "packages": return "[\(apple),\(asset("x86_64", "uploaded", 3, fixtureDigest))]"
         case "duplicate": return "[\(apple),\(apple)]"
         case "malformed": return "{}"

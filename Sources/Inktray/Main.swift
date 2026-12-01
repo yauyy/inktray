@@ -280,6 +280,9 @@ enum AppVersion {
             self.applyAppearance(); self.pins.updateAppearance(self.model.settings.pinAppearance)
         }
         makeMenus(); applyAppearance()
+        let updateLaunch = CommandLine.arguments.contains(AppUpdateInstaller.updatedArgument)
+            || CommandLine.arguments.contains(AppUpdateInstaller.failedArgument)
+        model.updates.monitor.start(afterUpdate: updateLaunch)
         shortcuts.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
@@ -299,7 +302,7 @@ enum AppVersion {
             model.updates.installationCompleted()
             model.openSettings(.about)
         } else if CommandLine.arguments.contains(AppUpdateInstaller.failedArgument) {
-            model.updates.installationFailed("更新未能完成，映译已恢复原版。可重试或从发布页手动安装。")
+            model.updates.installationFailed(AppUpdateInstaller.failureMessage(in: CommandLine.arguments))
             model.openSettings(.about)
         } else if startsInBackground {
             ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
@@ -425,7 +428,7 @@ enum AppVersion {
     @objc func settings() { model.openSettings(model.mediaActive ? model.settingsSection : .general) }
     @objc private func checkForUpdates() {
         model.openSettings(.about)
-        model.updates.check()
+        model.updates.showFromMenu()
     }
     @objc func undoImage() { model.document?.undo() }
     @objc func redoImage() { model.document?.redo() }
@@ -468,7 +471,9 @@ enum AppVersion {
         let recording = model.recordingController
         let state = recording?.session.state
         for entry in menu.items {
-            if entry.action == #selector(pauseRecording) {
+            if entry.action == #selector(checkForUpdates) {
+                entry.title = model.updates.monitor.menuVersion.map { "发现新版本 " + $0 + "…" } ?? "检查更新"
+            } else if entry.action == #selector(pauseRecording) {
                 entry.title = state == .paused ? "继续录制" : "暂停录制"
                 entry.isEnabled = state == .recording || state == .paused
             } else if entry.action == #selector(stopRecording) {

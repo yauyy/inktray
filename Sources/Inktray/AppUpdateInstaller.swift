@@ -4,6 +4,11 @@ import Foundation
 import InktrayCore
 import Security
 
+enum AppUpdatePreparationProgress: Equatable, Sendable {
+    case downloading(Int)
+    case verifying
+}
+
 struct PreparedAppUpdate: Sendable {
     let id: UUID
     let installed: URL
@@ -37,7 +42,10 @@ enum AppUpdateInstaller {
     static let updatedArgument = "--app-update-completed"
     static let failedArgument = "--app-update-failed"
 
-    static func prepare(version: String, package: AppUpdatePackage, client: AppUpdateClient) async throws -> PreparedAppUpdate {
+    static func prepare(
+        version: String, package: AppUpdatePackage, client: AppUpdateClient,
+        progress: @escaping @Sendable (AppUpdatePreparationProgress) async -> Void
+    ) async throws -> PreparedAppUpdate {
         let installed = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let parent = installed.deletingLastPathComponent()
         let files = FileManager.default
@@ -56,9 +64,15 @@ enum AppUpdateInstaller {
 
         do {
             let diskImage = update.directory.appendingPathComponent("update.dmg")
-            try await client.download(package, to: diskImage)
+            try await client.download(package, to: diskImage) { percent in
+                await progress(.downloading(percent))
+            }
+            try Task.checkCancellation()
+            await progress(.verifying)
             try copyApp(from: diskImage, to: update.candidate)
+            try Task.checkCancellation()
             try validate(update)
+            try Task.checkCancellation()
             return update
         } catch {
             update.discard()
@@ -109,19 +123,19 @@ enum AppUpdateInstaller {
               let identifier = installed.bundleIdentifier, candidate.bundleIdentifier == identifier,
               let current = installed.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               current.compare(update.version, options: .numeric) == .orderedAscending,
-              candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == update.version,
-              let installedArchitectures = installed.executableArchitectures,
-              let candidateArchitectures = candidate.executableArchitectures, candidateArchitectures.count == 1,
-              candidateArchitectures.allSatisfy(installedArchitectures.contains) else {
-            throw CoreError.message("更新安装包的应用标识、版本或芯片架构不匹配。")
+              candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == update.version else {
+            throw CoreError.message("安装包的应用标识或版本与本次更新不匹配。请重新检查更新。")
+        }
+        let architectures = ["arm64": CPU_TYPE_ARM64, "x86_64": CPU_TYPE_X86_64]
+        guard let native = architectures[AppUpdateClient.nativeArchitecture],
+              candidate.executableArchitectures == [NSNumber(value: native)] else {
+            throw CoreError.message("安装包的芯片架构与这台 Mac 不匹配。请重新检查更新。")
         }
         if let minimum = candidate.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String,
            !supports(minimum) {
             throw CoreError.message("这个更新需要 macOS \(minimum) 或更新版本。")
         }
-        guard try certificate(for: update.installed) == certificate(for: update.candidate) else {
-            throw CoreError.message("新版与当前应用的签名身份不同。请从发布页手动安装。")
-        }
+        try validateSigning(installed: update.installed, candidate: update.candidate)
     }
 
     private static func supports(_ minimum: String) -> Bool {
@@ -135,18 +149,42 @@ enum AppUpdateInstaller {
         )
     }
 
-    private static func certificate(for bundle: URL) throws -> Data {
-        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+    private static func signedCode(at bundle: URL) throws -> (code: SecStaticCode, certificate: Data) {
         var code: SecStaticCode?
         var information: CFDictionary?
         guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
-              SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
               SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
               let certificates = (information as? [String: Any])?[kSecCodeInfoCertificates as String] as? [SecCertificate],
               let leaf = certificates.first else {
             throw CoreError.message("无法验证应用的开发者签名。可从发布页手动安装。")
         }
-        return SecCertificateCopyData(leaf) as Data
+        return (code, SecCertificateCopyData(leaf) as Data)
+    }
+
+    private static func validateSigning(installed: URL, candidate: URL) throws {
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        let current = try signedCode(at: installed)
+        let replacement = try signedCode(at: candidate)
+        var requirement: SecRequirement?
+        guard SecStaticCodeCheckValidity(current.code, flags, nil) == errSecSuccess,
+              SecCodeCopyDesignatedRequirement(current.code, [], &requirement) == errSecSuccess, let requirement else {
+            throw CoreError.message("当前映译的签名校验失败。请从发布页重新安装。")
+        }
+        guard current.certificate == replacement.certificate else {
+            throw CoreError.message("当前映译和发布版使用不同的签名。请从发布页安装正式版后再使用在线更新。")
+        }
+        // macOS can use the installed app's designated requirement to recognize existing permissions.
+        guard SecStaticCodeCheckValidity(replacement.code, flags, requirement) == errSecSuccess else {
+            throw CoreError.message("新版安装包未通过当前映译的签名校验。请重新下载安装包。")
+        }
+    }
+
+    static func failureMessage(in arguments: [String]) -> String {
+        guard let index = arguments.firstIndex(of: failedArgument), index + 1 < arguments.count,
+              !arguments[index + 1].hasPrefix("--") else {
+            return "更新未能完成，映译已保留原版。请重新检查更新。"
+        }
+        return arguments[index + 1]
     }
 
     @MainActor static func complete(arguments: [String]) async -> Int32 {
@@ -157,46 +195,106 @@ enum AppUpdateInstaller {
         var details = stat()
         guard lstat(update.directory.path, &details) == 0,
               details.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
-              details.st_uid == geteuid(), details.st_mode & 0o077 == 0 else { return 1 }
+              details.st_uid == geteuid(), details.st_mode & 0o077 == 0 else {
+            if alreadyUpdated(update) { return 0 }
+            await reportFailure("已保留原版。暂存的安装包无法读取，请重新下载更新。", at: update.installed, bundleID: bundleID)
+            return 1
+        }
+
+        // A transaction can be claimed only once, even if it is retained after a failed rollback.
+        let claim = open(update.directory.appendingPathComponent("installing").path,
+                         O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard claim >= 0 else {
+            if errno == EEXIST { return 0 }
+            await reportFailure("已保留原版。无法写入更新暂存目录，请检查磁盘空间。", at: update.installed, bundleID: bundleID)
+            return 1
+        }
+        close(claim)
+
+        // The lock stays at a stable path while the two app bundles exchange names.
+        let lock = update.installed.deletingLastPathComponent()
+            .appendingPathComponent(".\(update.installed.lastPathComponent).update-lock")
+        let fd = open(lock.path, O_RDONLY | O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            let alreadyInstalling = errno == EWOULDBLOCK
+            update.discard()
+            if alreadyInstalling { return 0 }
+            await reportFailure("已保留原版。无法锁定安装位置，请检查该目录的写入权限。", at: update.installed, bundleID: bundleID)
+            return 1
+        }
+        defer { close(fd) }
+        if alreadyUpdated(update) {
+            update.discard()
+            return 0
+        }
 
         var swapped = false
         do {
-            try requireStopped(update.installed, bundleID: bundleID)
+            // EOF can precede Launch Services publishing the old process's termination.
+            try await waitForExit(at: update.installed, bundleID: bundleID)
             try validate(update)
             try swap(update)
             swapped = true
-            try await launch(update.installed, argument: updatedArgument)
+            try await launch(update.installed, arguments: [updatedArgument])
             update.discard()
             return 0
         } catch LaunchFailure.stillRunning {
             showFailure("映译未能重启。原应用保存在 \(update.candidate.path)。")
             return 1
         } catch {
+            let reason = error.localizedDescription
             if swapped {
                 do {
-                    try requireStopped(update.installed, bundleID: bundleID)
+                    try await waitForExit(at: update.installed, bundleID: bundleID)
                     try swap(update)
                 } catch {
-                    showFailure("映译未能重启。原应用保存在 \(update.candidate.path)。")
+                    showFailure("\(reason) 原应用保存在 \(update.candidate.path)。")
                     return 1
                 }
             }
             update.discard()
-            do {
-                try await launch(update.installed, argument: failedArgument, forceNew: false)
-            } catch {
-                showFailure("映译未能自动重启。请从「应用程序」打开映译。")
-            }
+            let result = swapped ? "已恢复原版。" : "已保留原版。"
+            await reportFailure(result + reason, at: update.installed, bundleID: bundleID)
             return 1
         }
     }
 
-    private static func requireStopped(_ installed: URL, bundleID: String) throws {
-        let anotherInstance = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {
+    private static func alreadyUpdated(_ update: PreparedAppUpdate) -> Bool {
+        // Read from disk. Bundle.main may still cache the version that started this helper.
+        let info = update.installed.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: info),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = plist["CFBundleShortVersionString"] as? String else { return false }
+        return version.compare(update.version, options: .numeric) != .orderedAscending
+    }
+
+    @MainActor private static func reportFailure(_ message: String, at installed: URL, bundleID: String) async {
+        if isRunning(at: installed, bundleID: bundleID) {
+            showFailure(message)
+            return
+        }
+        do {
+            try await launch(installed, arguments: [failedArgument, message])
+        } catch {
+            showFailure("\(message) 请重新打开 \(installed.path)。")
+        }
+    }
+
+    private static func isRunning(at installed: URL, bundleID: String) -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {
             !$0.isTerminated && $0.processIdentifier != getpid()
                 && $0.bundleURL?.resolvingSymlinksInPath().path == installed.path
         }
-        guard !anotherInstance else { throw CoreError.message("映译的另一个进程仍在运行。") }
+    }
+
+    @MainActor private static func waitForExit(at installed: URL, bundleID: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while isRunning(at: installed, bundleID: bundleID) {
+            guard ContinuousClock.now < deadline else {
+                throw CoreError.message("此位置的映译仍在运行。请先退出其他映译进程，再重新安装更新。")
+            }
+            try await Task.sleep(for: .milliseconds(150))
+        }
     }
 
     private static func swap(_ update: PreparedAppUpdate) throws {
@@ -216,18 +314,25 @@ enum AppUpdateInstaller {
 
     private enum LaunchFailure: Error { case stillRunning }
 
-    @MainActor private static func launch(_ url: URL, argument: String, forceNew: Bool = true) async throws {
+    @MainActor private static func launch(_ url: URL, arguments: [String]) async throws {
         let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = forceNew
-        config.arguments = [argument]
-        let opened = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        config.createsNewApplicationInstance = true
+        config.arguments = arguments
+        let opened: NSRunningApplication
+        do {
+            opened = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        } catch {
+            throw CoreError.message("macOS 未能启动映译（\((error as NSError).code)）。")
+        }
+        guard opened.processIdentifier != getpid(), opened.bundleURL?.resolvingSymlinksInPath().path == url.path else {
+            throw CoreError.message("macOS 未能在原安装位置启动映译。")
+        }
         let deadline = ContinuousClock.now + .seconds(20)
         while !opened.isFinishedLaunching && !opened.isTerminated && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(150))
         }
-        guard opened.isFinishedLaunching, !opened.isTerminated, opened.processIdentifier != getpid(),
-              opened.bundleURL?.resolvingSymlinksInPath().path == url.path else {
-            if forceNew, !opened.isTerminated, opened.processIdentifier != getpid() {
+        guard opened.isFinishedLaunching, !opened.isTerminated else {
+            if !opened.isTerminated {
                 _ = opened.forceTerminate()
                 let deadline = ContinuousClock.now + .seconds(3)
                 while !opened.isTerminated && ContinuousClock.now < deadline {
