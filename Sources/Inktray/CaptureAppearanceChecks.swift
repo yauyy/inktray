@@ -206,7 +206,7 @@ import UniformTypeIdentifiers
 
         let ordinary = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 180),
                                 styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        ordinary.isReleasedWhenClosed = false; ordinary.title = "映译 · 窗口边框诊断"
+        ordinary.isReleasedWhenClosed = false; ordinary.title = "InkTray · 窗口边框诊断"
         ordinary.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         ordinary.hasShadow = true; ordinary.isOpaque = true
         ordinary.appearance = NSAppearance(named: .aqua)
@@ -222,7 +222,7 @@ import UniformTypeIdentifiers
         guard available.contains(backdropFrame) else { throw failure("边框诊断范围超出当前显示器。") }
 
         let backdrop = NSWindow(contentRect: backdropFrame, styleMask: .borderless, backing: .buffered, defer: false)
-        backdrop.isReleasedWhenClosed = false; backdrop.title = "映译 · 边框诊断平色背景"
+        backdrop.isReleasedWhenClosed = false; backdrop.title = "InkTray · 边框诊断平色背景"
         backdrop.level = .floating; backdrop.hasShadow = false; backdrop.isOpaque = true
         backdrop.backgroundColor = NSColor(srgbRed: 0.92, green: 0.92, blue: 0.92, alpha: 1)
         backdrop.contentView = AppearanceFixtureView(frame: CGRect(origin: .zero, size: backdropFrame.size), color: backdrop.backgroundColor)
@@ -420,7 +420,7 @@ private struct AppearanceSourceDescriptor: Codable {
         self.directory = directory
         ordinary = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 180),
                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        ordinary.isReleasedWhenClosed = false; ordinary.title = "映译 · 跨进程边框诊断"
+        ordinary.isReleasedWhenClosed = false; ordinary.title = "InkTray · 跨进程边框诊断"
         ordinary.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         ordinary.hasShadow = true; ordinary.isOpaque = true
         ordinary.appearance = NSAppearance(named: .aqua); ordinary.backgroundColor = .white
@@ -433,7 +433,7 @@ private struct AppearanceSourceDescriptor: Codable {
         let roi = frame.insetBy(dx: -64, dy: -64), backdropFrame = roi.insetBy(dx: -18, dy: -18)
         guard available.contains(backdropFrame), let content = ordinary.contentView else { throw Self.failure("辅助进程诊断窗口超出显示器或缺少内容。") }
         backdrop = NSWindow(contentRect: backdropFrame, styleMask: .borderless, backing: .buffered, defer: false)
-        backdrop.isReleasedWhenClosed = false; backdrop.title = "映译 · 跨进程诊断平色背景"
+        backdrop.isReleasedWhenClosed = false; backdrop.title = "InkTray · 跨进程诊断平色背景"
         backdrop.level = .floating; backdrop.hasShadow = false; backdrop.isOpaque = true
         backdrop.backgroundColor = NSColor(srgbRed: 0.92, green: 0.92, blue: 0.92, alpha: 1)
         backdrop.contentView = AppearanceFixtureView(frame: CGRect(origin: .zero, size: backdropFrame.size), color: backdrop.backgroundColor)

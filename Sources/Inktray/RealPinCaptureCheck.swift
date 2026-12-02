@@ -8,13 +8,13 @@ import ScreenCaptureKit
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { throw failure("No display is available") }
         let previousKey = NSApp.keyWindow
         let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        tray.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Inktray capture check")
+        tray.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "InkTray capture check")
         let store = PinnedImageStore()
         let ordinary = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         ordinary.isReleasedWhenClosed = false
         ordinary.hasShadow = false
         ordinary.level = .floating
-        ordinary.title = "Inktray real capture check · ordinary window"
+        ordinary.title = "InkTray real capture check · ordinary window"
         defer {
             ordinary.close()
             store.closeAll()
@@ -58,7 +58,7 @@ import ScreenCaptureKit
             $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
         }.map(\.windowID))
 
-        // Ordinary Inktray windows stay in the composition: the magenta window
+        // Ordinary InkTray windows stay in the composition: the magenta window
         // covers the cyan fixture until it is explicitly hidden below.
         let first = try await ScreenCaptureService.capture(screen)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

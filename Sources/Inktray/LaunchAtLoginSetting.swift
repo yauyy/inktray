@@ -34,7 +34,7 @@ struct LaunchAtLoginSetting: View {
 
     var detail: String {
         if let failure { return failure }
-        if status == .requiresApproval { return "请在 macOS 登录项中允许映译启动" }
+        if status == .requiresApproval { return "请在 macOS 登录项中允许 InkTray 启动" }
         return "登录 Mac 后自动启动并驻留菜单栏"
     }
 

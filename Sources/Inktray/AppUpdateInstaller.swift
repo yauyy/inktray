@@ -52,14 +52,14 @@ enum AppUpdateInstaller {
         guard installed.pathExtension == "app",
               files.isWritableFile(atPath: parent.path),
               try installed.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly != true else {
-            throw CoreError.message("请将映译放到「应用程序」或其他可写入的位置，再安装更新。")
+            throw CoreError.message("请将 InkTray 放到「应用程序」或其他可写入的位置，再安装更新。")
         }
         let update = PreparedAppUpdate(id: UUID(), installed: installed, version: version)
         do {
             try files.createDirectory(at: update.directory, withIntermediateDirectories: false,
                                       attributes: [.posixPermissions: 0o700])
         } catch {
-            throw CoreError.message("无法在映译所在位置准备更新。可从发布页手动安装。")
+            throw CoreError.message("无法在 InkTray 所在位置准备更新。可从发布页手动安装。")
         }
 
         do {
@@ -89,7 +89,7 @@ enum AppUpdateInstaller {
         defer { if mounted { try? detach(mount) } }
         let source = mount.appendingPathComponent("Inktray.app", isDirectory: true)
         try requireDirectory(source)
-        try runTool("/usr/bin/ditto", [source.path, candidate.path], error: "无法复制更新安装包中的映译。")
+        try runTool("/usr/bin/ditto", [source.path, candidate.path], error: "无法复制更新安装包中的 InkTray。")
         try detach(mount)
         mounted = false
     }
@@ -168,21 +168,21 @@ enum AppUpdateInstaller {
         var requirement: SecRequirement?
         guard SecStaticCodeCheckValidity(current.code, flags, nil) == errSecSuccess,
               SecCodeCopyDesignatedRequirement(current.code, [], &requirement) == errSecSuccess, let requirement else {
-            throw CoreError.message("当前映译的签名校验失败。请从发布页重新安装。")
+            throw CoreError.message("当前 InkTray 的签名校验失败。请从发布页重新安装。")
         }
         guard current.certificate == replacement.certificate else {
-            throw CoreError.message("当前映译和发布版使用不同的签名。请从发布页安装正式版后再使用在线更新。")
+            throw CoreError.message("当前 InkTray 和发布版使用不同的签名。请从发布页安装正式版后再使用在线更新。")
         }
         // macOS can use the installed app's designated requirement to recognize existing permissions.
         guard SecStaticCodeCheckValidity(replacement.code, flags, requirement) == errSecSuccess else {
-            throw CoreError.message("新版安装包未通过当前映译的签名校验。请重新下载安装包。")
+            throw CoreError.message("新版安装包未通过当前 InkTray 的签名校验。请重新下载安装包。")
         }
     }
 
     static func failureMessage(in arguments: [String]) -> String {
         guard let index = arguments.firstIndex(of: failedArgument), index + 1 < arguments.count,
               !arguments[index + 1].hasPrefix("--") else {
-            return "更新未能完成，映译已保留原版。请重新检查更新。"
+            return "更新未能完成，InkTray 已保留原版。请重新检查更新。"
         }
         return arguments[index + 1]
     }
@@ -239,7 +239,7 @@ enum AppUpdateInstaller {
             update.discard()
             return 0
         } catch LaunchFailure.stillRunning {
-            showFailure("映译未能重启。原应用保存在 \(update.candidate.path)。")
+            showFailure("InkTray 未能重启。原应用保存在 \(update.candidate.path)。")
             return 1
         } catch {
             let reason = error.localizedDescription
@@ -291,7 +291,7 @@ enum AppUpdateInstaller {
         let deadline = ContinuousClock.now + .seconds(8)
         while isRunning(at: installed, bundleID: bundleID) {
             guard ContinuousClock.now < deadline else {
-                throw CoreError.message("此位置的映译仍在运行。请先退出其他映译进程，再重新安装更新。")
+                throw CoreError.message("此位置的 InkTray 仍在运行。请先退出其他 InkTray 进程，再重新安装更新。")
             }
             try await Task.sleep(for: .milliseconds(150))
         }
@@ -322,10 +322,10 @@ enum AppUpdateInstaller {
         do {
             opened = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         } catch {
-            throw CoreError.message("macOS 未能启动映译（\((error as NSError).code)）。")
+            throw CoreError.message("macOS 未能启动 InkTray（\((error as NSError).code)）。")
         }
         guard opened.processIdentifier != getpid(), opened.bundleURL?.resolvingSymlinksInPath().path == url.path else {
-            throw CoreError.message("macOS 未能在原安装位置启动映译。")
+            throw CoreError.message("macOS 未能在原安装位置启动 InkTray。")
         }
         let deadline = ContinuousClock.now + .seconds(20)
         while !opened.isFinishedLaunching && !opened.isTerminated && ContinuousClock.now < deadline {

@@ -1,4 +1,4 @@
-/* Minimal Inktray concepts: one flat color, two crop corners, fewer elements. */
+/* Minimal InkTray concepts: one flat color, two crop corners, fewer elements. */
 (() => {
   'use strict';
   const FONT='-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
@@ -37,7 +37,7 @@
   function board(masters,color,dark=false){
     const canvas=document.createElement('canvas');canvas.width=1740;canvas.height=900;const c=canvas.getContext('2d');
     c.fillStyle=dark?'#1E2430':'#F5F6F8';c.fillRect(0,0,1740,900);
-    c.fillStyle=dark?'#F1F5FA':'#273140';c.font=`600 40px ${FONT}`;c.fillText('映译 Inktray · 更简约的三种表达',58,82);
+    c.fillStyle=dark?'#F1F5FA':'#273140';c.font=`600 40px ${FONT}`;c.fillText('InkTray · 更简约的三种表达',58,82);
     c.fillStyle=dark?'#9DA8B8':'#7F8998';c.font=`24px ${FONT}`;c.fillText('减少图层与装饰，保留取景和文字',58,132);
     masters.forEach(({spec,canvas:icon},i)=>{
       const x=42+i*566,y=184;c.fillStyle=dark?'#2A3241':'#FFFFFF';rr(c,x,y,524,612,27);c.fill();

@@ -29,7 +29,7 @@ struct ApplicationQuitPolicy {
         guard application.isFileURL, application.pathExtension.lowercased() == "app",
               try application.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw NSError(domain: "Inktray.ApplicationRelaunch", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "无法定位当前映译应用。"])
+                          userInfo: [NSLocalizedDescriptionKey: "无法定位当前 InkTray 应用。"])
         }
 
         let helper = Process()
@@ -83,7 +83,7 @@ struct ApplicationQuitPolicy {
     }
 }
 
-/// AppKit can activate Inktray for a dialog on a nonactivating media panel.
+/// AppKit can activate InkTray for a dialog on a nonactivating media panel.
 /// Return focus before closing the panel so another workspace window is not raised.
 @MainActor struct DialogFocus {
     private let previous = NSWorkspace.shared.frontmostApplication

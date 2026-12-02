@@ -111,7 +111,7 @@ struct RecordingFailure: LocalizedError {
                 let status = AVCaptureDevice.authorizationStatus(for: .audio)
                 var authorized = status == .authorized
                 if status == .notDetermined { authorized = await AVCaptureDevice.requestAccess(for: .audio) }
-                guard authorized else { throw RecordingFailure("未获得麦克风权限。请在系统设置允许映译使用麦克风，或关闭该音源。") }
+                guard authorized else { throw RecordingFailure("未获得麦克风权限。请在系统设置允许 InkTray 使用麦克风，或关闭该音源。") }
             }
             try requireCurrent(token)
             observeSources(region: region, microphoneID: options.microphone ? AVCaptureDevice.default(for: .audio)?.uniqueID : nil, token: token)

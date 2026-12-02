@@ -111,7 +111,7 @@ jobs:
 
           ### 下载与安装
 
-          适用于运行 macOS 15 或更新版本的 Apple 芯片 Mac。下载 arm64 DMG，将「映译」拖到「应用程序」，再从那里打开。
+          适用于运行 macOS 15 或更新版本的 Apple 芯片 Mac。下载 arm64 DMG，将「InkTray」拖到「应用程序」，再从那里打开。
 
           ### SHA-256
           EOF
@@ -120,5 +120,5 @@ jobs:
           printf '```\n' >> "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" \
             "$apple#Apple 芯片 (arm64) · DMG" \
-            --title "映译 $version · 开发签名版" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --title "InkTray $version · 开发签名版" --notes-file "$RUNNER_TEMP/release-notes.md" \
             --verify-tag

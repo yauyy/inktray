@@ -101,7 +101,7 @@ struct AppUpdateMonitoringToggle: View {
     @ObservedObject var monitor: AppUpdateMonitor
 
     var body: some View {
-        SettingRow(title: "自动检查更新", detail: "每天检查一次 GitHub 发布。有新版时在映译菜单中提醒，点击更新后才下载。") {
+        SettingRow(title: "自动检查更新", detail: "每天检查一次 GitHub 发布。有新版时在 InkTray 菜单中提醒，点击更新后才下载。") {
             Toggle("自动检查更新", isOn: $monitor.automaticChecks).labelsHidden().toggleStyle(.switch).interactivePointer()
         }
     }

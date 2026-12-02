@@ -6,7 +6,7 @@ import ImageIO
 @MainActor enum PinChecks {
     static func run(directory: URL) throws -> [String: Any] {
         let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        tray.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Inktray check")
+        tray.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "InkTray check")
         defer { NSStatusBar.system.removeStatusItem(tray) }
         try require(ScreenCaptureService.captureWindowID(for: -1) == nil &&
                     ScreenCaptureService.captureWindowID(for: 0) == nil &&

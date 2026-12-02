@@ -138,7 +138,7 @@ struct ScrollCaptureToolbar: View {
     private var autoScrollPermissionPopover: some View {
         VStack(alignment: .leading, spacing: 11) {
             Text("自动滚动需要辅助功能权限").font(.system(size: 12, weight: .semibold))
-            Text("授权后，映译可在按 A 或点击自动滚动时向目标窗口发送平滑滚轮事件；你也可以随时直接手动滚动。")
+            Text("授权后，InkTray 可在按 A 或点击自动滚动时向目标窗口发送平滑滚轮事件；你也可以随时直接手动滚动。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button("打开系统设置…") {

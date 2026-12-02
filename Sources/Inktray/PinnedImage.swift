@@ -261,7 +261,7 @@ import UniformTypeIdentifiers
         isExporting = true
         let save = NSSavePanel()
         save.allowedContentTypes = [.png, .jpeg]
-        save.nameFieldStringValue = "映译贴图-\(Int(Date().timeIntervalSince1970)).png"
+        save.nameFieldStringValue = "InkTray 贴图-\(Int(Date().timeIntervalSince1970)).png"
         save.canCreateDirectories = true
         savePanel = save
         let focus = DialogFocus()

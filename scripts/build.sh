@@ -33,8 +33,8 @@ staged_plist="$staged_bundle/Contents/Info.plist"
 cp "$project_dir/Resources/Info.plist" "$staged_plist"
 if [[ "$mode" == development ]]; then
   /usr/bin/plutil -replace CFBundleIdentifier -string app.inktray.desktop.development "$staged_plist"
-  /usr/bin/plutil -replace CFBundleDisplayName -string '映译开发版' "$staged_plist"
-  /usr/bin/plutil -replace CFBundleName -string 'Inktray Development' "$staged_plist"
+  /usr/bin/plutil -replace CFBundleDisplayName -string 'InkTray Development' "$staged_plist"
+  /usr/bin/plutil -replace CFBundleName -string 'InkTray Development' "$staged_plist"
 fi
 cp "$project_dir/Resources/AppIcon.icns" "$staged_bundle/Contents/Resources/AppIcon.icns"
 cp -R "$project_dir/Resources/Pronunciation" "$staged_bundle/Contents/Resources/Pronunciation"

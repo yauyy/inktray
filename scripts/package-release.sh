@@ -44,7 +44,7 @@ ln -s /Applications "$stage/Applications"
 
 dmg_name="Inktray-$version-macOS-$arch.dmg"
 dmg="$work_dir/$dmg_name"
-hdiutil create -volname "映译 $version" -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg"
+hdiutil create -volname "InkTray $version" -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg"
 hdiutil verify "$dmg"
 hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount_dir"
 attached=true

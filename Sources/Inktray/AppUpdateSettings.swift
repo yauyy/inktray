@@ -108,7 +108,7 @@ struct AppUpdateSettings: View {
                 Image(nsImage: NSImage(named: NSImage.applicationIconName) ?? NSImage())
                     .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("映译 Inktray").font(.system(size: 20, weight: .semibold))
+                    Text("InkTray").font(.system(size: 20, weight: .semibold))
                     Text("版本 \(AppVersion.number)").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
@@ -144,7 +144,7 @@ struct AppUpdateSettings: View {
             }
         case .cancelling: busy("正在取消下载…")
         case .preparing(.verifying): busy("正在验证安装包和应用签名…")
-        case .restarting: busy("正在安装，即将重新打开映译…")
+        case .restarting: busy("正在安装，即将重新打开 InkTray…")
         case .completed: Label("已更新至 \(AppVersion.number)", systemImage: "checkmark.circle")
         case .failed(let message):
             VStack(alignment: .leading, spacing: 10) {

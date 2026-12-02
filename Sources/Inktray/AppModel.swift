@@ -400,7 +400,7 @@ enum ScreenshotOCRDestination {
         guard let document = snapshot ?? document else { return }
         document.commitPendingText?()
         guard let image = document.flattened() else { return }
-        let panel = NSSavePanel(); panel.allowedContentTypes = [.png, .jpeg]; panel.nameFieldStringValue = "映译-\(Int(Date().timeIntervalSince1970)).\(settings.imageFormat)"; panel.canCreateDirectories = true
+        let panel = NSSavePanel(); panel.allowedContentTypes = [.png, .jpeg]; panel.nameFieldStringValue = "InkTray-\(Int(Date().timeIntervalSince1970)).\(settings.imageFormat)"; panel.canCreateDirectories = true
         let focus = DialogFocus()
         let response = panel.runModal()
         focus.restore()

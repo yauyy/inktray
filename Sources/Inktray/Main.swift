@@ -6,7 +6,7 @@ import ServiceManagement
 
 enum AppVersion {
     static var number: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1" }
-    static var displayName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "映译" }
+    static var displayName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "InkTray" }
     static var isDevelopment: Bool { Bundle.main.bundleIdentifier == "app.inktray.desktop.development" }
 }
 
@@ -217,13 +217,13 @@ enum AppVersion {
             arguments: CommandLine.arguments, event: launchEvent,
             loginItemEnabled: launchEvent == nil && SMAppService.mainApp.status == .enabled
         )
-        translationWindow = makeWindow(title:"映译",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420),type:TranslationWindow.self)
+        translationWindow = makeWindow(title:"InkTray",size:CGSize(width:740,height:465),minimum:CGSize(width:620,height:420),type:TranslationWindow.self)
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
-        preferencesWindow = makeWindow(title:"映译设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
+        preferencesWindow = makeWindow(title:"InkTray 设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
         preferencesWindow.titlebarAppearsTransparent = false
         preferencesWindow.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
-        editorWindow = makeWindow(title:"映译 · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
+        editorWindow = makeWindow(title:"InkTray · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
         editorWindow.acceptsMouseMovedEvents = true
         editorObservation = model.$document.sink { [weak self] document in
             guard let self, let document else { return }; editorWindow.contentView = NSHostingView(rootView:EditorView(model:model,document:document).tint(AppStyle.accent))
@@ -277,7 +277,7 @@ enum AppVersion {
         model.onPinChanged = { [weak self] flag in self?.translationWindow.level = flag ? .floating : .normal }
         model.updates.installationBlocker = { [weak self] in self?.updateBlocker() }
         model.updates.restartToInstall = { [weak self] update in
-            guard let self else { throw CoreError.message("映译无法准备重启，请重试。") }
+            guard let self else { throw CoreError.message("InkTray 无法准备重启，请重试。") }
             self.pendingUpdate = update
             NSApp.terminate(nil)
         }
@@ -378,7 +378,7 @@ enum AppVersion {
             do {
                 try ApplicationRelaunch.scheduleAfterExit(bundleURL: Bundle.main.bundleURL)
             } catch {
-                model.error = "未能自动重启。请从录屏权限助手显示的位置重新打开映译。"
+                model.error = "未能自动重启。请从录屏权限助手显示的位置重新打开 InkTray。"
                 return .terminateCancel
             }
         }
@@ -446,7 +446,7 @@ enum AppVersion {
     @objc func redoImage() { model.document?.redo() }
     private func makeMenus() {
         let main = NSMenu(), appMenu = NSMenu(), appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
-        appMenu.addItem(item("关于映译",action:#selector(about),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出映译",action:#selector(quitApplication),key:"q"))
+        appMenu.addItem(item("关于 InkTray",action:#selector(about),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出 InkTray",action:#selector(quitApplication),key:"q"))
         let file = NSMenu(title:"文件"), fileItem = NSMenuItem(title:"文件",action:nil,keyEquivalent:""); fileItem.submenu = file; main.addItem(fileItem)
         file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片…",action:#selector(openImage),key:"o")); file.addItem(item("保存图片…",action:#selector(saveImage),key:"s"))
         file.insertItem(item("长截图…", action:#selector(scrollCapture), key:""), at:3)

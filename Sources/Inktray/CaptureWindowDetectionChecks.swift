@@ -208,7 +208,7 @@ import InktrayCore
             throw failure("Pins were not found at their real geometry")
         }
         try require(frontIndex < backIndex, "Window list is not ordered front to back")
-        try require(index(of: ordinary.frame) != nil, "A visible Inktray application window was missing from selection")
+        try require(index(of: ordinary.frame) != nil, "A visible InkTray application window was missing from selection")
         try require(index(of: overlay.frame) == nil, "The capture input surface was offered for window selection")
         let rects = list.map(\.bounds)
         let overlap = expected(back.panel.frame).intersection(expected(frontPin.panel.frame))
@@ -228,7 +228,7 @@ import InktrayCore
             "captureOverlayNotSelectable": "passed",
             "overlapHitTest": "passed",
             "viewConversionMatchesAppKit": "passed",
-            "method": "real CGWindowListCopyWindowInfo with Inktray pins; geometry only, no screen pixels saved"
+            "method": "real CGWindowListCopyWindowInfo with InkTray pins; geometry only, no screen pixels saved"
         ]
     }
 

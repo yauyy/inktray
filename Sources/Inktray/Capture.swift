@@ -59,7 +59,7 @@ enum CaptureAction { case edit, copy, ocr, translate, save, pin, scrollCapture, 
 struct CaptureWindowInfo: Sendable { let bounds: CGRect; let owner: String }
 
 enum CaptureWindowList {
-    /// Normal application windows front to back, plus Inktray's visible windows
+    /// Normal application windows front to back, plus InkTray's visible windows
     /// and pins. Only geometry and the owner name are read; window titles are
     /// never requested, and capture overlays are never offered for selection.
     static func onScreen(ownPID: pid_t, keeping ownWindows: Set<CGWindowID>) -> [CaptureWindowInfo] {

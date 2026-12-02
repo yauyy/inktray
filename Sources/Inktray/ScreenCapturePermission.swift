@@ -35,7 +35,7 @@ import Security
 
     static var accessFailureMessage: String {
         if AppVersion.isDevelopment {
-            return "请在「录屏与系统录音」中允许「映译开发版」，然后重启开发版。"
+            return "请在「录屏与系统录音」中允许「InkTray Development」，然后重启开发版。"
         }
         return "当前版本无法读取屏幕。请在「录屏与系统录音」里核对录屏权限，并按助手提示重启当前版本。"
     }

@@ -81,15 +81,15 @@ import AppKit
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let lead = conflictingCopy == nil ? "将下方的应用拖到「录屏与系统录音」列表并开启权限。" : "检测到另一份同名映译，签名与当前版本不同。"
+        let lead = conflictingCopy == nil ? "将下方的应用拖到「录屏与系统录音」列表并开启权限。" : "检测到另一份同名 InkTray，签名与当前版本不同。"
         let instructions = NSTextField(wrappingLabelWithString: lead)
         instructions.font = .systemFont(ofSize: NSFont.systemFontSize)
         instructions.preferredMaxLayoutWidth = contentWidth
         instructions.toolTip = conflictingCopy?.path
 
         let repairText = AppVersion.isDevelopment
-            ? "开启「映译开发版」的权限后，点击下方按钮重启开发版。"
-            : "如果列表里的 Inktray 已开启且截图仍失败，请移除那条旧记录，再拖入下方应用、开启权限并重启。"
+            ? "开启「InkTray Development」的权限后，点击下方按钮重启开发版。"
+            : "如果列表里的 InkTray 已开启且截图仍失败，请移除那条旧记录，再拖入下方应用、开启权限并重启。"
         let repair = NSTextField(wrappingLabelWithString: repairText)
         repair.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         repair.textColor = .secondaryLabelColor
@@ -163,7 +163,7 @@ import AppKit
         contentViewMargins = NSSize(width: 10, height: 0)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
-        setAccessibilityLabel("拖拽映译应用")
+        setAccessibilityLabel("拖拽 InkTray 应用")
         setAccessibilityHelp("将应用拖到系统设置的录屏与系统录音列表。")
 
         let image = NSImageView(image: icon)

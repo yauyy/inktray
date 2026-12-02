@@ -19,7 +19,7 @@ import Vision
         let view = MediaLiveFixtureView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         let window = NSWindow(contentRect: CGRect(x: screen.visibleFrame.midX - 160, y: screen.visibleFrame.midY - 90, width: 320, height: 180),
                               styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
-        window.title = "映译 · 本机媒体检查"; window.isReleasedWhenClosed = false
+        window.title = "InkTray · 本机媒体检查"; window.isReleasedWhenClosed = false
         window.level = .floating; window.hasShadow = false; window.contentView = view
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.makeKeyAndOrderFront(nil)
@@ -177,7 +177,7 @@ import Vision
         let winFrame = CGRect(x: floor(screen.visibleFrame.midX - 210), y: floor(screen.visibleFrame.midY - 190),
                               width: 420, height: 380)
         let window = NSWindow(contentRect: winFrame, styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
-        window.title = "映译 · 真实长截图检查"
+        window.title = "InkTray · 真实长截图检查"
         window.isReleasedWhenClosed = false
         window.level = .floating
         window.hasShadow = false
@@ -384,7 +384,7 @@ import Vision
     override func draw(_ dirtyRect: NSRect) {
         NSColor(srgbRed: 0.08, green: 0.52, blue: 0.60, alpha: 1).setFill(); bounds.fill()
         NSColor.white.setFill(); CGRect(x: 12 + CGFloat(animationStep % 20) * 8, y: 18, width: 18, height: 18).fill()
-        ("Inktray 本机媒体检查" as NSString).draw(at: CGPoint(x: 18, y: bounds.height - 38), withAttributes: [.font: NSFont.systemFont(ofSize: 19, weight: .semibold), .foregroundColor: NSColor.white])
+        ("InkTray 本机媒体检查" as NSString).draw(at: CGPoint(x: 18, y: bounds.height - 38), withAttributes: [.font: NSFont.systemFont(ofSize: 19, weight: .semibold), .foregroundColor: NSColor.white])
         ("普通窗口应保留 · 洋红控制面板应排除" as NSString).draw(at: CGPoint(x: 18, y: bounds.height - 65), withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.white])
     }
 }

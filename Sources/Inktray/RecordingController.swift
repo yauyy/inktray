@@ -109,7 +109,7 @@ import UniformTypeIdentifiers
             return
         }
         if panel == nil {
-            let panel = makeControlPanel(title: "映译录制")
+            let panel = makeControlPanel(title: "InkTray 录制")
             panel.contentView = NSHostingView(rootView: RecordingToolbarView(controller: self))
             self.panel = panel
             makeOutline()
@@ -342,7 +342,7 @@ import UniformTypeIdentifiers
     private func defaultFilename(for artifact: RecordingArtifact) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return "映译录制-\(formatter.string(from: Date())).\(artifact.format.fileExtension)"
+        return "InkTray 录制-\(formatter.string(from: Date())).\(artifact.format.fileExtension)"
     }
 
     var isPreviewPlaying: Bool { playback?.isPlaying == true }

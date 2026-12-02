@@ -111,7 +111,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         if panel != nil { focus(); return }
         let outline = MediaCapturePanel(contentRect: region.rect.insetBy(dx: -4, dy: -4),
                                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        outline.title = "映译 · 长截图边框"
+        outline.title = "InkTray · 长截图边框"
         outline.isOpaque = false; outline.backgroundColor = .clear; outline.hasShadow = false
         outline.ignoresMouseEvents = true; outline.level = .floating; outline.hidesOnDeactivate = false
         outline.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -121,7 +121,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
 
         let controls = MediaCapturePanel(contentRect: CGRect(x: 0, y: 0, width: 650, height: 50),
                                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        controls.title = "映译 · 长截图"
+        controls.title = "InkTray · 长截图"
         controls.level = .floating; controls.hidesOnDeactivate = false
         controls.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         controls.isOpaque = false; controls.backgroundColor = .clear; controls.hasShadow = false
@@ -131,7 +131,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         controls.contentView = host; panel = controls; hosting = host
 
         let pPanel = MediaCapturePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        pPanel.title = "映译 · 长截图预览"; pPanel.level = .floating
+        pPanel.title = "InkTray · 长截图预览"; pPanel.level = .floating
         pPanel.hidesOnDeactivate = false; pPanel.ignoresMouseEvents = true
         pPanel.isOpaque = false; pPanel.backgroundColor = .clear; pPanel.hasShadow = false
         pPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -140,7 +140,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         pPanel.contentView = pHost; previewPanel = pPanel; previewHosting = pHost
 
         let sPanel = MediaCapturePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        sPanel.title = "映译 · 长截图状态"; sPanel.level = .floating
+        sPanel.title = "InkTray · 长截图状态"; sPanel.level = .floating
         sPanel.hidesOnDeactivate = false; sPanel.ignoresMouseEvents = true
         sPanel.isOpaque = false; sPanel.backgroundColor = .clear; sPanel.hasShadow = false
         sPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

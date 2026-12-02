@@ -87,7 +87,7 @@ struct PreferencesView: View {
                 Divider()
                 LaunchAtLoginSetting()
             }.onChange(of:model.settings.localOnly) { model.saveSettings() }
-            Text("关闭窗口后，仍可从菜单栏或快捷键使用映译。").font(.caption).foregroundStyle(.secondary)
+            Text("关闭窗口后，仍可从菜单栏或快捷键使用 InkTray。").font(.caption).foregroundStyle(.secondary)
         case .appearance:
             SettingsCard {
                 SettingRow(title:"主题模式") {
@@ -267,7 +267,7 @@ struct PreferencesView: View {
             ZStack {
                 Rectangle().fill(AppStyle.card)
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 6) { InterfaceIcon(symbol: "viewfinder"); Text("映译贴图").fontWeight(.medium) }.font(.system(size: 12))
+                    HStack(spacing: 6) { InterfaceIcon(symbol: "viewfinder"); Text("InkTray 贴图").fontWeight(.medium) }.font(.system(size: 12))
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(height: 4)
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(width: 64, height: 4)
                 }.padding(18)
