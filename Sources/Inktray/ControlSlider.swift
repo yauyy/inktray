@@ -25,6 +25,7 @@ private struct SliderControl<Value: BinaryFloatingPoint>: NSViewRepresentable {
     let label: String
     let onAdjustmentEnded: () -> Void
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.captureToolbarControls) private var palette
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> SteppedControlSlider {
@@ -54,6 +55,7 @@ private struct SliderControl<Value: BinaryFloatingPoint>: NSViewRepresentable {
         slider.isEnabled = isEnabled
         slider.setAccessibilityLabel(label)
         slider.onAdjustmentEnded = onAdjustmentEnded
+        (slider.cell as? ControlSliderCell)?.palette = palette
         slider.needsDisplay = true
         slider.window?.invalidateCursorRects(for: slider)
     }
@@ -125,6 +127,7 @@ private final class SteppedControlSlider: NSSlider {
 final class ControlSliderCell: NSSliderCell {
     static let thumbDiameter: CGFloat = 12
     static let trackHeight: CGFloat = 4
+    var palette = CaptureToolbarControlPalette.system
     private var track: CGRect {
         let bounds = controlView?.bounds ?? .zero
         return CGRect(x: bounds.minX + Self.thumbDiameter / 2, y: bounds.midY - Self.trackHeight / 2,
@@ -142,15 +145,30 @@ final class ControlSliderCell: NSSliderCell {
                 ? NSColor(srgbRed: 153/255, green: 166/255, blue: 184/255, alpha: 1)
                 : NSColor(srgbRed: 94/255, green: 107/255, blue: 125/255, alpha: 1)
         }
-        base.withAlphaComponent(isEnabled ? 1 : 0.4).setFill()
+        let rail = palette.skin == .system ? base.withAlphaComponent(isEnabled ? 1 : 0.4)
+                                           : NSColor(palette.edge.opacity(isEnabled ? 1 : 0.4))
+        rail.setFill()
         NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
         let fill = CGRect(x: track.minX, y: track.minY, width: max(0, knobRect(flipped: flipped).midX - track.minX), height: track.height)
-        Self.blue.withAlphaComponent(isEnabled ? 1 : 0.35).setFill()
+        NSColor(palette.accent).withAlphaComponent(isEnabled ? 1 : 0.35).setFill()
         NSBezierPath(roundedRect: fill, xRadius: 2, yRadius: 2).fill()
     }
     override func drawKnob(_ knobRect: NSRect) {
-        Self.blue.withAlphaComponent(isEnabled ? 1 : 0.35).setFill()
-        NSBezierPath(ovalIn: self.knobRect(flipped: controlView?.isFlipped ?? false)).fill()
+        let rect = self.knobRect(flipped: controlView?.isFlipped ?? false)
+        let opacity = isEnabled ? 1.0 : 0.35
+        if palette.skin == .system {
+            NSColor(palette.accent).withAlphaComponent(opacity).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            return
+        }
+        let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                                 xRadius: palette.skin == .cat ? 4 : 6, yRadius: palette.skin == .cat ? 4 : 6)
+        let light = palette.skin == .cat ? NSColor(red: 1, green: 0.89, blue: 0.71, alpha: 1) : .white
+        let shadow = palette.skin == .cat ? NSColor(red: 0.91, green: 0.66, blue: 0.42, alpha: 1)
+                                           : NSColor(white: palette.dark ? 0.64 : 0.83, alpha: 1)
+        NSGradient(starting: light.withAlphaComponent(opacity), ending: shadow.withAlphaComponent(opacity))?.draw(in: shape, angle: -90)
+        NSColor(palette.accent).withAlphaComponent(opacity * (palette.increasedContrast ? 1 : 0.78)).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
     }
-    private static let blue = NSColor(red: 8/255, green: 127/255, blue: 1, alpha: 1)
 }

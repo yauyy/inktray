@@ -20,6 +20,7 @@ extension MarkTool {
 
     private var drag: Drag?
     var isResizing: Bool { drag != nil }
+    var activeHandle: ShapeResizeGeometry.Handle? { drag?.handle }
 
     func draft(in document: ImageDocument) -> ImageMark? {
         guard let drag, document.revision == drag.revision, document.tool.isResizableShape else { return nil }

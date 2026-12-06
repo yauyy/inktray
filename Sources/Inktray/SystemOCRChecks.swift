@@ -44,13 +44,25 @@ import AppKit
         )
         try require(abs(mapped.minX) < 0.001 && abs(mapped.minY) < 0.001 && abs(mapped.width - 1) < 0.001 && abs(mapped.height - 1) < 0.001,
                     "Prepared-image padding/scale coordinate inverse was inaccurate: \(mapped)")
-        let merged = SystemOCR.mergeParagraphBlocks([
+        let lines = [
             RecognizedTextBlock(normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.06), text: "First line"),
             RecognizedTextBlock(normalizedRect: CGRect(x: 0.1, y: 0.18, width: 0.45, height: 0.06), text: "second line"),
             RecognizedTextBlock(normalizedRect: CGRect(x: 0.1, y: 0.6, width: 0.4, height: 0.06), text: "Separate block")
-        ])
+        ]
+        let merged = SystemOCR.mergeParagraphBlocks(lines)
         try require(merged.count == 2 && merged[0].text == "First line second line" && merged[1].text == "Separate block",
                     "Paragraph block merging grouped unrelated lines or missed adjacent lines")
+        let local = SystemOCR.locateModelText("First  line\nsecond line\n\nSeparate block", using: lines)
+        try require(local?.first?.text == "First  line\nsecond line" &&
+                    local?.first?.sourceLineRects == Array(lines.prefix(2)).map(\.normalizedRect),
+                    "Positioned model text lost its original whitespace or line rectangles")
+        try require(SystemOCR.locateModelText("First line second line", using: lines) == nil &&
+                    SystemOCR.locateModelText("First line third line Separate block", using: lines) == nil,
+                    "Positioned unrelated or incomplete model text")
+        let passage = [RecognizedTextBlock(normalizedRect: lines[0].normalizedRect, text: "The reading cost 12 dollars.")]
+        try require(SystemOCR.locateModelText("The reeding cost 12 dollars。", using: passage)?.first?.text == "The reeding cost 12 dollars。" &&
+                    SystemOCR.locateModelText("The reading cost 17 dollars.", using: passage) == nil,
+                    "OCR text alignment mishandled a typographic variant, a local correction or a conflicting number")
 
         // Target-language guard: Chinese text with code tokens under auto -> zh-Hans must not be reverse-translated to English.
         try require(EngineClient.isAlreadyTargetLanguage(

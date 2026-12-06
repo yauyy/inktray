@@ -61,6 +61,7 @@ struct UserSettings: Codable {
     var speech = TranslationSpeechSettings()
     var localOnly = true
     var appearance = "system"
+    var captureToolbarSkin: CaptureSkin = .system
     var captureCursor = false
     var captureInfo = true
     var captureMagnifier = true
@@ -96,7 +97,7 @@ struct UserSettings: Codable {
     var confirmBeforeDiscardingRecording = true
     var shortcuts = ShortcutBinding.defaults
     init() {}
-    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
+    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, captureToolbarSkin, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
@@ -104,6 +105,7 @@ struct UserSettings: Codable {
         speech = ((try? c.decode(TranslationSpeechSettings.self, forKey: .speech)) ?? TranslationSpeechSettings()).normalized
         localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? true
         appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? "system"
+        captureToolbarSkin = (try? c.decode(CaptureSkin.self, forKey: .captureToolbarSkin)) ?? .system
         captureCursor = try c.decodeIfPresent(Bool.self, forKey: .captureCursor) ?? false
         captureInfo = try c.decodeIfPresent(Bool.self, forKey: .captureInfo) ?? true
         captureMagnifier = try c.decodeIfPresent(Bool.self, forKey: .captureMagnifier) ?? true

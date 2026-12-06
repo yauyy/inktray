@@ -104,13 +104,13 @@ struct ScrollCapturePreview: View {
                         }
                     }
                     .frame(width: visible.width, height: visible.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.black.opacity(0.14), lineWidth: 0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: AppStyle.Radius.control))
+                    .overlay(RoundedRectangle(cornerRadius: AppStyle.Radius.control).strokeBorder(Color.black.opacity(0.14), lineWidth: 0.75))
                     .shadow(color: .black.opacity(0.18), radius: 7, y: 3)
                     .frame(width: containerWidth, alignment: .trailing)
 
                     Text(session.compactDimensions)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(AppStyle.Fonts.caption.monospaced().weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -213,12 +213,12 @@ struct ScrollCaptureStatusPill: View {
                 ProgressView().controlSize(.mini).environment(\.colorScheme, .dark)
             }
             Text(state.text)
-                .font(.system(size: 11, weight: .medium))
+                .font(AppStyle.Fonts.compact.weight(.medium))
                 .foregroundStyle(.white)
                 .lineLimit(2)
             if let hint = state.hint {
                 Text(hint)
-                    .font(.system(size: 10.5))
+                    .font(AppStyle.Fonts.caption)
                     .foregroundStyle(Color.white.opacity(0.68))
                     .lineLimit(1)
             }

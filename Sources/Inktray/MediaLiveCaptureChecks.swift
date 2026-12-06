@@ -16,8 +16,13 @@ import Vision
         let directory = parent.appendingPathComponent("live-media-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let previousKey = NSApp.keyWindow
-        let view = MediaLiveFixtureView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
-        let window = NSWindow(contentRect: CGRect(x: screen.visibleFrame.midX - 160, y: screen.visibleFrame.midY - 90, width: 320, height: 180),
+        // Use an even 16:9 source, wider than the former 1920 px default wherever the display permits.
+        let visible = screen.visibleFrame
+        let unit = max(1, floor(min(72 / screen.backingScaleFactor, (visible.width - 32) / 32, (visible.height - 64) / 18)))
+        let size = CGSize(width: 32 * unit, height: 18 * unit)
+        let view = MediaLiveFixtureView(frame: CGRect(origin: .zero, size: size))
+        let origin = CGPoint(x: floor(visible.midX - size.width / 2), y: floor(visible.midY - size.height / 2))
+        let window = NSWindow(contentRect: CGRect(origin: origin, size: size),
                               styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
         window.title = "InkTray · 本机媒体检查"; window.isReleasedWhenClosed = false
         window.level = .floating; window.hasShadow = false; window.contentView = view
@@ -26,7 +31,7 @@ import Vision
         NSApp.activate(ignoringOtherApps: true)
         let roi = window.convertToScreen(view.convert(view.bounds, to: nil))
         let region = try CaptureMediaRegion(globalFrame: roi)
-        let probe = MediaCapturePanel(contentRect: CGRect(x: roi.midX - 48, y: roi.midY - 27, width: 96, height: 54),
+        let probe = MediaCapturePanel(contentRect: roi.insetBy(dx: roi.width * 0.35, dy: roi.height * 0.35),
                                       styleMask: .borderless, backing: .buffered, defer: false)
         probe.isReleasedWhenClosed = false; probe.isOpaque = true; probe.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
         probe.level = NSWindow.Level(rawValue: window.level.rawValue + 2); probe.hasShadow = false
@@ -49,8 +54,10 @@ import Vision
 
         var results: [[String: Any]] = []
         for (format, fps) in [(RecordingFormat.mp4, RecordingFrameRate.fps24), (.mp4, .fps30), (.mp4, .fps60), (.gif, .fps30)] {
+            let verifyDefaultResolution = format == .mp4 && fps == .fps60
             var options = RecordingOptions(); options.format = format; options.fps = fps
-            options.maxLongEdge = 640; options.showsCursor = false
+            if !verifyDefaultResolution { options.maxLongEdge = 640 }
+            options.showsCursor = false
             let session = RecordingSession(), wallStart = ProcessInfo.processInfo.systemUptime
             var pauseVerified = false, pausedDuration = 0.0
             do {
@@ -74,7 +81,9 @@ import Vision
                 try require(artifact.duration > 0.3 && artifact.duration < 4 && artifact.frameCount > 5, "真实录制没有产生有效视频时长。")
                 let output = directory.appendingPathComponent("live-\(format.rawValue)-\(fps.rawValue).\(format.fileExtension)")
                 try FileManager.default.copyItem(at: artifact.url, to: output)
-                var validated = try await validate(url: output, artifact: artifact, expected: try options.encodedPixelSize(for: region.pixelSize))
+                let expectedSize = verifyDefaultResolution ? region.pixelSize : try options.encodedPixelSize(for: region.pixelSize)
+                var validated = try await validate(url: output, artifact: artifact, expected: expectedSize)
+                validated["usedDefaultResolution"] = verifyDefaultResolution
                 validated["pauseVerified"] = pauseVerified; validated["pauseWallSeconds"] = pausedDuration
                 let wallDuration = ProcessInfo.processInfo.systemUptime - wallStart
                 validated["wallSecondsIncludingStartupAndFinalize"] = wallDuration

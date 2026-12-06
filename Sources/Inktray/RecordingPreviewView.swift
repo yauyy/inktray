@@ -95,7 +95,7 @@ struct RecordingPreviewView: View {
         if let player = playback.player {
             RecordingVideoPlayer(player: player)
         } else if gifLoadFailed {
-            Text("无法播放 GIF 预览").font(.system(size: 11)).foregroundStyle(.white)
+            Text("无法播放 GIF 预览").font(AppStyle.Fonts.caption).foregroundStyle(.white)
         } else {
             RecordingGIFPlayer(url: artifact.url, isPlaying: playback.isPlaying) { gifLoadFailed = true }
         }
@@ -115,52 +115,43 @@ struct RecordingPreviewToolbar: View {
     let artifact: RecordingArtifact
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 2) {
-                CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
-                    .frame(width: 16, height: 32)
-                IconButton(symbol: playback.isPlaying ? "pause.fill" : "play.fill",
-                           title: playback.isPlaying ? "暂停播放" : "播放录制") { playback.toggle() }
-                if artifact.format == .mp4 {
-                    ControlSlider(value: Binding(get: { playback.position }, set: { playback.seek(to: $0) }),
-                                  range: 0...artifact.duration, step: nil, label: "播放进度")
-                        .frame(width: 106)
-                } else {
-                    Text("GIF").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
+        let message = controller.notice ?? artifact.warning
+        CaptureFloatingToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 283) {
+            CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
+                .frame(width: 16, height: 32)
+            CaptureChromeButton(symbol: playback.isPlaying ? "pause.fill" : "play.fill",
+                       title: playback.isPlaying ? "暂停播放" : "播放录制") { playback.toggle() }
+            if artifact.format == .mp4 {
+                ControlSlider(value: Binding(get: { playback.position }, set: { playback.seek(to: $0) }),
+                              range: 0...artifact.duration, step: nil, label: "播放进度")
+                    .frame(width: 106)
+            } else {
+                Text("GIF").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+            }
+            Divider().frame(height: 18).padding(.horizontal, 4)
+            CaptureChromeButton(symbol: "pin", title: "贴到屏幕") {
+                controller.pinPreview()
+            }
+            .disabled(controller.isExporting)
+            if controller.isSaving {
+                ProgressView().controlSize(.small).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).accessibilityLabel("正在保存录制")
+            } else {
+                CaptureChromeButton(symbol: "square.and.arrow.down", title: controller.savedURL == nil ? "保存录制…" : "录制已保存，另存为…") {
+                    controller.saveArtifact()
                 }
-                Divider().frame(height: 18).padding(.horizontal, 4)
-                IconButton(symbol: "pin", title: "贴到屏幕") {
-                    controller.pinPreview()
-                }
+                .disabled(controller.isCopying)
+            }
+            if controller.isCopying {
+                ProgressView().controlSize(.small).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).accessibilityLabel("正在复制录制")
+            } else {
+                CaptureChromeButton(symbol: controller.didCopy ? "checkmark" : "document.on.document", title: "复制录制") { controller.copyArtifact() }
+                    .disabled(controller.isSaving)
+                    .accessibilityValue(controller.didCopy ? "已复制" : "")
+            }
+            CaptureChromeButton(symbol: "xmark", title: "关闭录制预览") { controller.closeSafely() }
                 .disabled(controller.isExporting)
-                if controller.isSaving {
-                    ProgressView().controlSize(.small).frame(width: 32, height: 32).accessibilityLabel("正在保存录制")
-                } else {
-                    IconButton(symbol: "square.and.arrow.down", title: controller.savedURL == nil ? "保存录制…" : "录制已保存，另存为…") {
-                        controller.saveArtifact()
-                    }
-                    .disabled(controller.isCopying)
-                }
-                if controller.isCopying {
-                    ProgressView().controlSize(.small).frame(width: 32, height: 32).accessibilityLabel("正在复制录制")
-                } else {
-                    IconButton(symbol: controller.didCopy ? "checkmark" : "document.on.document", title: "复制录制") { controller.copyArtifact() }
-                        .disabled(controller.isSaving)
-                        .accessibilityValue(controller.didCopy ? "已复制" : "")
-                }
-                IconButton(symbol: "xmark", title: "关闭录制预览") { controller.closeSafely() }
-                    .disabled(controller.isExporting)
-            }
-            if let message = controller.notice ?? artifact.warning {
-                Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .frame(maxWidth: 283, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4).padding(.bottom, 2)
-            }
         }
-        .padding(8)
-        .modifier(CaptureToolbarSurface())
-        .fixedSize(horizontal: true, vertical: true)
         .onExitCommand { controller.closeSafely() }
     }
 }

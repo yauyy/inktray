@@ -28,6 +28,13 @@ enum ScreenshotOCRDestination {
     @Published var document: ImageDocument?
     @Published var settings = UserSettings() { didSet {
         modelConnectionSettingsChanged(from: oldValue)
+        if settings.captureToolbarSkin != oldValue.captureToolbarSkin {
+            let skin = settings.captureToolbarSkin
+            coordinator?.updateToolbarSkin(skin)
+            scrollSession?.updateToolbarSkin(skin)
+            recordingController?.updateToolbarSkin(skin)
+            for recording in pinnedRecordings { recording.updateToolbarSkin(skin) }
+        }
         if oldValue.pinAppearance != settings.pinAppearance {
             recordingController?.updatePinAppearance(settings.pinAppearance)
             for recording in pinnedRecordings { recording.updatePinAppearance(settings.pinAppearance) }
@@ -205,6 +212,7 @@ enum ScreenshotOCRDestination {
                     region: region,
                     initialImage: image.image,
                     defaultAxis: settings.scrollCaptureAxis,
+                    toolbarSkin: settings.captureToolbarSkin,
                     automaticCrop: false,
                     targetApplication: targetApp,
                     captureRegion: { currentRegion in try await ScreenCaptureService.capture(region: currentRegion) }
@@ -238,7 +246,8 @@ enum ScreenshotOCRDestination {
                 image.onAnnotationDefaultsChange = { [weak self, weak image] in
                     if let image { self?.rememberAnnotationDefaults(image.annotationDefaults) }
                 }
-                let controller = RecordingController(region: region, annotationDocument: image, pinAppearance: settings.pinAppearance)
+                let controller = RecordingController(region: region, annotationDocument: image, pinAppearance: settings.pinAppearance,
+                                                     toolbarSkin: settings.captureToolbarSkin)
                 controller.shouldConfirmClose = { [weak self] in self?.settings.confirmBeforeClosingPins ?? true }
                 controller.disableCloseConfirmation = { [weak self] in self?.disablePinCloseConfirmation() }
                 controller.shouldConfirmDiscard = { [weak self] in self?.settings.confirmBeforeDiscardingRecording ?? true }
@@ -506,51 +515,50 @@ enum ScreenshotOCRDestination {
             return result
         }
 
-        if ocrConfig.mode == .systemOCR {
+        func visionLines() async throws -> [RecognizedTextBlock] {
             let recognition = Task.detached(priority: .userInitiated) {
-                try SystemOCR.recognizeBlocks(image, languageHint: source, mergeParagraphs: true)
+                try SystemOCR.recognizeBlocks(image, languageHint: source, mergeParagraphs: false)
             }
-            let blocks = try await withTaskCancellationHandler(
+            return try await withTaskCancellationHandler(
                 operation: { try await recognition.value },
                 onCancel: { recognition.cancel() }
             )
-            try Task.checkCancellation()
-            guard !blocks.isEmpty else {
-                return CaptureTranslationOverlay(blocks: [], sourceText: "", translatedText: "")
-            }
-            if let translatedBlocks = try await client.translateBlocks(
-                blocks.map(\.text),
-                source: source, target: target,
-                config: translationConfig, credential: translationKey,
-                localOnly: localOnly, domain: domain
-            ) {
-                try Task.checkCancellation()
-                return withLanguages(.make(image: image, blocks: blocks, translatedBlocks: translatedBlocks))
-            }
-            let joined = blocks.map(\.text).joined(separator: "\n")
-            let fallback = try await client.translate(
-                joined, source: source, target: target,
-                config: translationConfig, credential: translationKey,
-                localOnly: localOnly, domain: domain
-            )
-            try Task.checkCancellation()
-            return withLanguages(.fallback(sourceText: joined, translatedText: fallback))
         }
 
-        let ocrKey = try modelCredential("ocr")
-        let recognized = try await client.recognize(image, config: ocrConfig, credential: ocrKey, localOnly: localOnly, languageHint: source)
+        let blocks: [RecognizedTextBlock]
+        let original: String
+        if ocrConfig.mode == .systemOCR {
+            blocks = SystemOCR.mergeParagraphBlocks(try await visionLines())
+            original = blocks.map(\.text).joined(separator: "\n")
+        } else {
+            let ocrKey = try modelCredential("ocr")
+            let recognized = try await client.recognize(image, config: ocrConfig, credential: ocrKey,
+                                                        localOnly: localOnly, languageHint: source)
+            try Task.checkCancellation()
+            original = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !original.isEmpty, let lines = try? await visionLines() {
+                blocks = SystemOCR.locateModelText(original, using: lines) ?? []
+            } else {
+                blocks = []
+            }
+        }
         try Task.checkCancellation()
-        let trimmed = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !original.isEmpty else {
             return CaptureTranslationOverlay(blocks: [], sourceText: "", translatedText: "")
         }
-        let translated = try await client.translate(
-            trimmed, source: source, target: target,
-            config: translationConfig, credential: translationKey,
-            localOnly: localOnly, domain: domain
-        )
+        if !blocks.isEmpty {
+            let translations = try await client.translateBlocks(
+                blocks.map(\.text), source: source, target: target,
+                config: translationConfig, credential: translationKey, localOnly: localOnly, domain: domain
+            )
+            try Task.checkCancellation()
+            return withLanguages(.make(image: image, blocks: blocks, translatedBlocks: translations, sourceText: original))
+        }
+        let translated = try await client.translate(original, source: source, target: target,
+                                                    config: translationConfig, credential: translationKey,
+                                                    localOnly: localOnly, domain: domain)
         try Task.checkCancellation()
-        return withLanguages(.fallback(sourceText: trimmed, translatedText: translated))
+        return withLanguages(.fallback(sourceText: original, translatedText: translated))
     }
 
     func translate() {

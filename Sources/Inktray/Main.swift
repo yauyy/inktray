@@ -23,11 +23,37 @@ enum AppVersion {
             print(CGPreflightPostEventAccess() ? "granted" : "not-granted"); return
         }
         if CommandLine.arguments.contains("--self-test") { SelfCheck.run(); return }
+        if CommandLine.arguments.contains("--verify-capture-translation-layout") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { args.dropFirst($0 + 1).first } ?? NSTemporaryDirectory() + "inktray-translation-layout"
+            do {
+                let directory = URL(fileURLWithPath: path, isDirectory: true)
+                let cases = try CaptureTranslationLayoutChecks.run(directory: directory)
+                try JSONSerialization.data(withJSONObject: ["cases": cases, "source": "generated fixture; no model requests"],
+                                           options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                print("Capture translation layout check passed: \(path)")
+            } catch { fputs("Capture translation layout check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            return
+        }
         if CommandLine.arguments.contains("--capture-appearance-source") {
             let args = CommandLine.arguments
             let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-appearance-source"
             do { try CaptureAppearanceChecks.runSource(directory: URL(fileURLWithPath: path, isDirectory: true)) }
             catch { fputs("Appearance source failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-capture-skins") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-capture-skins"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await CaptureSkinChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Capture skin UI check passed: \(path)"); exit(0)
+                } catch { fputs("Capture skin UI check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
             app.run(); return
         }
         if CommandLine.arguments.contains("--verify-capture-appearance") {
@@ -72,6 +98,34 @@ enum AppVersion {
                     try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
                     print("Scroll capture check passed: \(path)"); exit(0)
                 } catch { fputs("Scroll capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-settings-controls") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-settings-controls-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await SettingsControlChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Settings control capture check passed: \(path)"); exit(0)
+                } catch { fputs("Settings control capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
+        if CommandLine.arguments.contains("--verify-recording-toolbar") {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? NSTemporaryDirectory() + "inktray-recording-toolbar-check"
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let report = try await RecordingToolbarChecks.run(directory: directory)
+                    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"))
+                    print("Recording toolbar capture check passed: \(path)"); exit(0)
+                } catch { fputs("Recording toolbar capture check failed: \(error.localizedDescription)\n", stderr); exit(1) }
             }
             app.run(); return
         }
@@ -221,7 +275,9 @@ enum AppVersion {
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
         preferencesWindow = makeWindow(title:"InkTray 设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
-        preferencesWindow.titlebarAppearsTransparent = false
+        preferencesWindow.titleVisibility = .hidden
+        preferencesWindow.toolbarStyle = .unifiedCompact
+        preferencesWindow.titlebarSeparatorStyle = .none
         preferencesWindow.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
         editorWindow = makeWindow(title:"InkTray · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
         editorWindow.acceptsMouseMovedEvents = true
@@ -326,7 +382,9 @@ enum AppVersion {
     }
     private func applyAppearance() {
         let appearance = model.settings.appearance == "dark" ? NSAppearance(named:.darkAqua) : model.settings.appearance == "light" ? NSAppearance(named:.aqua) : nil
-        for window in [translationWindow,preferencesWindow,editorWindow] { window?.appearance = appearance }
+        for window in [translationWindow, preferencesWindow, editorWindow].compactMap({ $0 }) where window.appearance?.name != appearance?.name {
+            window.appearance = appearance
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !model.isCapturing, !model.mediaActive else { return false }

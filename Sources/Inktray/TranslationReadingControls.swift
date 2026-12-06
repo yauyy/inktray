@@ -37,22 +37,22 @@ struct TranslationReadingFooter: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: AppStyle.Space.sm) {
             if !readings.isEmpty {
-                HStack(alignment: .top, spacing: 2) {
+                HStack(alignment: .top, spacing: AppStyle.Space.xs) {
                     TranslationPronunciationChips(readings: readings, activeIdentifier: activeReadingIdentifier,
                                                   paneName: paneName, onRead: readPronunciation)
                     if isReading && activeReadingIdentifier == nil { playbackButton }
                     optionsButton
                 }
                 .layoutPriority(1)
-                Spacer(minLength: 4)
+                Spacer(minLength: AppStyle.Space.xs)
             } else {
                 if isWord {
                     Text(pending ? "查询读音…" : "暂无本地读音")
-                        .font(.system(size: 11)).foregroundStyle(.tertiary)
+                        .font(AppStyle.Fonts.caption).foregroundStyle(.tertiary)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: AppStyle.Space.xs)
                 HStack(spacing: 0) {
                     playbackButton
                     optionsButton
@@ -61,10 +61,10 @@ struct TranslationReadingFooter: View {
             }
             if let onClear {
                 Button("清空", action: onClear)
-                    .buttonStyle(.plain).interactivePointer().font(.system(size: 11)).foregroundStyle(.secondary)
+                    .appActionButton()
             }
         }
-        .padding(.horizontal, 16).padding(.bottom, 10)
+        .padding(.horizontal, AppStyle.Space.lg).padding(.bottom, AppStyle.Space.sm)
         .onDisappear { showingOptions = false }
         .task(id: query) {
             let request = query
@@ -82,10 +82,11 @@ struct TranslationReadingFooter: View {
 
     private var playbackButton: some View {
         Button { speech.toggle(text: text, language: voiceLanguage, target: target, settings: settings) } label: {
-            InterfaceIcon(symbol: isReading ? "stop.fill" : "speaker.wave.2", size: 16)
-                .frame(width: 28, height: 28).contentShape(Rectangle())
+            InterfaceIcon(symbol: isReading ? "stop.fill" : "speaker.wave.2", size: AppStyle.Size.icon)
+                .frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).contentShape(Rectangle())
         }
         .buttonStyle(IconButtonStyle(selected: isReading))
+        .appControlFocus(radius: AppStyle.Radius.control)
         .help(isReading ? "停止朗读\(paneName)" : "朗读\(paneName)")
         .accessibilityLabel(isReading ? "停止朗读\(paneName)" : "朗读\(paneName)")
         .accessibilityValue(isReading ? "正在朗读" : "")
@@ -93,10 +94,11 @@ struct TranslationReadingFooter: View {
     }
     private var optionsButton: some View {
         Button { showingOptions.toggle() } label: {
-            InterfaceIcon(symbol: "chevron.down", size: 11)
-                .frame(width: 20, height: 28).contentShape(Rectangle())
+            InterfaceIcon(symbol: "chevron.down", size: 12)
+                .frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).contentShape(Rectangle())
         }
         .buttonStyle(IconButtonStyle(selected: showingOptions))
+        .appControlFocus(radius: AppStyle.Radius.control)
         .help("声音、语速与英语口音")
         .accessibilityLabel("\(paneName)朗读选项")
         .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
@@ -119,16 +121,14 @@ struct TranslationSpeechNotice: View {
     @ObservedObject var speech: TranslationSpeechController
     var body: some View {
         if let error = speech.error {
-            HStack(alignment: .top, spacing: 8) {
-                Text(error).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer(minLength: 4)
-                Button { speech.clearError() } label: {
-                    InterfaceIcon(symbol: "xmark", size: 12).frame(width: 18, height: 18).contentShape(Rectangle())
-                }.buttonStyle(.plain).interactivePointer().accessibilityLabel("关闭朗读提示")
+            HStack(alignment: .center, spacing: AppStyle.Space.sm) {
+                Text(error).font(AppStyle.Fonts.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer(minLength: AppStyle.Space.xs)
+                IconButton(symbol: "xmark", title: "关闭朗读提示") { speech.clearError() }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-            .padding(.bottom, 10)
+            .padding(.horizontal, AppStyle.Space.md).padding(.vertical, AppStyle.Space.xs)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
+            .padding(.bottom, AppStyle.Space.sm)
         }
     }
 }

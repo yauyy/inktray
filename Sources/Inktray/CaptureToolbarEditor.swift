@@ -45,12 +45,11 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Button("恢复默认") { restoreDefaults() }
-                    .buttonStyle(.link)
-                    .interactivePointer()
+                    .appActionButton()
                     .disabled(items == defaultOrder && hiddenItems.isEmpty)
                     .accessibilityLabel(isHorizontal ? "恢复底部工具栏默认布局" : "恢复右侧操作栏默认布局")
             }
-            .font(.system(size: 11))
+            .font(AppStyle.Fonts.caption)
             if isHorizontal {
                 toolbar
                 hiddenTray
@@ -60,7 +59,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
                     VStack(alignment: .trailing, spacing: spacing) {
                         ForEach(visibleItems) { item in
                             Text(title(item))
-                                .font(.system(size: 11))
+                                .font(AppStyle.Fonts.caption)
                                 .foregroundStyle(.secondary)
                                 .frame(height: CaptureChromeLayout.sideButtonSize)
                         }
@@ -103,9 +102,9 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
     private var hiddenTray: some View {
         let isTarget = drag.map { destination(for: $0) == .hidden && !hiddenItems.contains($0.item) } ?? false
         return HStack(spacing: 8) {
-            Text("已隐藏").font(.system(size: 11, weight: .medium))
+            Text("已隐藏").font(AppStyle.Fonts.caption.weight(.medium))
             if hiddenItems.isEmpty {
-                Text("拖到这里隐藏").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("拖到这里隐藏").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 2) {
                     ForEach(items.filter { hiddenItems.contains($0) }) { item in
@@ -118,9 +117,9 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
         .frame(minHeight: 42)
         .padding(.horizontal, 8)
         .background(isTarget ? AppStyle.accent.opacity(0.10) : Color.primary.opacity(0.025),
-                    in: RoundedRectangle(cornerRadius: 8))
+                    in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
                 .strokeBorder(isTarget ? AppStyle.accent : Color.primary.opacity(0.24),
                               style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 .allowsHitTesting(false)
@@ -129,7 +128,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
     }
 
     private func fixedIcon(_ symbol: String, width: CGFloat, title: String) -> some View {
-        InterfaceIcon(symbol: symbol, size: symbol == "grip" ? 13 : 18)
+        CaptureSkinGlyph(symbol: symbol, size: symbol == "grip" ? 13 : 18)
             .foregroundStyle(.tertiary)
             .frame(width: width, height: 32)
             .help(title)
@@ -138,8 +137,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
     private func icon(_ item: Item, showMenu: Bool) -> some View {
         let withChevron = showMenu && hasShapeMenu(item)
         return HStack(spacing: 1) {
-            InterfaceIcon(symbol: symbol(item))
-            if withChevron { InterfaceIcon(symbol: "chevron.down", size: 8) }
+            CaptureSkinGlyph(symbol: symbol(item))
+            if withChevron { CaptureSkinGlyph(symbol: "chevron.down", size: 8) }
         }
         .frame(width: itemWidth + (withChevron ? 8 : 0), height: 32)
     }
@@ -153,7 +152,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             icon(item, showMenu: !isHidden)
                 .foregroundStyle(Color.primary.opacity(isHovered ? 0.95 : 0.75))
                 .background(Color.primary.opacity(isHovered ? 0.10 : (isHidden ? 0.055 : 0)),
-                            in: RoundedRectangle(cornerRadius: 7))
+                            in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
                 .opacity(drag?.item == item ? 0.22 : 1)
                 .contentShape(Rectangle())
         }
@@ -180,6 +179,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             }
         }
         .focusable(interactions: .edit)
+        .appControlFocus(radius: AppStyle.Radius.control)
         .onKeyPress(keys: [.space, .return], phases: .down) { press in
             guard press.modifiers.isDisjoint(with: [.command, .control, .option, .shift]) else { return .ignored }
             toggleVisibility(item)
@@ -225,8 +225,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             }
             icon(drag.item, showMenu: false)
                 .foregroundStyle(.primary)
-                .background(AppStyle.card, in: RoundedRectangle(cornerRadius: 7))
-                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppStyle.accent.opacity(0.6), lineWidth: 1) }
+                .background(AppStyle.card, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous).strokeBorder(AppStyle.accent.opacity(0.6), lineWidth: 1) }
                 .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
                 .position(x: drag.location.x - (isHorizontal ? 0 : 20),
                           y: drag.location.y - (isHorizontal ? 20 : 0))

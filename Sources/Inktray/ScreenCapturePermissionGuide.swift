@@ -70,7 +70,7 @@ import AppKit
     private func makePanel() -> NSPanel {
         let contentWidth: CGFloat = 376
         let conflictingCopy = ScreenCapturePermission.conflictingCopy()
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: contentWidth + 32, height: 230),
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: contentWidth + 2 * AppStyle.Space.lg, height: 230),
                             styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.title = "录屏权限助手"
@@ -83,7 +83,7 @@ import AppKit
 
         let lead = conflictingCopy == nil ? "将下方的应用拖到「录屏与系统录音」列表并开启权限。" : "检测到另一份同名 InkTray，签名与当前版本不同。"
         let instructions = NSTextField(wrappingLabelWithString: lead)
-        instructions.font = .systemFont(ofSize: NSFont.systemFontSize)
+        instructions.font = .systemFont(ofSize: AppStyle.Fonts.bodyPointSize)
         instructions.preferredMaxLayoutWidth = contentWidth
         instructions.toolTip = conflictingCopy?.path
 
@@ -91,7 +91,7 @@ import AppKit
             ? "开启「InkTray Development」的权限后，点击下方按钮重启开发版。"
             : "如果列表里的 InkTray 已开启且截图仍失败，请移除那条旧记录，再拖入下方应用、开启权限并重启。"
         let repair = NSTextField(wrappingLabelWithString: repairText)
-        repair.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        repair.font = .systemFont(ofSize: AppStyle.Fonts.captionPointSize)
         repair.textColor = .secondaryLabelColor
         repair.preferredMaxLayoutWidth = contentWidth
 
@@ -100,39 +100,39 @@ import AppKit
 
         let folder = bundleURL.deletingLastPathComponent().path
         let pathLabel = NSTextField(labelWithString: "位置 · \((folder as NSString).abbreviatingWithTildeInPath)")
-        pathLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        pathLabel.font = .systemFont(ofSize: AppStyle.Fonts.captionPointSize)
         pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.toolTip = bundleURL.path
         pathLabel.setAccessibilityLabel("当前版本位置 \(bundleURL.path)")
         let reveal = NSButton(title: "在访达中显示", target: self, action: #selector(revealApplication))
-        reveal.controlSize = .small
+        reveal.controlSize = .regular
         reveal.bezelStyle = .rounded
         let restart = NSButton(title: "重启当前版本", target: self, action: #selector(restartApplication))
-        restart.controlSize = .small
+        restart.controlSize = .regular
         restart.bezelStyle = .rounded
         let footer = NSStackView(views: [NSView(), reveal, restart])
         footer.alignment = .centerY
-        footer.spacing = 8
+        footer.spacing = AppStyle.Space.sm
 
         let content = NSStackView(views: [instructions, repair, dragTile, pathLabel, footer])
         content.orientation = .vertical
         content.alignment = .leading
-        content.spacing = 10
+        content.spacing = AppStyle.Space.md
         content.translatesAutoresizingMaskIntoConstraints = false
         guard let container = panel.contentView else { return panel }
         container.addSubview(content)
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
-            content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            content.topAnchor.constraint(equalTo: container.topAnchor, constant: AppStyle.Space.lg),
+            content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: AppStyle.Space.lg),
+            content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -AppStyle.Space.lg),
             instructions.widthAnchor.constraint(equalTo: content.widthAnchor),
             repair.widthAnchor.constraint(equalTo: content.widthAnchor),
             dragTile.widthAnchor.constraint(equalTo: content.widthAnchor),
             pathLabel.widthAnchor.constraint(equalTo: content.widthAnchor),
             footer.widthAnchor.constraint(equalTo: content.widthAnchor)
         ])
-        panel.setContentSize(NSSize(width: contentWidth + 32, height: ceil(content.fittingSize.height) + 28))
+        panel.setContentSize(NSSize(width: contentWidth + 2 * AppStyle.Space.lg, height: ceil(content.fittingSize.height) + 2 * AppStyle.Space.lg))
         return panel
     }
 
@@ -159,7 +159,7 @@ import AppKit
         borderWidth = 1
         borderColor = .separatorColor
         fillColor = .controlBackgroundColor
-        cornerRadius = 8
+        cornerRadius = AppStyle.Radius.control
         contentViewMargins = NSSize(width: 10, height: 0)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
@@ -173,14 +173,14 @@ import AppKit
             image.heightAnchor.constraint(equalToConstant: 28)
         ])
         let name = NSTextField(labelWithString: AppVersion.displayName)
-        name.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        name.font = .systemFont(ofSize: AppStyle.Fonts.bodyPointSize, weight: .medium)
         name.lineBreakMode = .byTruncatingMiddle
         let hint = NSTextField(labelWithString: "拖到列表")
         hint.textColor = .secondaryLabelColor
         hint.setContentCompressionResistancePriority(.required, for: .horizontal)
         let row = NSStackView(views: [image, name, NSView(), hint])
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = AppStyle.Space.sm
         contentView = row
     }
 

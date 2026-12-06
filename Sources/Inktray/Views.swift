@@ -3,12 +3,6 @@ import AppKit
 
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
-enum AppStyle {
-    static let accent = Color(red: 8/255, green: 127/255, blue: 1)
-    static let canvas = Color(nsColor: NSColor(name: nil) { a in a.bestMatch(from: [.darkAqua,.aqua]) == .darkAqua ? NSColor(red:0.10,green:0.12,blue:0.16,alpha:1) : NSColor(red:0.953,green:0.965,blue:0.990,alpha:1) })
-    static let card = Color(nsColor: .controlBackgroundColor)
-}
-
 /// Apply to action controls, leaving text editing and canvas cursors native.
 struct InteractivePointer: ViewModifier {
     @Environment(\.isEnabled) private var enabled
@@ -38,8 +32,9 @@ struct IconButton: View {
     var hovered: Bool? = nil
     var action: () -> Void
     var body: some View {
-        Button(action: action) { InterfaceIcon(symbol: symbol).frame(width: 32,height: 32).contentShape(Rectangle()) }
-            .buttonStyle(IconButtonStyle(selected: selected, hovered: hovered)).help(title).accessibilityLabel(title)
+        Button(action: action) { InterfaceIcon(symbol: symbol).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).contentShape(Rectangle()) }
+            .buttonStyle(IconButtonStyle(selected: selected, hovered: hovered))
+            .appControlFocus(radius: AppStyle.Radius.control).help(title).accessibilityLabel(title)
     }
 }
 
@@ -63,7 +58,7 @@ struct IconButtonStyle: ButtonStyle {
             let active = enabled && (isHovered || configuration.isPressed)
             configuration.label
                 .foregroundStyle(selected ? AppStyle.accent : Color.primary.opacity(active ? 0.95 : 0.75))
-                .background(fill, in: RoundedRectangle(cornerRadius: 7))
+                .background(fill, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
                 .opacity(enabled ? 1 : 0.35)
                 .pointerStyle(enabled ? .link : .default)
                 .onHover { if hovered == nil { hovering = $0 } }
@@ -85,7 +80,7 @@ struct IconHoverBackground: ViewModifier {
     func body(content: Content) -> some View {
         content
             .pointerStyle(enabled ? .link : .default)
-            .background(Color.primary.opacity(enabled && hovering ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
+            .background(Color.primary.opacity(enabled && hovering ? 0.08 : 0), in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
             .onHover { hovering = $0 }
             .animation(.easeOut(duration: 0.12), value: hovering)
     }
@@ -96,17 +91,17 @@ struct InlineNotice: View {
         if let error = model.error {
             HStack(alignment: .top, spacing: 8) {
                 InterfaceIcon(symbol: "exclamationmark.circle").foregroundStyle(.orange)
-                Text(error).font(.system(size:12)).textSelection(.enabled)
+                Text(error).font(AppStyle.Fonts.compact).textSelection(.enabled)
                 Spacer(minLength: 4)
                 if model.screenCapturePermissionIssue {
                     VStack(alignment:.trailing,spacing:6) {
                         Button("打开系统设置") { model.openScreenCaptureSettings() }.interactivePointer()
                         Button("重启当前版本") { model.onScreenCaptureRestartRequested?() }.interactivePointer()
                         Button("定位当前应用") { model.revealCurrentApplication() }.interactivePointer()
-                    }.buttonStyle(.plain).font(.system(size:12,weight:.medium)).foregroundStyle(AppStyle.accent).fixedSize()
+                    }.buttonStyle(.plain).font(AppStyle.Fonts.compact.weight(.medium)).foregroundStyle(AppStyle.accent).fixedSize()
                 }
-                Button { model.error = nil } label: { InterfaceIcon(symbol: "xmark").font(.system(size:10,weight:.semibold)) }.buttonStyle(.plain).interactivePointer().accessibilityLabel("关闭提示")
-            }.padding(12).background(Color.orange.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
+                IconButton(symbol: "xmark", title: "关闭提示") { model.error = nil }
+            }.padding(AppStyle.Space.md).background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous))
         }
     }
 }
@@ -120,14 +115,13 @@ struct TranslationView: View {
     private var canTranslate: Bool { model.translationReady && !model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.isBusy && !model.mediaActive }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                Spacer().frame(height: 45)
+            HStack(spacing: AppStyle.Space.xs) {
+                Spacer().frame(height: 44)
                     .overlay { TranslationWindowDragArea() }
                 Button("翻译记录") { showsHistory = true }
-                    .font(.system(size: 12, weight: .medium))
-                    .controlSize(.regular).interactivePointer()
+                    .appActionButton()
                     .keyboardShortcut("H", modifiers: [.command, .shift])
-                    .padding(.trailing, 6)
+                    .accessibilityIdentifier("translation-history")
                 IconButton(symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: "切换对照布局", selected: expanded) { expanded.toggle() }
                 IconButton(symbol: model.translationPinned ? "pin.fill" : "pin", title: "窗口置顶", selected: model.translationPinned) { model.translationPinned.toggle() }
                 Menu {
@@ -138,42 +132,47 @@ struct TranslationView: View {
                     Divider()
                     Button("翻译设置…") { model.openSettings(.translation) }
                 } label: {
-                    Image(nsImage: InterfaceIcons.image(symbol: "ellipsis")).frame(width: 32, height: 32)
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作").accessibilityLabel("更多操作").modifier(IconHoverBackground())
-            }.padding(.leading, 84).padding(.trailing, 14).frame(height: 45)
-            HStack(spacing: 12) {
+                    InterfaceIcon(symbol: "ellipsis").frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .appControlFocus(radius: AppStyle.Radius.control)
+                .modifier(IconHoverBackground())
+                .help("更多操作").accessibilityLabel("更多操作")
+            }.padding(.leading, 84).padding(.trailing, AppStyle.Space.lg).frame(height: 44)
+            HStack(spacing: AppStyle.Space.sm) {
                 languageMenu(value: $model.sourceLanguage, source: true)
-                Button { model.swapLanguages() } label: { InterfaceIcon(symbol: "arrow.left.arrow.right").foregroundStyle(.secondary) }
-                    .buttonStyle(.plain).interactivePointer().help("交换语言").accessibilityLabel("交换语言").disabled(model.sourceLanguage == "auto")
+                IconButton(symbol: "arrow.left.arrow.right", title: "交换语言") { model.swapLanguages() }
+                    .disabled(model.sourceLanguage == "auto")
                 languageMenu(value: $model.targetLanguage, source: false)
                 Spacer(minLength: 0)
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 14)
-            InlineNotice(model: model).padding(.horizontal, 20)
-            TranslationSpeechNotice(speech: model.speech).padding(.horizontal, 20)
+            }
+            .padding(.horizontal, AppStyle.Space.xl)
+            .padding(.top, AppStyle.Space.xs)
+            .padding(.bottom, AppStyle.Space.md)
+            InlineNotice(model: model).padding(.horizontal, AppStyle.Space.xl)
+            TranslationSpeechNotice(speech: model.speech).padding(.horizontal, AppStyle.Space.xl)
             if model.showSourceImage, let document = model.document {
-                HStack(spacing: 10) {
+                HStack(spacing: AppStyle.Space.sm) {
                     if let image = document.flattened() {
                         Image(nsImage: NSImage(cgImage: image, size: document.size)).resizable().scaledToFit()
-                            .frame(width: 52, height: 32).clipShape(RoundedRectangle(cornerRadius: 4))
+                            .frame(width: 52, height: 32).clipShape(RoundedRectangle(cornerRadius: AppStyle.Radius.small))
                     }
-                    Text("截图原文").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("截图原文").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                     Spacer()
-                    Button("重新识别") { model.recognize() }.buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isBusy)
+                    Button("重新识别") { model.recognize() }.appActionButton().disabled(model.isBusy)
                     IconButton(symbol: "xmark", title: "收起原图") { model.showSourceImage = false }
-                }.padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(AppStyle.card, in: RoundedRectangle(cornerRadius: 10))
-                    .padding(.horizontal, 20).padding(.bottom, 10)
+                }.padding(.horizontal, AppStyle.Space.md).padding(.vertical, AppStyle.Space.xs)
+                    .background(AppStyle.card, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
+                    .padding(.horizontal, AppStyle.Space.xl).padding(.bottom, AppStyle.Space.sm)
             }
-            if expanded {
-                HStack(spacing: 12) { inputPanel; outputPanel }.padding(.horizontal, 20)
-            } else {
-                VStack(spacing: 12) {
-                    inputPanel
-                    if !model.translatedText.isEmpty || model.isBusy { outputPanel }
-                }.padding(.horizontal, 20)
+            ViewThatFits(in: .vertical) {
+                translationPanels
+                ScrollView { translationPanels }
             }
-            footer.padding(.horizontal, 20).padding(.vertical, 14)
-        }.background(Color(nsColor: .windowBackgroundColor))
+            footer.padding(.horizontal, AppStyle.Space.xl).padding(.vertical, AppStyle.Space.md)
+        }.background(AppStyle.canvas)
+        .modifier(KeyboardFocusPresentation())
         .sheet(isPresented: $showsHistory) {
             TranslationHistoryView(model: model) { code in
                 languages.first(where: { $0.0 == code })?.1 ?? (code == "auto" ? "自动检测" : code)
@@ -182,11 +181,32 @@ struct TranslationView: View {
         .onChange(of: model.translationDomain) { model.translationInputsChanged() }
         .onDisappear { model.speech.stop() }
     }
+    @ViewBuilder private var translationPanels: some View {
+        if expanded {
+            HStack(spacing: AppStyle.Space.md) { inputPanel; outputPanel }
+                .padding(.horizontal, AppStyle.Space.xl)
+        } else {
+            VStack(spacing: AppStyle.Space.md) {
+                inputPanel
+                if !model.translatedText.isEmpty || model.isBusy { outputPanel }
+            }
+            .padding(.horizontal, AppStyle.Space.xl)
+        }
+    }
+
     private func languageMenu(value: Binding<String>, source: Bool) -> some View {
-        let automaticTitle = source ? "自动检测" : "自动选择"
-        return ChoiceMenu(value: value, options: [("auto", automaticTitle)] + languages,
-                          accessibility: source ? "原文语言" : "译文语言", capsule: false,
-                          selectedTitle: source ? nil : automaticTargetTitle)
+        let options = [("auto", source ? "自动检测" : "自动选择")] + languages
+        let title = source ? "原文语言" : "译文语言"
+        let selected = options.first { $0.0 == value.wrappedValue }?.1 ?? value.wrappedValue
+        return AppChoiceMenu(title: title, value: source ? selected : automaticTargetTitle ?? selected) {
+            Picker(title, selection: value) {
+                ForEach(options, id: \.0) { option in Text(verbatim: option.1).tag(option.0) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+        .frame(width: 176)
+        .accessibilityIdentifier(source ? "translation-source-language" : "translation-target-language")
     }
     private var automaticTargetTitle: String? {
         guard model.targetLanguage == "auto",
@@ -199,10 +219,10 @@ struct TranslationView: View {
             HStack {
                 panelTitle("原文")
                 Spacer()
-            }.frame(height: 28).padding(.horizontal, 18).padding(.top, 6)
+            }.frame(height: AppStyle.Size.iconButton).padding(.horizontal, AppStyle.Space.lg).padding(.top, AppStyle.Space.xs)
             TranslationTextArea(text: $model.sourceText, placeholder: "输入或粘贴文字",
                                 onFocusChange: { sourceFocused = $0 })
-                .frame(minHeight: model.translatedText.isEmpty && !model.isBusy ? 135 : 60)
+                .frame(minHeight: !expanded && model.translatedText.isEmpty && !model.isBusy ? 120 : 48)
             if !model.sourceText.isEmpty {
                 TranslationReadingFooter(speech: model.speech, settings: $model.settings.speech,
                                          text: model.sourceText, language: model.sourceLanguage, target: .source,
@@ -218,19 +238,16 @@ struct TranslationView: View {
                 panelTitle("译文")
                 Spacer()
                 if !model.translatedText.isEmpty {
-                    Button { model.copyText(model.translatedText) } label: {
-                        InterfaceIcon(symbol: "document.on.document", size: 16)
-                            .frame(width: 28, height: 28).contentShape(Rectangle())
-                    }.buttonStyle(IconButtonStyle()).help("复制译文").accessibilityLabel("复制译文")
+                    IconButton(symbol: "document.on.document", title: "复制译文") { model.copyText(model.translatedText) }
                 }
-            }.frame(height: 28).padding(.leading, 18).padding(.trailing, 12).padding(.top, 6)
+            }.frame(height: AppStyle.Size.iconButton).padding(.leading, AppStyle.Space.lg).padding(.trailing, AppStyle.Space.md).padding(.top, AppStyle.Space.xs)
             if model.isBusy {
-                HStack(spacing: 9) {
+                HStack(spacing: AppStyle.Space.sm) {
                     ProgressView().controlSize(.small)
-                    Text(model.status).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(model.status).font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消") { model.cancelTask() }.buttonStyle(.plain).interactivePointer()
-                }.padding(18)
+                    Button("取消") { model.cancelTask() }.appActionButton()
+                }.padding(AppStyle.Space.lg)
                 Spacer()
             } else {
                 TranslationTextArea(text: .constant(model.translatedText), placeholder: "译文将显示在这里", editable: false, accessibilityLabel: "译文")
@@ -240,32 +257,29 @@ struct TranslationView: View {
                                              onSettingsChanged: { model.saveSettings() })
                 }
             }
-        }.frame(maxWidth: .infinity, minHeight: 125, maxHeight: .infinity, alignment: .topLeading)
+        }.frame(maxWidth: .infinity, minHeight: 104, maxHeight: .infinity, alignment: .topLeading)
             .modifier(TranslationPanelSurface(editable: false))
     }
     private func panelTitle(_ title: String) -> some View {
-        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+        Text(title).font(AppStyle.Fonts.compact.weight(.medium)).foregroundStyle(.secondary)
             .accessibilityAddTraits(.isHeader)
     }
     private var footer: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: AppStyle.Space.sm) {
             if !model.translationReady {
-                Button("配置翻译引擎") { model.openSettings(.translation) }
-                    .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).foregroundStyle(.secondary)
+                Button("配置翻译引擎") { model.openSettings(.translation) }.appActionButton()
             }
             Spacer(minLength: 0)
             Button("截图取字") { model.captureRegion(intent: .ocr, ocrDestination: .translation) }
-                .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isCapturing || model.isBusy)
+                .appActionButton().disabled(model.isCapturing || model.isBusy)
             Button("截图翻译") { model.captureRegion(intent: .translate, ocrDestination: .translation) }
-                .buttonStyle(.plain).interactivePointer().font(.system(size: 12)).disabled(model.isCapturing || model.isBusy)
+                .appActionButton().disabled(model.isCapturing || model.isBusy)
             Button { model.translate() } label: {
-                Text("翻译").font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 20).frame(height: 32)
-                    .foregroundStyle(canTranslate ? .white : Color(nsColor: .labelColor))
-                    .background(canTranslate ? AppStyle.accent : Color(nsColor: .quaternaryLabelColor),
-                                in: RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.borderless).interactivePointer().keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canTranslate)
+                Text("翻译").frame(minWidth: 40)
+            }
+            .appActionButton(prominent: true)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canTranslate)
         }
     }
 }
@@ -275,7 +289,7 @@ private struct TranslationPanelSurface: ViewModifier {
     var focused = false
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12)
+        let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous)
         let fill = editable ? Color(nsColor: .textBackgroundColor) : Color.primary.opacity(0.035)
         let outline = focused ? Color(nsColor: .keyboardFocusIndicatorColor) : Color.primary.opacity(editable ? 0.24 : 0.12)
         content.background(fill, in: shape)
@@ -289,72 +303,118 @@ struct EditorView: View {
     @ObservedObject var document: ImageDocument
     var body: some View {
         VStack(spacing:0) {
-            HStack {
-                Text("图片编辑").font(.system(size:13,weight:.medium)); Text("\(document.image.width) × \(document.image.height) px").font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary); Spacer()
-                Button("打开图片") { model.openImage() }.interactivePointer(); Button("重新截图") { model.captureRegion() }.interactivePointer(); IconButton(symbol:"gearshape",title:"设置") { model.openSettings(.capture) }
-            }.padding(.horizontal,20).frame(height:48)
-            InlineNotice(model:model).padding(.horizontal,16)
+            HStack(spacing: AppStyle.Space.sm) {
+                Text("图片编辑").font(AppStyle.Fonts.heading)
+                Text("\(document.image.width) × \(document.image.height) px")
+                    .font(AppStyle.Fonts.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer(minLength: AppStyle.Space.md)
+                Button("打开图片") { model.openImage() }.appActionButton()
+                Button("重新截图") { model.captureRegion() }.appActionButton()
+                IconButton(symbol: "gearshape", title: "设置") { model.openSettings(.capture) }
+            }
+            .padding(.horizontal, AppStyle.Space.lg).padding(.vertical, AppStyle.Space.sm)
+            InlineNotice(model: model).padding(.horizontal, AppStyle.Space.lg)
             ZStack(alignment:.bottom) {
                 ImageCanvas(document:document)
-                VStack(spacing:8) {
+                VStack(spacing: AppStyle.Space.sm) {
                     AnnotationOptions(document:document)
                     HStack(spacing:3) {
                         MarkTools(document:document)
                         Divider().frame(height:22)
-                        IconButton(symbol:"text.viewfinder",title:"识别文字") { model.recognize() }.disabled(model.isBusy)
-                        IconButton(symbol:"character.bubble",title:"截图翻译") { model.recognize(thenTranslate:true) }.disabled(model.isBusy)
-                        IconButton(symbol:"square.and.arrow.down",title:"保存图片") { model.saveImage() }
-                        IconButton(symbol:"document.on.document",title:"复制图片") { model.copyImage() }
-                    }.padding(8).background(.regularMaterial,in:RoundedRectangle(cornerRadius:13)).overlay(RoundedRectangle(cornerRadius:13).stroke(Color.primary.opacity(0.08))).shadow(color:.black.opacity(0.12),radius:12,y:4)
-                }.padding(.bottom,20)
+                        CaptureChromeButton(symbol:"text.viewfinder",title:"识别文字") { model.recognize() }.disabled(model.isBusy)
+                        CaptureChromeButton(symbol:"character.bubble",title:"截图翻译") { model.recognize(thenTranslate:true) }.disabled(model.isBusy)
+                        CaptureChromeButton(symbol:"square.and.arrow.down",title:"保存图片") { model.saveImage() }
+                        CaptureChromeButton(symbol:"document.on.document",title:"复制图片") { model.copyImage() }
+                    }
+                    .modifier(EditorToolbarSurface())
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("editor-annotation-toolbar")
+                }.padding(.bottom, AppStyle.Space.lg)
             }
-            HStack { Text(model.status).font(.system(size:10)).foregroundStyle(.secondary); Spacer(); Text("⌘Z 撤销 · ⌘⇧Z 重做").font(.system(size:10)).foregroundStyle(.tertiary) }.padding(.horizontal,20).frame(height:27)
-        }.background(AppStyle.canvas)
+            HStack {
+                Text(model.status).foregroundStyle(.secondary)
+                Spacer()
+                Text("⌘Z 撤销 · ⌘⇧Z 重做").foregroundStyle(.tertiary)
+            }
+            .font(AppStyle.Fonts.caption)
+            .padding(.horizontal, AppStyle.Space.lg).padding(.vertical, AppStyle.Space.sm)
+        }
+        .background(AppStyle.canvas)
+        .environment(\.captureToolbarSkin, model.settings.captureToolbarSkin)
+        .modifier(KeyboardFocusPresentation())
     }
 }
+private struct EditorToolbarSurface: ViewModifier {
+    @Environment(\.captureToolbarSkin) private var skin
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if skin == .system {
+            content.padding(AppStyle.Space.sm)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous).stroke(Color.primary.opacity(0.08)))
+                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        } else {
+            content.padding(.horizontal, 9).padding(.vertical, skin == .glass ? 1 : 7)
+                .modifier(CaptureToolbarSurface(cornerRadius: AppStyle.Radius.panel))
+        }
+    }
+}
+
 struct MarkTools: View {
     @ObservedObject var document: ImageDocument
     var includeCrop = true
+    @Environment(\.captureToolbarSkin) private var skin
+
+    private static let drawingItems = CaptureMainToolbarItem.annotationItems.filter { $0.markTool != nil }
+
     var body: some View {
         Group {
-            IconButton(symbol: "cursorarrow", title: "选择", selected: document.tool == .select) { document.tool = .select }
-            HStack(spacing: -2) {
-                IconButton(symbol: document.tool == .ellipse ? "circle" : "rectangle", title: "形状", selected: [.rectangle,.ellipse].contains(document.tool)) { document.tool = document.tool == .ellipse ? .ellipse : .rectangle }
-                Menu {
-                    Button { document.tool = .rectangle } label: { Label { Text("矩形") } icon: { Image(nsImage: InterfaceIcons.image(symbol: "rectangle")) } }
-                    Button { document.tool = .ellipse } label: { Label { Text("椭圆") } icon: { Image(nsImage: InterfaceIcons.image(symbol: "circle")) } }
-                } label: { Image(nsImage: InterfaceIcons.image(symbol: "chevron.down", size: 12)).frame(width: 12, height: 28).contentShape(Rectangle()) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Color.primary.opacity(0.75)).help("选择形状").accessibilityLabel("选择形状").modifier(IconHoverBackground())
+            if skin == .glass {
+                CaptureGlassToolRow(items: Self.drawingItems, cellWidth: 39, scale: 1,
+                                    selected: document.tool == .ellipse ? .shape : Self.drawingItems.first { $0.markTool == document.tool },
+                                    ellipse: document.tool == .ellipse,
+                                    choose: { item in
+                                        if item == .shape && document.tool == .ellipse { return }
+                                        if let tool = item.markTool { document.tool = tool }
+                                    }, chooseShape: { document.tool = $0 })
+                    .coordinateSpace(name: "capture-glass-bar")
+            } else {
+                ForEach(Self.drawingItems) { CaptureAnnotationButton(document: document, item: $0) }
             }
-            ForEach([MarkTool.pen,.arrow,.text,.number,.mosaic] + (includeCrop ? [.crop] : [])) { tool in
-                IconButton(symbol: tool.symbol, title: tool.title, selected: document.tool == tool) { document.tool = tool }
+            if includeCrop {
+                CaptureChromeButton(symbol: MarkTool.crop.symbol, title: MarkTool.crop.title,
+                                    selected: document.tool == .crop) { document.tool = .crop }
             }
-            Divider().frame(height:22)
-            IconButton(symbol:"arrow.uturn.backward",title:"撤销") { document.undo() }.disabled(!document.canUndo && document.commitPendingText == nil)
-            IconButton(symbol:"arrow.uturn.forward",title:"重做") { document.redo() }.disabled(!document.canRedo)
+            Divider().frame(height: 22)
+            CaptureAnnotationButton(document: document, item: .undo)
+            CaptureAnnotationButton(document: document, item: .redo)
         }
     }
 }
 struct AnnotationOptions: View {
     @ObservedObject var document: ImageDocument
     var captureChrome = false
+    @Environment(\.captureToolbarSkin) private var skin
     var body: some View {
         if document.tool != .select && document.tool != .crop {
-            HStack(spacing:9) {
+            HStack(spacing: AppStyle.Space.sm) {
                 if document.tool == .mosaic {
                     ToolChoiceMenu(value: $document.obscureShape, options: ObscureShape.allCases.map { ($0, $0.title) }, label: "涂抹方式").frame(width:82)
                     ToolChoiceMenu(value: $document.obscureStyle, options: ObscureStyle.allCases.map { ($0, $0.title) }, label: "涂抹效果").frame(width:94)
                     if document.obscureShape == .brush {
                         AnnotationSizeControl(title:"粗细",value:$document.brushSize,range:AnnotationDefaults.brushSizeRange,sliderStep:2,label:"涂抹画笔粗细",onAdjustmentEnded:{ document.endLiveAdjustment() })
                     }
-                    if document.obscureStyle == .solid { colors }
+                    if document.obscureStyle == .solid { AnnotationColorSwatches(document: document) }
                     else {
-                        Text("强度").font(.system(size:11)).foregroundStyle(.secondary)
+                        Text("强度").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
                         ControlSlider(value:$document.obscureStrength,range:1...100,label:"涂抹强度").frame(width:80)
                     }
                 } else {
                     if document.tool == .text {
-                        Button { document.textBold.toggle() } label: { InterfaceIcon(symbol: "bold").frame(width:24,height:24).contentShape(Rectangle()).background(document.textBold ? AppStyle.accent.opacity(0.14) : .clear,in:RoundedRectangle(cornerRadius:4)) }.buttonStyle(.plain).interactivePointer().help("粗体").accessibilityLabel("文字粗体")
+                        CaptureChromeButton(symbol: "bold", title: "文字粗体", selected: document.textBold,
+                                            targetSize: 24, targetWidth: skin == .glass ? 34 : nil) {
+                            document.textBold.toggle()
+                        }
                         AnnotationSizeControl(title:"字号",value:$document.fontSize,range:AnnotationDefaults.fontSizeRange,label:"文字字号")
                     } else if document.tool == .number {
                         AnnotationSizeControl(title:"大小",value:$document.numberDiameter,range:AnnotationDefaults.numberDiameterRange,label:"序号大小",onAdjustmentEnded:{ document.endLiveAdjustment() })
@@ -362,45 +422,100 @@ struct AnnotationOptions: View {
                         AnnotationSizeControl(title:"粗细",value:$document.lineWidth,range:AnnotationDefaults.lineWidthRange,sliderStep:0.5,label:"线宽",onAdjustmentEnded:{ document.endLiveAdjustment() })
                     }
                     Divider().frame(height:18)
-                    colors
+                    AnnotationColorSwatches(document: document)
                 }
             }
-            .padding(.horizontal, 13).padding(.vertical, 8)
+            .padding(.horizontal, AppStyle.Space.md).padding(.vertical, AppStyle.Space.sm)
             .modifier(AnnotationOptionsSurface(captureChrome: captureChrome))
         }
     }
-    private var colors: some View {
-        HStack(spacing:6) {
-            ForEach([NSColor.systemRed,.systemBlue,.systemGreen,.systemYellow,.white,.black],id:\.self) { color in
-                Button { document.color = color } label: {
-                    Circle().fill(Color(nsColor:color)).frame(width:15,height:15).overlay(Circle().stroke(.gray.opacity(0.3))).padding(3).contentShape(Rectangle()).overlay(Circle().stroke(document.color == color ? AppStyle.accent : .clear,lineWidth:1.5))
-                }.buttonStyle(.plain).interactivePointer().accessibilityLabel(color.accessibilityName)
+
+}
+
+private struct AnnotationColorSwatches: View {
+    @ObservedObject var document: ImageDocument
+    @Environment(\.captureToolbarControls) private var palette
+    @ViewState private var pressed: Int?
+    @ViewState private var hovered: Int?
+    @FocusState private var focused: Int?
+    private static let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen, .systemYellow, .white, .black]
+    private static let glassCellWidth: CGFloat = 32
+    private static let glassSpacing: CGFloat = 2
+
+    var body: some View {
+        let glass = palette.skin == .glass
+        HStack(spacing: glass ? Self.glassSpacing : 6) {
+            ForEach(Self.colors.indices, id: \.self) { index in
+                let color = Self.colors[index], selected = document.color == color
+                let button = Button { document.color = color } label: {
+                    swatch(color, selected: selected, glass: glass)
+                }
+                Group {
+                    if glass {
+                        button.buttonStyle(GlassSwatchButtonStyle(hovered: hovered == index && !selected) { down in
+                            if down { pressed = index }
+                            else if pressed == index { pressed = nil }
+                        })
+                        .onHover { over in
+                            if over { hovered = index }
+                            else if hovered == index { hovered = nil }
+                        }
+                        .focused($focused, equals: index)
+                        .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
+                            guard key.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+                            let step = key.key == .leftArrow ? -1 : 1
+                            let next = (index + step + Self.colors.count) % Self.colors.count
+                            focused = next
+                            document.color = Self.colors[next]
+                            return .handled
+                        }
+                    } else { button.buttonStyle(.plain) }
+                }
+                .interactivePointer().accessibilityLabel(color.accessibilityName)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .background {
+            if glass {
+                CaptureGlassOptionTrack(selection: Self.colors.firstIndex(of: document.color), pressed: pressed,
+                                        count: Self.colors.count, cellExtent: Self.glassCellWidth,
+                                        spacing: Self.glassSpacing, lensSize: CGSize(width: 32, height: 20))
+            }
+        }
+    }
+
+    private func swatch(_ color: NSColor, selected: Bool, glass: Bool) -> some View {
+        Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
+            .overlay(Circle().stroke(.gray.opacity(0.3)))
+            .overlay {
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(color == .white || color == .systemYellow || color == .systemGreen ? Color.black : .white)
+                }
+            }
+            .padding(3)
+            .overlay(Circle().stroke(!glass && selected ? palette.accent : .clear, lineWidth: 1.5))
+            .frame(width: glass ? Self.glassCellWidth : nil, height: glass ? 24 : nil)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct GlassSwatchButtonStyle: ButtonStyle {
+    let hovered: Bool
+    let onPress: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background { CaptureGlassOptionFace(selected: false, pressed: false, hovered: hovered && !configuration.isPressed) }
+            .onChange(of: configuration.isPressed) { _, down in onPress(down) }
     }
 }
 
 private struct AnnotationOptionsSurface: ViewModifier {
     let captureChrome: Bool
+    @Environment(\.captureToolbarSkin) private var skin
     @ViewBuilder func body(content: Content) -> some View {
-        if captureChrome { content.modifier(CaptureToolbarSurface(cornerRadius: 10)) }
-        else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)).shadow(color: .black.opacity(0.07), radius: 8, y: 3) }
-    }
-}
-
-struct ChoiceMenu: View {
-    @Binding var value: String
-    let options: [(String,String)]
-    let accessibility: String
-    var capsule = true
-    var selectedTitle: String? = nil
-    @ViewState private var showing = false
-    var body: some View {
-        let title = selectedTitle ?? options.first { $0.0 == value }?.1 ?? value
-        Button { showing.toggle() } label: {
-            HStack(spacing:14) { Text(title).font(.system(size:14,weight:.medium)); InterfaceIcon(symbol:"chevron.down", size:12).foregroundStyle(.secondary) }.foregroundStyle(Color.primary).padding(.horizontal,capsule ? 15 : 2).frame(height:36).background(capsule ? Color.primary.opacity(0.045) : .clear,in:Capsule())
-        }.buttonStyle(.plain).interactivePointer().accessibilityLabel(accessibility).accessibilityValue(title).popover(isPresented:$showing,arrowEdge:.bottom) {
-            VStack(alignment:.leading,spacing:2) { ForEach(options,id:\.0) { option in Button { value = option.0; showing = false } label: { HStack { Text(option.1); Spacer(); if value == option.0 { InterfaceIcon(symbol:"checkmark").foregroundStyle(AppStyle.accent) } }.font(.system(size:13)).padding(.horizontal,10).frame(height:30).contentShape(Rectangle()) }.buttonStyle(.plain).interactivePointer() } }.padding(6).frame(width:160)
-        }
+        if captureChrome || skin != .system { content.modifier(CaptureToolbarSurface(isOptionBar: true)) }
+        else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel)).shadow(color: .black.opacity(0.07), radius: 8, y: 3) }
     }
 }

@@ -232,6 +232,7 @@ import AppKit
         try await verifyAutomaticTarget(model: targetModel, image: image, client: client, storeDirectory: targetDirectory)
         try await verifyOCRFilePaths(model: targetModel, client: client)
         try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
+        try await verifyPositionedScreenshotTranslation(model: targetModel, client: client, config: inferenceConfig)
 
         return ["requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
                 "localOnlyAndRedirectPolicy": "passed", "independentOCRAndTranslationCatalogs": "passed", "failureRetainsCatalogAndSelection": "passed",
@@ -243,6 +244,7 @@ import AppKit
                 "rejectedEmptyOrBusyInferencePreservesExistingError": "passed",
                 "screenshotOCRRespectsOriginAndPreservesClipboardOnFailure": "passed",
                 "systemOCRPixelFixtureRoutesToClipboardAndTranslation": "passed",
+                "matchedLocalOCRBoundsAndSerialBatchRecovery": "passed",
                 "fieldNamesTranslateWithoutChangingSourceOrEmbeddedCode": "passed",
                 "automaticTargetManualOverrideAndOCR": "passed",
                 "translationHistoryRecordsCompletedResultsAndRestoresOffline": "passed",
@@ -609,6 +611,53 @@ import AppKit
         try require(payload == ["user ID", "created At"], "批量翻译请求没有按顺序处理独立字段名")
         CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"[\"用户编号\",\"创建时间\"]"},"finish_reason":"stop"}]}"#)
         try require(try await batch.value == ["用户编号", blocks[1], "创建时间", blocks[3]], "批量译文的顺序、网址或数字不符")
+    }
+
+    private static func verifyPositionedScreenshotTranslation(model: AppModel, client: EngineClient, config: EngineConfig) async throws {
+        model.settings.ocr = config
+        model.settings.translation = config
+        model.sourceLanguage = "en"
+        model.targetLanguage = "zh-Hans"
+        let image = try filePathFixture(lines: ["Read the second page."])
+        for (modelText, matches) in [("Read  the second page.", true), ("Read the fifth page.", false)] {
+            let index = CatalogFixtureProtocol.count
+            let capture = Task { try await model.translateImageInPlace(image) }
+            defer { capture.cancel() }
+            try await wait { CatalogFixtureProtocol.count > index }
+            respondWithText(modelText, at: index)
+            try await wait { CatalogFixtureProtocol.count > index + 1 }
+            try require(try chatMessage(at: index + 1, role: "user") == modelText, "位置核对改变了 OCR 模型提供的原文")
+            respondWithText("阅读指定页面。", at: index + 1)
+            let overlay = try await capture.value
+            try require(overlay.sourceText == modelText && overlay.translatedText == "阅读指定页面。" &&
+                        overlay.blocks.count == (matches ? 1 : 0), "本地 OCR 的译文丢失或使用了错误的文字位置")
+        }
+        for count in [2, 7] {
+            let inputs = (1...count).map { "Open page \($0)." }
+            let index = CatalogFixtureProtocol.count
+            let batch = Task { try await client.translateBlocks(inputs, source: "en", target: "zh-Hans", config: config,
+                                                                credential: "", localOnly: true) }
+            defer { batch.cancel() }
+            try await wait { CatalogFixtureProtocol.count > index }
+            let expected = (1...count).map { "打开第\($0)页。" }
+            let alreadyTranslated: Int
+            if count == 2 {
+                CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"[\"打开第1页。\",\"\"]"},"finish_reason":"stop"}]}"#)
+                alreadyTranslated = 1
+            } else {
+                respondWithText("Unexpected batch format", at: index)
+                alreadyTranslated = 0
+            }
+            for offset in alreadyTranslated..<count {
+                let retry = index + 1 + offset - alreadyTranslated
+                try await wait { CatalogFixtureProtocol.count > retry }
+                try require(CatalogFixtureProtocol.count == retry + 1 && (try chatMessage(at: retry, role: "user")) == inputs[offset],
+                            "分段重试必须串行处理并保持原段顺序")
+                respondWithText(expected[offset], at: retry)
+            }
+            try require(try await batch.value == expected && CatalogFixtureProtocol.count == index + 1 + count - alreadyTranslated,
+                        "异常批次重试没有保留全部译文位置")
+        }
     }
 
     private static func respondWithText(_ text: String, at index: Int) {

@@ -19,31 +19,28 @@ struct ScrollCaptureToolbar: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        CaptureFloatingToolbar(skin: session.toolbarSkin, spacing: AppStyle.Space.xs) {
             ScrollToolbarDragHandle { session.dragToolbar($0, beginning: $1) }
                 .frame(width: 14, height: 32)
             moveAndPreviewControl
             directionButton
             Divider().frame(height: 22).padding(.horizontal, 2)
             SettingsTabs(title: "长截图方向", selection: axisBinding,
-                         options: ScrollCaptureAxis.allCases.map { SettingsTab(value: $0, title: $0.title) })
+                         options: ScrollCaptureAxis.allCases.map { SettingsTab(value: $0, title: $0.title) }, compact: true)
                 .frame(width: 90).disabled(!configuring)
             autoScrollButton
             cropButton
             playbackButton
-            toolbarButton(symbol: "pencil", title: "编辑长截图 (E)", width: 28) { session.requestFinish(action: .edit) }
+            CaptureChromeButton(symbol: "pencil", title: "编辑长截图 (E)") { session.requestFinish(action: .edit) }
                 .disabled(!collecting)
-            toolbarButton(symbol: "pin", title: "贴图 (⌘T)", width: 28) { session.requestFinish(action: .pin) }
+            CaptureChromeButton(symbol: "pin", title: "贴图 (⌘T)") { session.requestFinish(action: .pin) }
                 .disabled(!collecting)
-            toolbarButton(symbol: "square.and.arrow.down", title: "保存长截图 (⌘S)", width: 28) { session.requestFinish(action: .save) }
+            CaptureChromeButton(symbol: "square.and.arrow.down", title: "保存长截图 (⌘S)") { session.requestFinish(action: .save) }
                 .disabled(!collecting)
-            toolbarButton(symbol: "document.on.document", title: "复制长截图并关闭 (⌘C)", selected: true, width: 28) { session.requestFinish(action: .copy) }
+            CaptureChromeButton(symbol: "document.on.document", title: "复制长截图并关闭 (⌘C)", selected: true) { session.requestFinish(action: .copy) }
                 .disabled(!collecting)
-            toolbarButton(symbol: "xmark", title: "取消长截图 (Esc)", width: 28) { session.cancel() }
+            CaptureChromeButton(symbol: "xmark", title: "取消长截图 (Esc)") { session.cancel() }
         }
-        .padding(8)
-        .modifier(CaptureToolbarSurface())
-        .fixedSize(horizontal: true, vertical: true)
         .confirmationDialog("切换方向将重新开始当前长图", isPresented: overlayBinding(.axis), titleVisibility: .visible) {
             Button("切换并重新开始", role: .destructive) {
                 if let pendingAxis { session.setAxis(pendingAxis) }
@@ -92,7 +89,7 @@ struct ScrollCaptureToolbar: View {
     }
 
     private var directionButton: some View {
-        InterfaceIcon(symbol: "arrow.up", size: 17).rotationEffect(.degrees(directionRotation))
+        CaptureSkinGlyph(symbol: "arrow.up", size: AppStyle.Size.icon).rotationEffect(.degrees(directionRotation))
             .frame(width: 24, height: 32)
             .foregroundStyle(.secondary)
             .help("当前滚动方向：\(directionTitle)")
@@ -100,68 +97,78 @@ struct ScrollCaptureToolbar: View {
     }
 
     private var autoScrollButton: some View {
-        toolbarButton(
+        CaptureChromeButton(
             symbol: "auto-scroll",
             title: session.autoScrolling ? "停止自动滚动 (A)" : "自动滚动 (A)",
-            selected: session.autoScrolling,
-            width: 28
+            selected: session.autoScrolling
         ) { session.toggleAutoScroll() }
-        .popover(isPresented: overlayBinding(.autoScrollPermission), arrowEdge: .bottom) {
+        .modifier(ScrollCapturePopup(title: "自动滚动需要辅助功能权限", skin: session.toolbarSkin, isPresented: overlayBinding(.autoScrollPermission)) {
             autoScrollPermissionPopover
-        }
+        })
         .disabled(!configuring)
     }
 
     private var cropButton: some View {
-        toolbarButton(symbol: "crop", title: "裁剪长截图 (J / K)", selected: session.presentedOverlay == .crop, width: 28) {
+        CaptureChromeButton(symbol: "crop", title: "裁剪长截图 (J / K)", selected: session.presentedOverlay == .crop) {
             session.toggleOverlay(.crop)
         }
-        .popover(isPresented: overlayBinding(.crop), arrowEdge: .bottom) { cropOptions }
+        .modifier(ScrollCapturePopup(title: "裁剪长截图", skin: session.toolbarSkin, isPresented: overlayBinding(.crop)) { cropOptions })
         .disabled(session.phase == .starting || session.phase == .finishing)
     }
 
     @ViewBuilder private var playbackButton: some View {
         if session.phase == .starting || session.phase == .finishing {
-            ProgressView().controlSize(.small).frame(width: 28, height: 32)
+            ProgressView().controlSize(.small).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
                 .help(session.phase == .starting ? "正在准备长截图" : "正在生成长截图")
                 .accessibilityLabel(session.phase == .starting ? "正在准备长截图" : "正在生成长截图")
         } else {
-            toolbarButton(symbol: session.phase == .capturing ? "pause.fill" : "play.fill",
+            CaptureChromeButton(symbol: session.phase == .capturing ? "pause.fill" : "play.fill",
                           title: ready ? "开始长截图 (L)" : session.phase == .capturing ? "暂停长截图 (L)" : "继续长截图 (L)",
-                          selected: session.phase == .capturing,
-                          width: 28) {
+                          selected: session.phase == .capturing) {
                 if ready { session.start() } else { session.pauseOrResume() }
             }.disabled(!configuring)
         }
     }
 
     private var autoScrollPermissionPopover: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            Text("自动滚动需要辅助功能权限").font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: AppStyle.Space.md) {
+            Text("自动滚动需要辅助功能权限").font(AppStyle.Fonts.heading)
             Text("授权后，InkTray 可在按 A 或点击自动滚动时向目标窗口发送平滑滚轮事件；你也可以随时直接手动滚动。")
-                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button("打开系统设置…") {
+                .font(AppStyle.Fonts.compact).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: AppStyle.Space.sm) {
+                permissionButton("打开系统设置…", primary: true) {
                     session.openAutoScrollSettings()
                     session.setOverlay(.autoScrollPermission, isPresented: false)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.small).interactivePointer()
-                Button("继续手动滚动") {
+                permissionButton("继续手动滚动") {
                     session.setOverlay(.autoScrollPermission, isPresented: false)
                 }
-                .controlSize(.small).interactivePointer()
                 Spacer(minLength: 0)
             }
         }
-        .padding(14).frame(width: 268)
+        .padding(AppStyle.Space.lg).frame(width: 268)
         .background(ScrollCapturePopoverWindowProbe { session.registerPopoverWindow($0, for: .autoScrollPermission) })
     }
 
+    private func permissionButton(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {
+        let glass = session.toolbarSkin == .glass
+        return Button(action: action) {
+            Text(title)
+                .padding(.horizontal, glass ? AppStyle.Space.sm : 0)
+                .frame(height: glass ? 26 : nil)
+                .contentShape(Rectangle())
+        }
+        .scrollOptionButton(glass: glass) { button in
+            if primary { button.buttonStyle(.borderedProminent) } else { button }
+        }
+        .controlSize(.small).interactivePointer()
+    }
+
     private var cropOptions: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("裁剪长截图").font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: AppStyle.Space.md) {
+            Text("裁剪长截图").font(AppStyle.Fonts.heading)
             Text("框选范围之外的画面始终不会进入成品。")
-                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
             VStack(spacing: 2) {
                 cropAction(session.axis == .vertical ? "裁剪顶部" : "裁剪左侧",
                            keyHint: "J", symbol: "arrow.up", rotation: session.axis == .vertical ? 0 : -90) {
@@ -173,33 +180,64 @@ struct ScrollCaptureToolbar: View {
                 }
             }.disabled(!canCrop)
             Text("以当前框选画面为界，裁掉开头或结尾多余内容。")
-                .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             ScrollCaptureFixedEdges(session: session)
-        }.padding(14).frame(width: 260)
+        }.padding(AppStyle.Space.lg).frame(width: 260)
             .background(ScrollCapturePopoverWindowProbe { session.registerPopoverWindow($0, for: .crop) })
     }
 
     private func cropAction(_ title: String, keyHint: String, symbol: String, rotation: Double = 0, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                InterfaceIcon(symbol: symbol, size: 14).rotationEffect(.degrees(rotation))
+            HStack(spacing: AppStyle.Space.sm) {
+                CaptureSkinGlyph(symbol: symbol, size: 14).rotationEffect(.degrees(rotation))
                 Text(title)
                 Spacer()
                 Text(keyHint)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 5).padding(.vertical, 1.5)
-                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
-            }.frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(IconButtonStyle()).font(.system(size: 11)).accessibilityLabel("\(title)，快捷键 \(keyHint)")
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: AppStyle.Radius.small))
+            }
+            .padding(.horizontal, session.toolbarSkin == .glass ? AppStyle.Space.sm : 0)
+            .frame(height: 28).contentShape(Rectangle())
+        }
+        .scrollOptionButton(glass: session.toolbarSkin == .glass) { $0.captureToolbarButton() }
+        .font(AppStyle.Fonts.compact).accessibilityLabel("\(title)，快捷键 \(keyHint)")
     }
+}
 
-    private func toolbarButton(symbol: String, title: String, selected: Bool = false, width: CGFloat = 28,
-                               action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            InterfaceIcon(symbol: symbol, size: 17).frame(width: width, height: 32).contentShape(Rectangle())
-        }.buttonStyle(IconButtonStyle(selected: selected)).help(title).accessibilityLabel(title)
+private extension View {
+    @ViewBuilder func scrollOptionButton<Standard: View>(glass: Bool, selected: Bool = false,
+                                                         @ViewBuilder standard: (Self) -> Standard) -> some View {
+        if glass { buttonStyle(CaptureGlassOptionButtonStyle(selected: selected)).interactivePointer() }
+        else { standard(self) }
+    }
+}
+
+private struct ScrollCapturePopup<Options: View>: ViewModifier {
+    let title: String
+    let skin: CaptureSkin
+    @Binding var isPresented: Bool
+    @ViewBuilder var options: () -> Options
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if skin == .glass {
+            content.background {
+                if isPresented {
+                    CaptureGlassPopover(title: title, options: options(), dismiss: { isPresented = false })
+                }
+            }
+        } else {
+            content.popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                options().background {
+                    if skin == .cat {
+                        Color.clear.modifier(CaptureToolbarSurface(cornerRadius: AppStyle.Radius.panel))
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -331,10 +369,10 @@ private struct ScrollSelectionMoveButton: NSViewRepresentable {
             bgColor = NSColor.labelColor.withAlphaComponent(0.05)
         }
         bgColor.setFill()
-        NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
+        NSBezierPath(roundedRect: pill, xRadius: AppStyle.Radius.control, yRadius: AppStyle.Radius.control).fill()
 
         let fg: NSColor = (isDragging || pressed) ? .controlAccentColor : .secondaryLabelColor
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: AppStyle.Fonts.compactPointSize, weight: .medium)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
         let textSize = (text as NSString).size(withAttributes: attrs)
         let iconSize: CGFloat = 13
@@ -390,23 +428,28 @@ private struct ScrollCaptureFixedEdges: View {
         VStack(alignment: .leading, spacing: 9) {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 6) {
-                    InterfaceIcon(symbol: "chevron.down", size: 10).rotationEffect(.degrees(expanded ? 0 : -90))
+                    CaptureSkinGlyph(symbol: "chevron.down", size: 10).rotationEffect(.degrees(expanded ? 0 : -90))
                     Text("裁掉固定边缘")
                     Spacer()
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).interactivePointer().font(.system(size: 11))
+                }
+                .padding(.horizontal, session.toolbarSkin == .glass ? AppStyle.Space.sm : 0)
+                .frame(height: session.toolbarSkin == .glass ? 28 : nil)
+                .contentShape(Rectangle())
+            }
+            .scrollOptionButton(glass: session.toolbarSkin == .glass, selected: expanded) { $0.buttonStyle(.plain) }
+                .interactivePointer().font(AppStyle.Fonts.compact)
                 .accessibilityLabel("裁掉固定边缘").accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded {
-                HStack(spacing: 8) {
+                HStack(spacing: AppStyle.Space.sm) {
                     insetField("上", key: \.top)
                     insetField("下", key: \.bottom)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: AppStyle.Space.sm) {
                     insetField("左", key: \.left)
                     insetField("右", key: \.right)
                 }
                 Text(session.phase == .ready ? "以像素计，排除固定工具栏、输入框或滚动条。" : "先通过更多操作重新开始，再调整固定边缘。")
-                    .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -422,11 +465,11 @@ private struct ScrollCaptureCompactInsetField: View {
     @ScrollToolbarState private var editing = false
     var body: some View {
         HStack(spacing: 6) {
-            Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(title).font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
             NumericInputField(value: Binding(get: { CGFloat(session.insets[keyPath: key]) }, set: { session.setInset(key, value: Int($0.rounded())) }),
                               range: 0...50_000, label: "裁掉固定\(title)边缘像素", editing: $editing)
-                .frame(width: 62, height: 23).padding(.horizontal, 5)
-                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+                .frame(width: 62).padding(.horizontal, 5)
+                .modifier(CaptureNumericFieldSurface(editing: editing))
         }
     }
 }

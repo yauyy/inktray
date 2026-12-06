@@ -6,6 +6,9 @@ struct RecognizedTextBlock: Equatable, Sendable {
     /// Normalized bounding box in top-left origin coordinates [0, 1] relative to the original image.
     let normalizedRect: CGRect
     let text: String
+    var lineRects: [CGRect] = []
+
+    var sourceLineRects: [CGRect] { lineRects.isEmpty ? [normalizedRect] : lineRects }
 }
 
 /// Local Vision OCR. Preparation never edits the document or retrieves pixels
@@ -138,38 +141,80 @@ enum SystemOCR {
         }
         struct Group {
             var rect: CGRect
-            var lastLineRect: CGRect
-            var lines: [String]
+            var lines: [RecognizedTextBlock]
         }
         var groups: [Group] = []
         for line in sorted {
             let r = line.normalizedRect
             var merged = false
             for idx in groups.indices.reversed() {
-                let prev = groups[idx].lastLineRect
+                guard let prev = groups[idx].lines.last?.normalizedRect else { continue }
                 let verticalGap = r.minY - prev.maxY
                 let refHeight = max(prev.height, r.height)
                 let heightRatio = r.height / max(0.0001, prev.height)
                 let horizontalOverlap = min(groups[idx].rect.maxX, r.maxX) - max(groups[idx].rect.minX, r.minX)
-                let leftAligned = abs(r.minX - groups[idx].rect.minX) <= max(0.06, refHeight * 2.5)
                 if verticalGap >= -refHeight * 0.25 &&
                     verticalGap <= refHeight * 0.85 &&
                     heightRatio >= 0.55 && heightRatio <= 1.8 &&
-                    (horizontalOverlap > 0 || leftAligned) {
+                    horizontalOverlap >= min(groups[idx].rect.width, r.width) * 0.30 {
                     groups[idx].rect = groups[idx].rect.union(r)
-                    groups[idx].lastLineRect = r
-                    groups[idx].lines.append(line.text)
+                    groups[idx].lines.append(line)
                     merged = true
                     break
                 }
             }
             if !merged {
-                groups.append(Group(rect: r, lastLineRect: r, lines: [line.text]))
+                groups.append(Group(rect: r, lines: [line]))
             }
         }
         return groups.map { group in
-            let joined = joinLines(group.lines)
-            return RecognizedTextBlock(normalizedRect: group.rect, text: joined)
+            RecognizedTextBlock(normalizedRect: group.rect, text: joinLines(group.lines.map(\.text)),
+                                lineRects: group.lines.flatMap(\.sourceLineRects))
+        }
+    }
+
+    /// Match a text-only recognizer to the image in reading order. Keep the model's own
+    /// spelling, punctuation and whitespace, including where Vision read a letter differently.
+    static func locateModelText(_ text: String, using lines: [RecognizedTextBlock]) -> [RecognizedTextBlock]? {
+        guard !lines.isEmpty else { return nil }
+        let positions = text.indices.filter { !text[$0].isWhitespace }
+        func match(_ blocks: [RecognizedTextBlock]) -> [RecognizedTextBlock]? {
+            var offset = 0
+            var positioned: [RecognizedTextBlock] = []
+            var usedLetterCorrection = false
+            for block in blocks {
+                let start = offset
+                let letters = block.text.filter { !$0.isWhitespace }
+                let count = letters.count
+                for (index, char) in letters.enumerated() {
+                    guard offset < positions.count else { return nil }
+                    let modelChar = text[positions[offset]]
+                    if modelChar != char && equivalentGlyph(modelChar) != equivalentGlyph(char) {
+                        // One interior letter in a longer block may differ. The rest of the
+                        // screenshot, including numbers and the text on both sides, must agree.
+                        guard !usedLetterCorrection, count >= 8, index >= 2, index + 2 < count,
+                              char.isLetter, modelChar.isLetter, !char.isNumber, !modelChar.isNumber else { return nil }
+                        usedLetterCorrection = true
+                    }
+                    offset += 1
+                }
+                guard offset > start else { return nil }
+                let range = positions[start]...positions[offset - 1]
+                positioned.append(RecognizedTextBlock(normalizedRect: block.normalizedRect, text: String(text[range]),
+                                                      lineRects: block.sourceLineRects))
+            }
+            return offset == positions.count ? positioned : nil
+        }
+        // Vision's observation order can interleave columns differently from its paragraphs.
+        return match(mergeParagraphBlocks(lines)) ?? match(lines)
+    }
+
+    private static func equivalentGlyph(_ character: Character) -> String {
+        switch String(character).folding(options: .widthInsensitive, locale: nil) {
+        case "。": return "."
+        case "“", "”": return "\""
+        case "‘", "’": return "'"
+        case let literal: return literal
         }
     }
 

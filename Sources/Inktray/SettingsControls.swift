@@ -13,39 +13,128 @@ struct SettingsTabs<Value: Hashable>: View {
     let title: String
     @Binding var selection: Value
     let options: [SettingsTab<Value>]
+    var compact = false
+    @Environment(\.captureToolbarControls) private var controls
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
     @Environment(\.isEnabled) private var enabled
-    @Namespace private var selectionAnimation
+    @Namespace private var compactAnimation
+    @FocusState private var focusedValue: Value?
+
+    private var compactFill: Color {
+        switch controls.skin {
+        case .system: Color(nsColor: .controlBackgroundColor)
+        case .cat: Color(red: 0.95, green: 0.72, blue: 0.50)
+        case .glass: CaptureGlassPalette.restingFill(dark: controls.dark, increasedContrast: controls.increasedContrast)
+        }
+    }
+
+    private func ink(selected: Bool) -> Color {
+        guard enabled else { return .secondary }
+        guard compact else { return selected || contrast == .increased ? .primary : .secondary }
+        guard selected else { return .primary }
+        switch controls.skin {
+        case .system: return .primary
+        case .cat: return Color(red: 0.28, green: 0.18, blue: 0.11)
+        case .glass: return controls.accent
+        }
+    }
+
+    /// A group sizes to its widest selected label so choosing a new tab never moves the track.
+    private var fittedSegmentWidth: CGFloat? {
+        guard !compact else { return nil }
+        let font = NSFont.systemFont(ofSize: AppStyle.Fonts.bodyPointSize, weight: .medium)
+        let widest = options.map { ($0.title as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return max(52, ceil(widest) + 2 * AppStyle.Space.lg)
+    }
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+        let segmentWidth = fittedSegmentWidth
+        let radius: CGFloat = compact ? (controls.skin == .glass ? 14 : 6) : AppStyle.Radius.control - 3
+        let height = compact ? 28 : AppStyle.Size.control - 6
+        HStack(spacing: compact ? 2 : 0) {
+            ForEach(Array(options.enumerated()), id: \.element.value) { index, option in
+                let selected = selection == option.value
                 Button { selection = option.value } label: {
                     Text(option.title)
-                        .font(.system(size: 12, weight: selection == option.value ? .medium : .regular))
-                        .foregroundStyle(enabled ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .font((compact ? AppStyle.Fonts.compact : AppStyle.Fonts.body).weight(selected ? .medium : .regular))
+                        .foregroundStyle(ink(selected: selected))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .frame(width: segmentWidth, height: height)
                         .background {
-                            if selection == option.value {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color(nsColor: .controlBackgroundColor))
+                            if compact && selected {
+                                RoundedRectangle(cornerRadius: radius)
+                                    .fill(compactFill)
                                     .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
-                                    .matchedGeometryEffect(id: "selection", in: selectionAnimation)
+                                    .matchedGeometryEffect(id: "selection", in: compactAnimation)
                             }
                         }
-                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                        .modifier(KeyboardFocusOutline(focused: focusedValue == option.value, radius: radius))
                 }
                 .buttonStyle(.plain)
                 .interactivePointer()
+                .focusable(interactions: .edit)
+                .focused($focusedValue, equals: option.value)
+                .focusEffectDisabled(!compact)
+                .onKeyPress(keys: [.space, .return]) { _ in
+                    guard enabled else { return .ignored }
+                    selection = option.value
+                    return .handled
+                }
+                .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
+                    guard enabled else { return .ignored }
+                    let forward = (key.key == .rightArrow) == (direction == .leftToRight)
+                    let next = options[(index + (forward ? 1 : -1) + options.count) % options.count].value
+                    selection = next
+                    focusedValue = next
+                    return .handled
+                }
                 .accessibilityLabel("\(title)，\(option.title)")
-                .accessibilityAddTraits(selection == option.value ? .isSelected : [])
+                .accessibilityIdentifier("settings-tab-\(title)-\(option.title)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .background { if !compact { selectionSlide } }
         .padding(3)
-        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selection)
+        .background {
+            if compact {
+                RoundedRectangle(cornerRadius: radius + 2)
+                    .fill(Color.primary.opacity(controls.skin == .glass ? 0.035 : 0.065))
+            } else {
+                let track = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
+                track.fill(Color.primary.opacity(scheme == .dark ? 0.085 : 0.055))
+                    .overlay {
+                        if contrast == .increased { track.strokeBorder(Color.primary.opacity(0.44), lineWidth: 1) }
+                    }
+            }
+        }
+        .animation(compact && !reduceMotion ? .easeInOut(duration: 0.18) : nil, value: selection)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
+        .accessibilityIdentifier("settings-tabs-\(title)")
+    }
+
+    private var selectionSlide: some View {
+        GeometryReader { geometry in
+            if let index = options.firstIndex(where: { $0.value == selection }) {
+                let width = geometry.size.width / CGFloat(options.count)
+                let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control - 3, style: .continuous)
+                shape.fill(scheme == .dark ? Color(white: 0.33) : Color.white)
+                    .overlay {
+                        shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.58 : 0.085), lineWidth: 1)
+                    }
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.18 : 0.09), radius: 1.3, y: 0.7)
+                    .frame(width: width, height: geometry.size.height)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .offset(x: (direction == .leftToRight ? 1 : -1) * CGFloat(index) * width)
+                    .animation(reduceMotion ? nil : .timingCurve(0.22, 0.78, 0.26, 1, duration: 0.24), value: index)
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -64,13 +153,14 @@ struct SettingsDisclosure<Content: View>: View {
                         .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(expanded ? 0 : -90))
                         .foregroundStyle(.secondary)
-                    Text(title).font(.system(size: 12))
+                    Text(title).font(AppStyle.Fonts.body)
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, minHeight: 42)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .appControlFocus(radius: AppStyle.Radius.control)
             .interactivePointer()
             .accessibilityLabel(title)
             .accessibilityValue(expanded ? "已展开" : "已折叠")
@@ -90,21 +180,17 @@ struct AnchoredColorPicker: View {
 
     var body: some View {
         Button { showingPalette.toggle() } label: {
-            RoundedRectangle(cornerRadius: 5)
-                .fill(Color(nsColor: PinAppearance.color(hex)))
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
-                .frame(width: 38, height: 24)
-                .padding(3)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(RoundedRectangle(cornerRadius: 7))
+            AppMenuLabel(value: hex.uppercased(), swatch: Color(nsColor: PinAppearance.color(hex)))
+                .frame(width: 140)
         }
         .buttonStyle(.plain)
+        .appControlFocus(radius: AppStyle.Radius.control)
         .interactivePointer()
         .help("选择\(title)")
         .accessibilityLabel(title)
         .accessibilityValue(hex)
         .popover(isPresented: $showingPalette, arrowEdge: .bottom) {
-            SettingsColorPalette(title: title, hex: $hex)
+            SettingsColorPalette(title: title, hex: $hex).modifier(KeyboardFocusPresentation())
         }
     }
 }
@@ -118,13 +204,13 @@ private struct SettingsColorPalette: View {
     private let presets = ["#2F80E7", "#F75A56", "#F1A33C", "#EBCB45", "#57B979", "#8865DC", "#17191D", "#FFFFFF"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.md) {
             HStack {
-                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(title).font(AppStyle.Fonts.heading)
                 Spacer()
                 Button { dismiss() } label: {
-                    InterfaceIcon(symbol: "xmark").font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 22)
-                }.buttonStyle(.plain).interactivePointer().accessibilityLabel("关闭调色板")
+                    InterfaceIcon(symbol: "xmark", size: 12).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
+                }.buttonStyle(.plain).appControlFocus(radius: 5).interactivePointer().accessibilityLabel("关闭调色板")
             }
             HStack(spacing: 8) {
                 ForEach(presets, id: \.self) { preset in
@@ -141,7 +227,7 @@ private struct SettingsColorPalette: View {
                             }
                             .frame(width: 24, height: 24)
                             .contentShape(RoundedRectangle(cornerRadius: 5))
-                    }.buttonStyle(.plain).interactivePointer().accessibilityLabel("选择颜色 \(preset)")
+                    }.buttonStyle(.plain).appControlFocus(radius: 5).interactivePointer().accessibilityLabel("选择颜色 \(preset)")
                 }
             }
             Divider()
@@ -155,7 +241,7 @@ private struct SettingsColorPalette: View {
                     .frame(width: 34, height: 26)
                 TextField("#RRGGBB", text: $draft)
                     .font(.system(size: 12, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
+                    .appFormField()
                     .accessibilityLabel("十六进制颜色")
                     .onSubmit { applyDraft() }
                     .onChange(of: draft) {
@@ -163,12 +249,12 @@ private struct SettingsColorPalette: View {
                         if let valid = normalizedHex(draft), valid != hex { hex = valid }
                     }
                 Button("完成") { if applyDraft() { dismiss() } }
-                    .interactivePointer()
+                    .appActionButton(prominent: true)
                     .keyboardShortcut(.defaultAction)
             }
             if invalidInput {
                 Text("请输入 6 位十六进制颜色，例如 #2F80E7。")
-                    .font(.system(size: 10)).foregroundStyle(.red)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.red)
             }
         }
         .padding(16)

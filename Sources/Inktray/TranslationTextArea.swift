@@ -68,8 +68,8 @@ struct TranslationTextArea: NSViewRepresentable {
         input.textContainer?.widthTracksTextView = true
         input.textContainer?.heightTracksTextView = false
         input.textContainer?.lineFragmentPadding = 0
-        input.textContainerInset = NSSize(width: 18, height: 10)
-        input.font = .systemFont(ofSize: 18)
+        input.textContainerInset = NSSize(width: AppStyle.Space.lg, height: AppStyle.Space.sm)
+        input.font = .systemFont(ofSize: AppStyle.Fonts.readingPointSize)
         input.textColor = .labelColor
         input.insertionPointColor = .controlAccentColor
         input.backgroundColor = .clear
@@ -152,7 +152,7 @@ struct TranslationTextArea: NSViewRepresentable {
         // Drawing with the same text system also shares its font metrics and
         // first-line origin; a SwiftUI overlay has a different baseline.
         let storage = NSTextStorage(string: placeholder, attributes: [
-            .font: font ?? NSFont.systemFont(ofSize: 18),
+            .font: font ?? NSFont.systemFont(ofSize: AppStyle.Fonts.readingPointSize),
             .foregroundColor: NSColor.placeholderTextColor
         ])
         let layout = NSLayoutManager()

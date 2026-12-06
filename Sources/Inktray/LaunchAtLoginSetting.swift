@@ -11,8 +11,7 @@ struct LaunchAtLoginSetting: View {
             HStack(spacing: 12) {
                 if item.showsSystemSettings {
                     Button("打开登录项") { SMAppService.openSystemSettingsLoginItems() }
-                        .buttonStyle(.link)
-                        .interactivePointer()
+                        .appActionButton()
                 }
                 Toggle("登录时启动", isOn: Binding(get: { item.registered }, set: item.setEnabled))
                     .labelsHidden()

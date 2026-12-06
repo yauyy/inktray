@@ -9,6 +9,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     enum Overlay: Equatable { case crop, axis, autoScrollPermission }
 
     @Published private(set) var phase = Phase.ready
+    @Published private(set) var toolbarSkin: CaptureSkin
     @Published private(set) var presentedOverlay: Overlay?
     @Published private(set) var axis: ScrollCaptureAxis
     @Published private(set) var insets = ScrollCaptureInsets()
@@ -79,6 +80,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
 
     init(region: CaptureMediaRegion, initialImage: CGImage,
          defaultAxis: ScrollCaptureAxis = .vertical,
+         toolbarSkin: CaptureSkin = .system,
          automaticCrop: Bool = false,
          targetApplication: NSRunningApplication? = nil,
          autoScrollEnvironment: ScrollCaptureAutoScroller.Environment? = nil,
@@ -86,11 +88,18 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         self.region = region
         self.initialImage = initialImage
         self.axis = defaultAxis
+        self.toolbarSkin = toolbarSkin
         self.automaticCrop = automaticCrop
         self.targetApplication = targetApplication
         self.autoScrollEnvironment = autoScrollEnvironment
         self.captureRegion = captureRegion
         self.autoScroller = ScrollCaptureAutoScroller(region: region, environment: autoScrollEnvironment)
+    }
+
+    func updateToolbarSkin(_ skin: CaptureSkin) {
+        guard toolbarSkin != skin else { return }
+        toolbarSkin = skin
+        scheduleOverlayLayout(reposition: false)
     }
 
     var isActive: Bool { phase != .finished && phase != .cancelled }
@@ -893,15 +902,21 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         let size = hosting.fittingSize
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
         panel.setContentSize(size)
-        let area = (region.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 8, dy: 8) ?? region.screenFrame.insetBy(dx: 8, dy: 8)
+        let screen = (region.screen ?? NSScreen.main)?.visibleFrame ?? region.screenFrame
+        let area = screen.insetBy(dx: CaptureChromeLayout.margin, dy: CaptureChromeLayout.margin)
+        // The panel includes clear space around the glass. Anchor and clamp the visible plate.
+        let dx = toolbarSkin == .glass ? CaptureChromeLayout.glassExpansionInset : 0
+        let dy = toolbarSkin == .glass ? CaptureChromeLayout.glassVerticalInset : 0
+        let panelArea = area.insetBy(dx: -dx, dy: -dy)
+        let gap = CaptureChromeLayout.selectionGap
         var origin = manualOrigin ?? panel.frame.origin
         if reposition || manualOrigin == nil {
-            origin.x = region.rect.maxX - panel.frame.width
-            origin.y = region.rect.minY - 10 - panel.frame.height
-            if origin.y < area.minY { origin.y = region.rect.maxY + 10 }
+            origin.x = region.rect.maxX - panel.frame.width + dx
+            origin.y = region.rect.minY - gap - panel.frame.height + dy
+            if origin.y < panelArea.minY { origin.y = region.rect.maxY + gap - dy }
         }
-        origin.x = min(max(area.minX, origin.x), max(area.minX, area.maxX - panel.frame.width))
-        origin.y = min(max(area.minY, origin.y), max(area.minY, area.maxY - panel.frame.height))
+        origin.x = min(max(panelArea.minX, origin.x), max(panelArea.minX, panelArea.maxX - panel.frame.width))
+        origin.y = min(max(panelArea.minY, origin.y), max(panelArea.minY, panelArea.maxY - panel.frame.height))
         panel.setFrameOrigin(origin)
         let previewFrame = positionPreview(in: area, avoiding: panel.frame)
         var avoidRects = [panel.frame]

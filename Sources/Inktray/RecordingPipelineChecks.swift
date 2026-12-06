@@ -13,9 +13,23 @@ import ImageIO
         var options = RecordingOptions()
         try require(try options.encodedPixelSize(for: CGSize(width: 33, height: 15)) == CGSize(width: 34, height: 16),
                     "Odd selection pixels were cropped instead of padded")
-        try require(try options.encodedPixelSize(for: CGSize(width: 5120, height: 2880)) == CGSize(width: 1920, height: 1080),
+        let retinaSelection = CGSize(width: 5120, height: 2880)
+        try require(try options.encodedPixelSize(for: retinaSelection) == retinaSelection,
+                    "Default video resolution changed the selected pixel size")
+        options.format = .gif
+        try require(try options.encodedPixelSize(for: retinaSelection) == CGSize(width: 1920, height: 1080),
+                    "Switching to GIF did not choose its supported default resolution")
+        options.maxLongEdge = nil
+        do { _ = try options.encodedPixelSize(for: retinaSelection); throw failure("Oversized original GIF was accepted") }
+        catch { try require(error.localizedDescription.contains("1920"), "Oversized GIF did not explain the size limit") }
+        options.format = .mp4
+        try require(try options.encodedPixelSize(for: retinaSelection) == retinaSelection,
+                    "Switching back to MP4 lost the original recording resolution")
+        options.maxLongEdge = 1920
+        try require(try options.encodedPixelSize(for: retinaSelection) == CGSize(width: 1920, height: 1080),
                     "Configured maximum edge did not keep the selected aspect ratio")
-        options.format = .gif; options.systemAudio = true
+        options.format = .gif
+        options.systemAudio = true
         do { _ = try options.encodedPixelSize(for: CGSize(width: 320, height: 200)); throw failure("GIF accepted an audio source") }
         catch { try require(error.localizedDescription.contains("GIF"), "GIF audio validation did not explain the problem") }
         options = RecordingOptions()

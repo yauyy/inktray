@@ -10,10 +10,10 @@ import UniformTypeIdentifiers
     let session = RecordingSession()
     private(set) var annotationDocument: ImageDocument?
     @Published var options: RecordingOptions {
-        didSet { DispatchQueue.main.async { [weak self] in self?.positionPanel() } }
+        didSet { scheduleToolbarLayout() }
     }
     @Published var countdownSeconds = 0 {
-        didSet { DispatchQueue.main.async { [weak self] in self?.positionPanel() } }
+        didSet { scheduleToolbarLayout() }
     }
     @Published private(set) var countdownRemaining: Int?
     @Published private(set) var isWorking = false
@@ -21,14 +21,13 @@ import UniformTypeIdentifiers
     @Published private(set) var isCopying = false
     @Published private(set) var didCopy = false
     @Published private(set) var notice: String? {
-        didSet {
-            if previewPanel != nil { DispatchQueue.main.async { [weak self] in self?.positionPanel() } }
-        }
+        didSet { scheduleToolbarLayout() }
     }
     @Published private(set) var savedURL: URL?
     @Published private(set) var isPinned = false
     @Published private(set) var isSelectedPin = false
     @Published private(set) var pinAppearance: PinAppearance
+    @Published private(set) var toolbarSkin: CaptureSkin
     var onClose: (() -> Void)?
     var onReselect: (() -> Void)?
     var onPin: (() -> Void)?
@@ -54,12 +53,14 @@ import UniformTypeIdentifiers
     private var keepTemporaryExport = false
     private var isClosed = false
     private var dragOrigin = CGPoint.zero
-    private var manualOrigin: CGPoint?
+    private var toolbarOffset: CGPoint?
+    private var toolbarLayoutPending = false
 
     init(region: CaptureMediaRegion, annotationDocument: ImageDocument, options: RecordingOptions = RecordingOptions(),
-         pinAppearance: PinAppearance = PinAppearance()) {
+         pinAppearance: PinAppearance = PinAppearance(), toolbarSkin: CaptureSkin = .system) {
         self.region = region; self.options = options; self.annotationDocument = annotationDocument
         self.pinAppearance = pinAppearance.normalized
+        self.toolbarSkin = toolbarSkin
         super.init()
         session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         session.$state.dropFirst().sink { [weak self] _ in
@@ -110,7 +111,7 @@ import UniformTypeIdentifiers
         }
         if panel == nil {
             let panel = makeControlPanel(title: "InkTray 录制")
-            panel.contentView = NSHostingView(rootView: RecordingToolbarView(controller: self))
+            panel.contentView = toolbarHost(RecordingToolbarView(controller: self))
             self.panel = panel
             makeOutline()
             makeAnnotationPanels()
@@ -248,14 +249,27 @@ import UniformTypeIdentifiers
         if playback?.isPlaying == true { playback?.toggle() }
         isPinned = true
         panel?.orderOut(nil)
+        previewPanel.hasShadow = pinAppearance.shadowEnabled
         previewPanel.makeKeyAndOrderFront(nil)
         syncPinSelection(for: previewPanel)
         onPin?()
     }
 
+    func updateToolbarSkin(_ skin: CaptureSkin) {
+        guard toolbarSkin != skin else { return }
+        toolbarSkin = skin
+        if let host = annotationOptionsPanel?.contentView as? NSHostingView<CaptureAnnotationOptionsView> {
+            host.rootView.skinOverride = skin
+        }
+        scheduleToolbarLayout()
+    }
+
     func updatePinAppearance(_ appearance: PinAppearance) {
         let normalized = appearance.normalized
-        if pinAppearance != normalized { pinAppearance = normalized }
+        if pinAppearance != normalized {
+            pinAppearance = normalized
+            if isPinned { previewPanel?.hasShadow = normalized.shadowEnabled }
+        }
     }
 
     private func syncPinSelection(for window: NSWindow?) {
@@ -368,20 +382,22 @@ import UniformTypeIdentifiers
 
     func dragToolbar(_ delta: CGPoint, beginning: Bool) {
         guard let panel else { return }
-        if beginning { dragOrigin = (previewPanel ?? panel).frame.origin }
+        if beginning {
+            dragOrigin = previewPanel?.frame.origin ?? RecordingToolbarLayout.visibleToolbar(panel.frame, skin: toolbarSkin).origin
+        }
         if let previewPanel {
             previewPanel.setFrameOrigin(CGPoint(x: dragOrigin.x + delta.x, y: dragOrigin.y - delta.y))
             positionPanel()
             return
         }
-        let proposed = CGRect(origin: CGPoint(x: dragOrigin.x + delta.x, y: dragOrigin.y - delta.y), size: panel.frame.size)
-        let frame = CaptureChromeLayout.clamped(proposed, in: visibleFrame); manualOrigin = frame.origin
-        panel.setFrame(frame, display: true)
-        positionAnnotationOptions()
+        toolbarOffset = CGPoint(x: dragOrigin.x + delta.x - region.rect.minX, y: dragOrigin.y - delta.y - region.rect.minY)
+        positionPanel()
+        let plate = RecordingToolbarLayout.visibleToolbar(panel.frame, skin: toolbarSkin)
+        toolbarOffset = CGPoint(x: plate.minX - region.rect.minX, y: plate.minY - region.rect.minY)
     }
 
     func resetToolbarPosition() {
-        manualOrigin = nil
+        toolbarOffset = nil
         if region.geometryIsCurrent { previewPanel?.setFrame(region.rect, display: true) }
         positionPanel()
     }
@@ -402,7 +418,7 @@ import UniformTypeIdentifiers
         if session.state == .finished, let artifact = session.artifact {
             if previewPanel == nil { showPreview(artifact) }
         } else {
-            updateOutline(); positionPanel()
+            positionPanel(); updateOutline()
         }
     }
 
@@ -416,14 +432,13 @@ import UniformTypeIdentifiers
         outline?.close(); outline = nil; outlineView = nil
         closeAnnotationPanels()
         annotationDocument = nil
-        manualOrigin = nil
         let frame = region.geometryIsCurrent ? region.rect : CaptureChromeLayout.clamped(region.rect, in: visibleFrame)
         let preview = RecordingControlPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                             backing: .buffered, defer: false)
         preview.controller = self; preview.delegate = self; preview.title = "录制预览"
         preview.isPreviewSurface = true
         preview.isReleasedWhenClosed = false; preview.hidesOnDeactivate = false; preview.level = .floating
-        preview.backgroundColor = .black; preview.hasShadow = true; preview.isMovableByWindowBackground = true
+        preview.backgroundColor = .black; preview.hasShadow = false; preview.isMovableByWindowBackground = true
         preview.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let playback = RecordingPlayback(artifact: artifact)
         let surface = NSHostingView(rootView: RecordingPreviewView(artifact: artifact, playback: playback, controller: self))
@@ -432,7 +447,7 @@ import UniformTypeIdentifiers
         self.playback = playback; previewPanel = preview
         panel?.title = "录制预览工具栏"
         panel?.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-        panel?.contentView = NSHostingView(rootView: RecordingPreviewToolbar(controller: self, playback: playback, artifact: artifact))
+        panel?.contentView = toolbarHost(RecordingPreviewToolbar(controller: self, playback: playback, artifact: artifact))
         positionPanel()
         preview.orderFrontRegardless()
         panel?.makeKeyAndOrderFront(nil)
@@ -516,7 +531,7 @@ import UniformTypeIdentifiers
         panel.contentView = canvas
         annotationPanel = panel; annotationCanvas = canvas
         let options = makeControlPanel(title: "录制标注选项")
-        options.contentView = NSHostingView(rootView: CaptureAnnotationOptionsView(document: annotationDocument))
+        options.contentView = toolbarHost(CaptureAnnotationOptionsView(document: annotationDocument, skinOverride: toolbarSkin, floatingPanel: true))
         annotationOptionsPanel = options
     }
 
@@ -529,30 +544,7 @@ import UniformTypeIdentifiers
         } else {
             annotationPanel.orderOut(nil)
         }
-        positionAnnotationOptions()
-    }
-
-    private func positionAnnotationOptions() {
-        guard let options = annotationOptionsPanel, let panel, canAnnotate, region.geometryIsCurrent,
-              let annotationDocument, annotationDocument.tool != .select else {
-            annotationOptionsPanel?.orderOut(nil)
-            return
-        }
-        options.contentView?.layoutSubtreeIfNeeded()
-        guard let size = options.contentView?.fittingSize, size.width > 0, size.height > 0 else { return }
-        let bounds = visibleFrame
-        let area = bounds.insetBy(dx: CaptureChromeLayout.margin, dy: CaptureChromeLayout.margin)
-        let above = panel.frame.maxY + CaptureChromeLayout.gap
-        let below = panel.frame.minY - size.height - CaptureChromeLayout.gap
-        let ideal = panel.frame.midY > region.rect.midY ? [above, below] : [below, above]
-        guard let y = ideal.first(where: { $0 >= area.minY && $0 + size.height <= area.maxY }) else {
-            options.orderOut(nil)
-            return
-        }
-        let proposed = CGRect(x: panel.frame.maxX - size.width, y: y, width: size.width, height: size.height)
-        let frame = CaptureChromeLayout.clamped(proposed, in: bounds)
-        if frame != options.frame { options.setFrame(frame, display: true) }
-        if !options.isVisible { options.orderFrontRegardless() }
+        positionPanel()
     }
 
     private func updateOutline() {
@@ -567,30 +559,50 @@ import UniformTypeIdentifiers
         else if panel?.isVisible == false { panel?.orderFrontRegardless() }
         updateAnnotationPanels()
     }
+    private func toolbarHost<Content: View>(_ content: Content) -> NSHostingView<Content> {
+        let host = RecordingToolbarHost(rootView: content)
+        host.sizingOptions = [.intrinsicContentSize]
+        host.onSizeChange = { [weak self] in self?.scheduleToolbarLayout() }
+        return host
+    }
+
+    private func scheduleToolbarLayout() {
+        guard !toolbarLayoutPending, !isClosed else { return }
+        toolbarLayoutPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            toolbarLayoutPending = false
+            positionPanel()
+        }
+    }
+
     private func positionPanel() {
-        guard let panel, !isPinned, !isClosed else { return }
-        panel.contentView?.layoutSubtreeIfNeeded()
-        guard let size = panel.contentView?.fittingSize, size.width > 0, size.height > 0 else { return }
-        let bounds = visibleFrame
-        let gap = CaptureChromeLayout.selectionGap
-        let area = bounds.insetBy(dx: CaptureChromeLayout.margin, dy: CaptureChromeLayout.margin)
-        let selection = previewPanel?.frame ?? region.rect
-        let below = selection.minY - gap - size.height
-        let above = selection.maxY + gap
-        var origin = CGPoint(x: selection.maxX - size.width, y: below)
-        if below < area.minY {
-            origin.y = above
-            if above + size.height > area.maxY {
-                origin.y = selection.maxY - size.height
-                let right = selection.maxX + gap
-                let left = selection.minX - gap - size.width
-                if right + size.width <= area.maxX { origin.x = right }
-                else if left >= area.minX { origin.x = left }
+        guard let panel, let mainHost = panel.contentView, !isPinned, !isClosed else { return }
+        let anchor = previewPanel?.frame ?? region.rect
+        mainHost.layoutSubtreeIfNeeded()
+        let mainSize = mainHost.fittingSize
+        guard mainSize.width > 0, mainSize.height > 0 else { return }
+
+        var optionsSize: CGSize?
+        if canAnnotate, region.geometryIsCurrent, let annotationDocument, annotationDocument.tool != .select,
+           let optionsHost = annotationOptionsPanel?.contentView {
+            optionsHost.layoutSubtreeIfNeeded()
+            let size = optionsHost.fittingSize
+            if size.width > 0, size.height > 0 { optionsSize = size }
+        }
+        let screen = previewPanel?.screen ?? region.screen ?? NSScreen.main
+        let frames = RecordingToolbarLayout.frames(anchor: anchor, bounds: screen?.visibleFrame ?? region.screenFrame,
+                                                   mainSize: mainSize, optionsSize: optionsSize, toolbarOffset: toolbarOffset,
+                                                   skin: toolbarSkin, scale: screen?.backingScaleFactor ?? region.scale)
+        if frames.main != panel.frame { panel.setFrame(frames.main, display: true) }
+        if let options = annotationOptionsPanel {
+            if let frame = frames.options {
+                if frame != options.frame { options.setFrame(frame, display: true) }
+                if !options.isVisible { options.orderFrontRegardless() }
+            } else if options.isVisible {
+                options.orderOut(nil)
             }
         }
-        let frame = CaptureChromeLayout.clamped(CGRect(origin: manualOrigin ?? origin, size: size), in: bounds)
-        if frame != panel.frame { panel.setFrame(frame, display: true) }
-        positionAnnotationOptions()
     }
 
     private var visibleFrame: CGRect {
@@ -636,6 +648,17 @@ import UniformTypeIdentifiers
         // removed before the new file has been completely copied.
         if manager.fileExists(atPath: destination.path) { _ = try manager.replaceItemAt(destination, withItemAt: staging) }
         else { try manager.moveItem(at: staging, to: destination) }
+    }
+}
+
+/// SwiftUI may resolve a different intrinsic size after a state change or the
+/// first layout in a window. Re-anchor the window when that measurement arrives.
+@MainActor private final class RecordingToolbarHost<Content: View>: NSHostingView<Content> {
+    var onSizeChange: (() -> Void)?
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onSizeChange?()
     }
 }
 

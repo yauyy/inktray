@@ -15,15 +15,15 @@ struct TranslationHistoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("翻译记录").font(.title3.weight(.semibold))
+                Text("翻译记录").font(AppStyle.Fonts.heading)
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).interactivePointer()
+                Button("完成") { dismiss() }.appActionButton().keyboardShortcut(.cancelAction)
             }
-            .padding(16)
+            .padding(AppStyle.Space.lg)
             if let error = model.translationHistoryError {
                 Text("翻译记录读写失败。\(error)")
-                    .font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                    .padding(.horizontal, 16).padding(.bottom, 12)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.red).textSelection(.enabled)
+                    .padding(.horizontal, AppStyle.Space.lg).padding(.bottom, AppStyle.Space.md)
             }
             if let selected {
                 detail(for: selected)
@@ -32,6 +32,7 @@ struct TranslationHistoryView: View {
             }
         }
         .frame(width: 520, height: 365)
+        .modifier(KeyboardFocusPresentation())
         .onAppear {
             model.loadTranslationHistory()
             searchFocused = true
@@ -40,20 +41,19 @@ struct TranslationHistoryView: View {
 
     private var recordList: some View {
         let matches = model.translationHistory.filter { $0.matches(query) }
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: AppStyle.Space.md) {
             TextField("搜索原文或译文", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($searchFocused)
-                .padding(.horizontal, 16)
+                .appFormField(focus: $searchFocused)
+                .padding(.horizontal, AppStyle.Space.lg)
             if matches.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: AppStyle.Space.sm) {
                     if model.translationHistoryError == nil {
                         if model.translationHistory.isEmpty {
-                            Text("暂无翻译记录").font(.headline)
+                            Text("暂无翻译记录").font(AppStyle.Fonts.heading)
                             Text("完成一次翻译后，原文和译文会出现在这里。")
-                                .font(.subheadline).foregroundStyle(.secondary)
+                                .font(AppStyle.Fonts.body).foregroundStyle(.secondary)
                         } else {
-                            Text("没有找到匹配的记录").font(.headline)
+                            Text("没有找到匹配的记录").font(AppStyle.Fonts.heading)
                         }
                     }
                 }
@@ -64,76 +64,76 @@ struct TranslationHistoryView: View {
                         selected = entry
                         copied = false
                     } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: AppStyle.Space.md) {
+                            VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                                 metadata(for: entry)
-                                Text(entry.sourceText).lineLimit(1)
-                                Text(entry.translatedText).lineLimit(1).foregroundStyle(.secondary)
+                                Text(entry.sourceText).font(AppStyle.Fonts.body).lineLimit(1)
+                                Text(entry.translatedText).font(AppStyle.Fonts.body).lineLimit(1).foregroundStyle(.secondary)
                             }
                             InterfaceIcon(symbol: "chevron.down", size: 12)
                                 .rotationEffect(.degrees(-90)).foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, AppStyle.Space.xs)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).interactivePointer()
+                    .buttonStyle(.plain).appControlFocus(radius: AppStyle.Radius.control).interactivePointer()
                 }
                 .listStyle(.inset)
             }
             Text("仅保存在本机 · 最近 \(TranslationHistoryStore.retentionLimit) 条")
-                .font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 16).padding(.bottom, 12)
+                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, AppStyle.Space.lg).padding(.bottom, AppStyle.Space.md)
         }
     }
 
     private func detail(for entry: TranslationHistoryEntry) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.md) {
             HStack {
-                Button("返回列表") { selected = nil }.interactivePointer()
+                Button("返回列表") { selected = nil }.appActionButton()
                 metadata(for: entry)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
                     passage("原文", text: entry.sourceText)
                     passage("译文", text: entry.translatedText)
                 }
             }
-            HStack(spacing: 10) {
+            HStack(spacing: AppStyle.Space.sm) {
                 Button("删除这条记录", role: .destructive) {
                     if model.removeTranslationHistoryEntry(entry) { selected = nil }
-                }.interactivePointer()
+                }.appActionButton()
                 Spacer()
                 Button(copied ? "已复制译文" : "复制译文") {
                     model.copyText(entry.translatedText)
                     copied = true
-                }.interactivePointer()
+                }.appActionButton()
                 Button("载入翻译窗口") {
                     model.restoreTranslation(entry)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent).interactivePointer()
+                .appActionButton(prominent: true)
                 .disabled(!model.canRestoreTranslation)
             }
         }
-        .padding(.horizontal, 16).padding(.bottom, 16)
+        .padding(.horizontal, AppStyle.Space.lg).padding(.bottom, AppStyle.Space.lg)
     }
 
     private func metadata(for entry: TranslationHistoryEntry) -> some View {
         HStack {
             Text("\(languageName(entry.sourceLanguage)) → \(languageName(entry.targetLanguage))")
-            Spacer(minLength: 8)
+            Spacer(minLength: AppStyle.Space.sm)
             Text(entry.date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit()
         }
-        .font(.caption).foregroundStyle(.secondary)
+        .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         .lineLimit(1)
     }
 
     private func passage(_ title: String, text: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
+            Text(title).font(AppStyle.Fonts.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(text).font(AppStyle.Fonts.reading).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(10)
-        .background(AppStyle.card, in: RoundedRectangle(cornerRadius: 8))
+        .padding(AppStyle.Space.md)
+        .background(AppStyle.card, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
     }
 }

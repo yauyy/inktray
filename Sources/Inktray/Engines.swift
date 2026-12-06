@@ -313,9 +313,9 @@ actor EngineClient {
     }
 
     /// Translates multiple OCR blocks in a single request when possible, preserving
-    /// block boundaries for in-place screenshot overlay rendering. Returns nil if the
-    /// model response does not match the block count so callers can degrade gracefully.
-    func translateBlocks(_ blocks: [String], source: String, target: String, config: EngineConfig, credential: String, localOnly: Bool, domain: String = "通用领域") async throws -> [String]? {
+    /// each OCR position. If the model cannot preserve the response structure, finish
+    /// the unresolved blocks individually in their original order.
+    func translateBlocks(_ blocks: [String], source: String, target: String, config: EngineConfig, credential: String, localOnly: Bool, domain: String = "通用领域") async throws -> [String] {
         guard !blocks.isEmpty else { return [] }
         guard !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CoreError.message("请在引擎设置中读取并选择实际模型 ID。") }
         if blocks.count == 1 {
@@ -332,34 +332,39 @@ actor EngineClient {
             }
         }
         if pending.isEmpty { return results }
-        if pending.count == 1 {
-            let index = pending[0].index
-            results[index] = try await translate(blocks[index], source: source, target: target, config: config, credential: credential, localOnly: localOnly, domain: domain)
+        let pendingIndices = pending.map(\.index)
+        func translateIndividually(_ indices: [Int]) async throws -> [String] {
+            for index in indices {
+                try Task.checkCancellation()
+                results[index] = try await translate(blocks[index], source: source, target: target, config: config,
+                                                     credential: credential, localOnly: localOnly, domain: domain)
+            }
             return results
         }
+        if pending.count == 1 { return try await translateIndividually(pendingIndices) }
         let usesDefaultInstruction = config.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let protected = pending.map { ProtectedPaths($0.text, enabled: usesDefaultInstruction) }
         let pendingTexts = protected.map(\.text)
         let totalChars = pendingTexts.reduce(0) { $0 + $1.count }
-        guard totalChars <= 3000 else {
-            for (index, _) in pending {
-                try Task.checkCancellation()
-                results[index] = try await translate(blocks[index], source: source, target: target, config: config, credential: credential, localOnly: localOnly, domain: domain)
-            }
-            return results
-        }
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: pendingTexts),
-              let jsonPayload = String(data: jsonData, encoding: .utf8) else { return nil }
+        guard totalChars <= 3000 else { return try await translateIndividually(pendingIndices) }
+        let jsonData = try JSONSerialization.data(withJSONObject: pendingTexts)
+        let jsonPayload = String(decoding: jsonData, as: UTF8.self)
         var basePrompt = Self.translationSystemPrompt(source: promptSource, target: target, domain: domain, customInstruction: config.instruction)
         if protected.contains(where: { !$0.replacements.isEmpty }) { basePrompt += Self.pathMarkerInstruction }
         let batchPrompt = basePrompt + "\nThe user message is a JSON array of \(pendingTexts.count) text strings. Translate each element independently and return ONLY a valid JSON array of exactly \(pendingTexts.count) translated strings in the same order."
         let raw = try await chat(messages: [["role": "system", "content": batchPrompt], ["role": "user", "content": jsonPayload]], config: config, credential: credential, localOnly: localOnly)
-        guard let parsed = Self.parseTranslatedJSONArray(raw, expectedCount: pendingTexts.count) else { return nil }
-        for (offset, block) in pending.enumerated() {
-            guard let text = protected[offset].restore(in: parsed[offset]) else { return nil }
-            results[block.index] = text
+        guard let parsed = Self.parseTranslatedJSONArray(raw, expectedCount: pendingTexts.count) else {
+            return try await translateIndividually(pendingIndices)
         }
-        return results
+        var unresolved: [Int] = []
+        for (offset, index) in pendingIndices.enumerated() {
+            if !parsed[offset].isEmpty, let translated = protected[offset].restore(in: parsed[offset]) {
+                results[index] = translated
+            } else {
+                unresolved.append(index)
+            }
+        }
+        return try await translateIndividually(unresolved)
     }
 
     static func parseTranslatedJSONArray(_ raw: String, expectedCount: Int) -> [String]? {

@@ -113,11 +113,11 @@ struct ShortcutRecorder: NSViewRepresentable {
         finish(); onRecord?(.init(keyCode: UInt32(event.keyCode), modifiers: carbon, key: key)); window?.makeFirstResponder(nil)
     }
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx: 1, dy: 1), path = NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7)
+        let r = bounds.insetBy(dx: 1, dy: 1), path = NSBezierPath(roundedRect: r, xRadius: AppStyle.Radius.control, yRadius: AppStyle.Radius.control)
         (recording ? NSColor.controlAccentColor.withAlphaComponent(0.08) : NSColor.controlBackgroundColor).setFill(); path.fill()
         (recording ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke(); path.lineWidth = recording ? 1.5 : 1; path.stroke()
         let text = recording ? (warning.isEmpty ? "按下快捷键 · Esc 取消" : warning) : value
-        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor: recording ? NSColor.controlAccentColor : NSColor.labelColor]
+        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: AppStyle.Fonts.bodyPointSize, weight: .medium),.foregroundColor: recording ? NSColor.controlAccentColor : NSColor.labelColor]
         let size = (text as NSString).size(withAttributes: attrs)
         (text as NSString).draw(at: CGPoint(x:(bounds.width-size.width)/2,y:(bounds.height-size.height)/2),withAttributes:attrs)
         setAccessibilityRole(.button); setAccessibilityLabel("快捷键：\(value)"); setAccessibilityHelp("点击后按下组合键，Escape 取消")

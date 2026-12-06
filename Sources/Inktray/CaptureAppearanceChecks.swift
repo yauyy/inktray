@@ -430,7 +430,8 @@ private struct AppearanceSourceDescriptor: Codable {
         var frame = ordinary.frame
         frame.origin = CGPoint(x: floor(available.midX - frame.width / 2), y: floor(available.midY - frame.height / 2))
         ordinary.setFrame(frame, display: false)
-        let roi = frame.insetBy(dx: -64, dy: -64), backdropFrame = roi.insetBy(dx: -18, dy: -18)
+        let roi = frame.insetBy(dx: -64, dy: -64)
+        let backdropFrame = CommandLine.arguments.contains("--cursor-check-backdrop") ? available : roi.insetBy(dx: -18, dy: -18)
         guard available.contains(backdropFrame), let content = ordinary.contentView else { throw Self.failure("辅助进程诊断窗口超出显示器或缺少内容。") }
         backdrop = NSWindow(contentRect: backdropFrame, styleMask: .borderless, backing: .buffered, defer: false)
         backdrop.isReleasedWhenClosed = false; backdrop.title = "InkTray · 跨进程诊断平色背景"

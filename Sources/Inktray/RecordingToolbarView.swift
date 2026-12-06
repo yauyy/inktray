@@ -11,29 +11,19 @@ struct RecordingToolbarView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 2) {
-                CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
-                    .frame(width: 16, height: 32)
-                switch session.state {
-                case .ready, .failed: preparation
-                case .recording, .paused: recording
-                case .starting: progress("正在准备录制…", cancellable: true)
-                case .finalizing: progress("正在生成预览…")
-                case .finished, .cancelled: EmptyView()
-                }
-            }
-            .font(.system(size: 12, weight: .medium))
-            .frame(minHeight: 32)
-            if let message = controller.notice ?? session.error ?? validationMessage {
-                Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .frame(maxWidth: 378, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4).padding(.bottom, 2)
+        let message = controller.notice ?? session.error ?? validationMessage
+        CaptureFloatingToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 378) {
+            CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
+                .frame(width: 16, height: 32)
+            switch session.state {
+            case .ready, .failed: preparation
+            case .recording, .paused: recording
+            case .starting: progress("正在准备录制…", cancellable: true)
+            case .finalizing: progress("正在生成预览…")
+            case .finished, .cancelled: EmptyView()
             }
         }
-        .padding(8)
-        .modifier(CaptureToolbarSurface())
-        .fixedSize(horizontal: true, vertical: true)
+        .font(AppStyle.Fonts.button)
         .onExitCommand { controller.handleEscape() }
     }
 
@@ -71,22 +61,24 @@ struct RecordingToolbarView: View {
     private var recording: some View {
         Group {
             if let document = controller.annotationDocument {
-                ForEach(CaptureMainToolbarItem.annotationItems) { item in
-                    CaptureAnnotationButton(document: document, item: item)
+                if controller.toolbarSkin == .system {
+                    ForEach(CaptureMainToolbarItem.annotationItems) { item in
+                        CaptureAnnotationButton(document: document, item: item)
+                    }
+                } else {
+                    MarkTools(document: document, includeCrop: false)
                 }
                 Divider().frame(height: 18).padding(.horizontal, 4)
             }
             HStack(spacing: 6) {
-                if session.state == .paused {
-                    Text("已暂停").font(.system(size: 11)).foregroundStyle(.secondary)
-                } else {
-                    Circle().fill(Color(nsColor: .systemRed)).frame(width: 7, height: 7)
-                }
+                recordingIndicator
                 Text(timeString(session.elapsed)).font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .monospacedDigit().frame(minWidth: 56, alignment: .leading)
             }
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 5).frame(height: AppStyle.Size.iconButton)
+            .contentShape([.interaction, .accessibility], Rectangle())
             .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("recording-elapsed")
             .accessibilityLabel("\(session.state == .paused ? "已暂停" : "录制时长") \(timeString(session.elapsed))")
 
             if session.options.systemAudio {
@@ -108,8 +100,17 @@ struct RecordingToolbarView: View {
         }
     }
 
+    private var recordingIndicator: some View {
+        let pausedLabel = Text("已暂停").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
+        // Keep a single status slot across pause/resume, including its accessibility bounds.
+        return pausedLabel.hidden().overlay(alignment: .trailing) {
+            if session.state == .paused { pausedLabel }
+            else { Circle().fill(Color(nsColor: .systemRed)).frame(width: 7, height: 7) }
+        }
+    }
+
     private var recordingOptions: some View {
-        CaptureToolbarMenu(title: "录制选项") {
+        CaptureToolbarOverflowMenu(title: "录制选项") {
             if controller.options.format == .mp4 {
                 Toggle("系统声音", isOn: $controller.options.systemAudio)
                 Toggle("麦克风", isOn: $controller.options.microphone)
@@ -119,11 +120,7 @@ struct RecordingToolbarView: View {
             Toggle("包含鼠标光标", isOn: $controller.options.showsCursor)
             Divider()
             Button("重选范围") { controller.reselect() }
-        } label: {
-            CaptureToolbarMenuIcon(symbol: "ellipsis")
-                .frame(width: 32, height: 32).contentShape(Rectangle())
         }
-        .frame(width: 32)
         .disabled(!controller.canConfigure)
     }
 
@@ -133,7 +130,7 @@ struct RecordingToolbarView: View {
             Picker(title, selection: selection, content: choices).pickerStyle(.inline)
         } label: {
             Text(value).monospacedDigit()
-                .frame(height: 32).contentShape(Rectangle())
+                .frame(height: AppStyle.Size.iconButton).contentShape(Rectangle())
         }
         .accessibilityValue(value)
         .disabled(!controller.canConfigure)
@@ -161,7 +158,7 @@ struct RecordingToolbarView: View {
     private func audioIndicator(_ symbol: String, title: String, active: Bool) -> some View {
         let status = session.state == .paused ? "已暂停" : active ? "采集中" : "等待输入"
         return HStack {
-            InterfaceIcon(symbol: symbol, size: 14)
+            CaptureSkinGlyph(symbol: symbol, size: 14)
         }
         .foregroundStyle(active ? AppStyle.accent : Color.secondary)
         .help("\(title)\(status)")
@@ -169,19 +166,19 @@ struct RecordingToolbarView: View {
     }
 
     private func closeButton(_ label: String) -> some View {
-        IconButton(symbol: "xmark", title: label) { controller.closeSafely() }
+        CaptureChromeButton(symbol: "xmark", title: label) { controller.closeSafely() }
     }
 
     private func action(_ title: String, label: String, symbol: String, emphasized: Bool = false,
                         perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
-            HStack(spacing: 4) {
-                InterfaceIcon(symbol: symbol)
+            HStack(spacing: AppStyle.Space.xs) {
+                CaptureSkinGlyph(symbol: symbol, selected: emphasized)
                 Text(title)
             }
-            .padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+            .padding(.horizontal, AppStyle.Space.sm).frame(height: AppStyle.Size.iconButton).contentShape(Rectangle())
         }
-        .buttonStyle(IconButtonStyle(selected: emphasized)).help(label).accessibilityLabel(label)
+        .captureToolbarButton(selected: emphasized).help(label).accessibilityLabel(label)
     }
 
     private func timeString(_ duration: TimeInterval) -> String {

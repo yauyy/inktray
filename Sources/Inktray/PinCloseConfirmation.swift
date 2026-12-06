@@ -59,39 +59,40 @@ import AppKit
         panel.appearance = appearance
 
         let title = NSTextField(labelWithString: kind.title)
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.font = .systemFont(ofSize: AppStyle.Fonts.headingPointSize, weight: .semibold)
         var labels = [title]
         if let detail = kind.detail {
             let label = NSTextField(wrappingLabelWithString: detail)
             label.preferredMaxLayoutWidth = 288
+            label.font = .systemFont(ofSize: AppStyle.Fonts.bodyPointSize)
             label.textColor = .secondaryLabelColor
             labels.append(label)
         }
         let header = NSStackView(views: labels)
         header.orientation = .vertical
         header.alignment = .leading
-        header.spacing = 4
-        suppression.controlSize = .small
+        header.spacing = AppStyle.Space.xs
+        suppression.controlSize = .regular
 
         let cancel = NSButton(title: "取消", target: self, action: #selector(cancelClose))
-        cancel.controlSize = .small
+        cancel.controlSize = .regular
         cancel.keyEquivalent = "\u{1b}"
         let primary = NSButton(title: kind == .unsavedRecording ? "保存并关闭" : "关闭",
                                target: self, action: kind == .unsavedRecording ? #selector(saveAndClose) : #selector(confirmClose))
-        primary.controlSize = .small
+        primary.controlSize = .regular
         primary.keyEquivalent = "\r"
 
         var actions: [NSView] = [NSView(), cancel]
         if kind == .unsavedRecording {
             let discard = NSButton(title: "丢弃录制", target: self, action: #selector(confirmClose))
-            discard.controlSize = .small
+            discard.controlSize = .regular
             discard.hasDestructiveAction = true
             actions.append(discard)
         }
         actions.append(primary)
         panel.defaultButtonCell = primary.cell as? NSButtonCell
         let footer = NSStackView(views: actions)
-        footer.spacing = 8
+        footer.spacing = AppStyle.Space.sm
 
         let separator = NSBox()
         separator.boxType = .separator
@@ -99,15 +100,15 @@ import AppKit
         let stack = NSStackView(views: [header, suppression, separator, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 11
+        stack.spacing = AppStyle.Space.md
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
         panel.contentView = content
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: AppStyle.Space.lg),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -AppStyle.Space.lg),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: AppStyle.Space.lg),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -AppStyle.Space.lg),
             stack.widthAnchor.constraint(equalToConstant: 288),
             header.widthAnchor.constraint(equalTo: stack.widthAnchor),
             separator.widthAnchor.constraint(equalTo: stack.widthAnchor),

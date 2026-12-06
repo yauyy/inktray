@@ -20,22 +20,35 @@ struct AnnotationSizeControl: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(title).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+            Text(title).font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize()
             ControlSlider(value: $value, range: range, step: sliderStep, label: label, onAdjustmentEnded: onAdjustmentEnded)
                 .frame(width: 92)
             HStack(spacing: 2) {
                 NumericInputField(value: $value, range: inputRange, step: sliderStep, label: "\(label)数值",
                                   editing: $editing, onCommit: onAdjustmentEnded)
                 if !unit.isEmpty {
-                    Text(unit).font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize()
+                    Text(unit).font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize()
                 }
             }
             .padding(.leading, 4).padding(.trailing, unit.isEmpty ? 4 : 6)
-            .frame(height: 22)
-            .background(Color.primary.opacity(editing ? 0.02 : 0.06), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(editing ? AppStyle.accent : Color.primary.opacity(0.1), lineWidth: editing ? 1.5 : 1))
+            .modifier(CaptureNumericFieldSurface(editing: editing))
             .help("可输入任意数值（保留一位小数），回车确认；↑↓ 调整，⇧ 加大步长，⌥ 微调 0.1")
         }
+    }
+}
+
+struct CaptureNumericFieldSurface: ViewModifier {
+    let editing: Bool
+    @Environment(\.captureToolbarControls) private var palette
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: palette.fieldRadius, style: .continuous)
+        content.frame(height: 24)
+            .background(editing && palette.skin == .system ? Color.primary.opacity(0.02) : palette.field, in: shape)
+            .overlay {
+                shape.strokeBorder(editing ? palette.accent : palette.edge, lineWidth: editing ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -73,7 +86,7 @@ struct NumericInputField: NSViewRepresentable {
         field.isBordered = false; field.isBezeled = false; field.drawsBackground = false
         field.focusRingType = .none
         field.alignment = .right
-        field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        field.font = .monospacedDigitSystemFont(ofSize: AppStyle.Fonts.compactPointSize, weight: .medium)
         field.cell?.usesSingleLineMode = true; field.cell?.wraps = false; field.cell?.isScrollable = true
         field.delegate = context.coordinator
         field.setAccessibilityLabel(label)

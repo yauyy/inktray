@@ -37,6 +37,7 @@ if [[ "$mode" == development ]]; then
   /usr/bin/plutil -replace CFBundleName -string 'InkTray Development' "$staged_plist"
 fi
 cp "$project_dir/Resources/AppIcon.icns" "$staged_bundle/Contents/Resources/AppIcon.icns"
+cp -R "$project_dir/Resources/Skins" "$staged_bundle/Contents/Resources/Skins"
 cp -R "$project_dir/Resources/Pronunciation" "$staged_bundle/Contents/Resources/Pronunciation"
 python3 "$project_dir/scripts/local_signing.py" sign "$staged_bundle"
 python3 - "$staged_bundle" "$bundle" <<'PY'

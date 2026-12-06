@@ -86,13 +86,40 @@ enum CaptureChromeChecks {
                     "An unobstructed small capture lost its ten-point toolbar gap")
         try require(centerFrames.options.maxX == centerFrames.toolbar.maxX,
                     "Small capture options protrude beyond the main toolbar into its side column")
+        try checkGlassRows(in: bounds, selections: [selected, bottom])
         return ["mainRowGapPoints": 10, "optionsOutsideMainRow": "passed", "bottomEdgeFlip": "passed",
                 "dragClampsToDisplay": "passed", "sideToolbarFollowsSelection": "passed", "fullDisplayControlsReachable": "passed",
                 "smallSelectionJointArrangements": arrangementsChecked, "sideColumnRemainsAnchored": "passed",
                 "optionsRightEdgeAligned": "passed", "toolChangesKeepReservedLayout": "passed",
+                "glassRowsCenterAndVisibleGaps": "passed",
                 "radiusPanelAlignedWithSourceButton": "passed", "radiusPanelEdgeFlipAndGap": "passed",
                 "radiusPanelJointArrangements": radiusArrangementsChecked,
                 "radiusPanelDoesNotCoverMainOrOptions": "passed", "toolbarConfiguration": configurationChecks]
+    }
+
+    private static func checkGlassRows(in bounds: CGRect, selections: [CGRect]) throws {
+        for selection in selections {
+            let frames = CaptureChromeLayout.arrange(selection: selection, bounds: bounds, manualOrigin: nil, skin: .glass)
+            let plate = frames.toolbar.insetBy(dx: 0, dy: CaptureChromeLayout.glassVerticalInset)
+            let below = plate.midY > selection.midY
+            let selectionGap = below ? plate.minY - selection.maxY : selection.minY - plate.maxY
+            try require(selectionGap == 10, "Glass toolbar did not use the visible edge for its selection gap")
+            for width: CGFloat in [380, 517] {
+                let host = frames.optionsHost(size: CGSize(width: width, height: 40), skin: .glass)
+                let rowGap = below ? host.minY - plate.maxY : plate.minY - host.maxY
+                try require(rowGap == 6 && host.midX == plate.midX, "Glass options do not align with the visible main plate")
+                try require(frames.options.width == 660 && frames.options.contains(host) && host.width == width,
+                            "Glass options captured the transparent area reserved for other tools")
+            }
+        }
+        let corner = CGRect(x: 80, y: 95, width: 60, height: 40)
+        for origin: CGPoint? in [nil, .zero, CGPoint(x: bounds.maxX, y: bounds.maxY)] {
+            let frames = CaptureChromeLayout.arrange(selection: corner, bounds: bounds, manualOrigin: origin, skin: .glass)
+            let host = frames.optionsHost(size: CGSize(width: 517, height: 40), skin: .glass)
+            try require(bounds.insetBy(dx: 8, dy: 8).contains(frames.options) && frames.options.contains(host) &&
+                        !frames.side.intersects(frames.options) && !frames.radius.intersects(frames.options) &&
+                        !frames.toolbar.intersects(host), "Edge placement obstructed the glass toolbar or its options")
+        }
     }
 
     private static func checkConfiguration() throws -> [String: Any] {

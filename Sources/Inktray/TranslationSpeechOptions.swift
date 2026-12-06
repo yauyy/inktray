@@ -32,65 +32,65 @@ struct TranslationSpeechOptions: View {
     private var selectedVoiceUnavailable: Bool {
         !selectedIdentifier.isEmpty && !voices.contains { $0.identifier == selectedIdentifier }
     }
+    private var selectedVoiceTitle: String {
+        if let voice = voices.first(where: { $0.identifier == selectedIdentifier }) { return voiceTitle(voice) }
+        if selectedVoiceUnavailable { return "已保存的声音（当前不可用）" }
+        return voices.isEmpty ? "暂无可用声音" : "自动选择"
+    }
     private var rateLabel: String { String(format: "%.2f×", settings.normalized.rate) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.md) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(paneName)朗读").font(.system(size: 13, weight: .semibold))
-                    Text(languageName).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("\(paneName)朗读").font(AppStyle.Fonts.heading)
+                    Text(languageName).font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { dismiss() } label: {
-                    InterfaceIcon(symbol: "xmark", size: 11).frame(width: 22, height: 22).contentShape(Rectangle())
-                }.buttonStyle(.plain).interactivePointer().accessibilityLabel("关闭朗读选项")
+                IconButton(symbol: "xmark", title: "关闭朗读选项") { dismiss() }
             }
             if isEnglish {
                 SettingsTabs(title: "英语口音", selection: accentBinding,
                              options: EnglishSpeechAccent.allCases.map { SettingsTab(value: $0, title: $0.title) })
             }
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
                 HStack {
-                    Text("声音").font(.system(size: 12, weight: .medium))
+                    Text("声音").font(AppStyle.Fonts.button)
                     Spacer()
-                    Button { speech.refreshVoices() } label: {
-                        InterfaceIcon(symbol: "arrow.triangle.2.circlepath", size: 13)
-                            .frame(width: 22, height: 22).contentShape(Rectangle())
-                    }.buttonStyle(.plain).interactivePointer().help("刷新本机已安装的声音").accessibilityLabel("刷新声音列表")
+                    IconButton(symbol: "arrow.triangle.2.circlepath", title: "刷新声音列表") { speech.refreshVoices() }
                 }
-                Picker("朗读声音", selection: voiceBinding) {
-                    Text(voices.isEmpty ? "暂无可用声音" : "自动选择").tag("")
-                    if selectedVoiceUnavailable {
-                        Text("已保存的声音（当前不可用）").tag(selectedIdentifier)
-                    }
-                    ForEach(voices, id: \.identifier) { voice in
-                        Text(voiceTitle(voice)).tag(voice.identifier)
-                    }
+                AppChoiceMenu(title: "\(paneName)朗读声音", value: selectedVoiceTitle) {
+                    Picker("朗读声音", selection: voiceBinding) {
+                        Text(voices.isEmpty ? "暂无可用声音" : "自动选择").tag("")
+                        if selectedVoiceUnavailable {
+                            Text("已保存的声音（当前不可用）").tag(selectedIdentifier)
+                        }
+                        ForEach(voices, id: \.identifier) { voice in
+                            Text(voiceTitle(voice)).tag(voice.identifier)
+                        }
+                    }.pickerStyle(.inline)
                 }
                 .id(preferenceKey)
-                .labelsHidden().frame(maxWidth: .infinity)
-                .interactivePointer()
                 .disabled(preferenceKey == nil || (voices.isEmpty && selectedIdentifier.isEmpty))
                 .accessibilityLabel("\(paneName)朗读声音")
                 if selectedVoiceUnavailable {
                     Text("所选声音当前不可用，请重新选择或改为自动选择。")
-                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else if voices.isEmpty {
                     Text(missingVoiceMessage)
-                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Divider()
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                 HStack(spacing: 8) {
-                    Text("语速").font(.system(size: 12, weight: .medium))
+                    Text("语速").font(AppStyle.Fonts.button)
                     Spacer()
-                    Text(rateLabel).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(rateLabel).font(AppStyle.Fonts.compact.monospacedDigit()).foregroundStyle(.secondary)
                     Button("恢复 1×") {
                         settings.rate = 1
                         saveRateIfNeeded()
-                    }.buttonStyle(.plain).interactivePointer().font(.system(size: 10)).foregroundStyle(AppStyle.accent)
+                    }.appActionButton()
                         .disabled(abs(settings.normalized.rate - 1) < 0.001)
                 }
                 ControlSlider(value: $settings.rate, range: 0.5...2, step: 0.05, label: "朗读语速", onAdjustmentEnded: saveRateIfNeeded)
@@ -98,14 +98,15 @@ struct TranslationSpeechOptions: View {
                     Text("0.5× · 慢")
                     Spacer()
                     Text("快 · 2×")
-                }.font(.system(size: 10)).foregroundStyle(.tertiary)
+                }.font(AppStyle.Fonts.caption).foregroundStyle(.tertiary)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                 Text("语速与口音两侧共用，声音按语言记忆。")
                 Text("调整会停止当前朗读，下次播放时生效。")
-            }.font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16).frame(width: 320)
+        .padding(AppStyle.Space.lg).frame(width: 320)
+        .modifier(KeyboardFocusPresentation())
         .onAppear {
             savedRate = settings.normalized.rate
             speech.refreshVoices()

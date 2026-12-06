@@ -1,8 +1,6 @@
 import SwiftUI
 import Foundation
 
-private typealias PronunciationChipState<Value> = SwiftUI.State<Value>
-
 struct TranslationPronunciationReading: Equatable, Identifiable {
     let label: String
     let value: String
@@ -58,8 +56,8 @@ struct TranslationPronunciationChips: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 7) { buttons }.fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 6) { buttons }
+            HStack(spacing: AppStyle.Space.sm) { buttons }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: AppStyle.Space.xs) { buttons }
         }
     }
     @ViewBuilder private var buttons: some View {
@@ -75,28 +73,20 @@ private struct TranslationPronunciationChip: View {
     let active: Bool
     let paneName: String
     let onRead: () -> Void
-    @PronunciationChipState private var hovering = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: onRead) {
-            HStack(spacing: 6) {
-                Text(reading.shortLabel).font(.system(size: 10, weight: .medium))
+            HStack(spacing: AppStyle.Space.xs) {
+                Text(reading.shortLabel).font(AppStyle.Fonts.caption.weight(.medium))
                     .foregroundStyle(active ? AppStyle.accent : Color.secondary)
-                Text(reading.value).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+                Text(reading.value).font(AppStyle.Fonts.compact).lineLimit(1).truncationMode(.tail)
                     .foregroundStyle(active ? AppStyle.accent : Color.primary.opacity(0.82))
                 InterfaceIcon(symbol: active ? "stop.fill" : "speaker.wave.2", size: 14)
                     .foregroundStyle(active ? AppStyle.accent : Color.secondary)
-                    .frame(width: 16, height: 18)
+                    .frame(width: AppStyle.Size.icon, height: AppStyle.Size.icon)
             }
-            .padding(.horizontal, 9).padding(.vertical, 5)
-            .background(active ? AppStyle.accent.opacity(0.10) : Color.primary.opacity(hovering ? 0.075 : 0.045), in: Capsule())
-            .overlay(Capsule().strokeBorder(active ? AppStyle.accent.opacity(0.3) : Color.primary.opacity(0.06), lineWidth: 1))
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain).interactivePointer()
-        .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .appActionButton()
         .help("\(reading.label)：\(reading.value) · \(active ? "停止朗读" : "点击朗读")")
         .accessibilityLabel("\(active ? "停止朗读" : "朗读")\(paneName)\(reading.label)")
         .accessibilityValue(active ? "正在朗读，\(reading.value)" : reading.value)

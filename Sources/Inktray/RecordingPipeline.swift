@@ -17,12 +17,20 @@ enum RecordingFrameRate: Int, Codable, CaseIterable, Identifiable {
 }
 
 struct RecordingOptions: Equatable, Codable {
-    var format = RecordingFormat.mp4
+    var format = RecordingFormat.mp4 {
+        didSet {
+            if format != oldValue {
+                swap(&maxLongEdge, &otherFormatMaxLongEdge)
+            }
+        }
+    }
     var fps = RecordingFrameRate.fps60
     var showsCursor = true
     var systemAudio = false
     var microphone = false
-    var maxLongEdge: Int? = 1920
+    var maxLongEdge: Int?
+    // Keep each format's resolution choice when toggling between MP4 and GIF.
+    private var otherFormatMaxLongEdge: Int? = 1920
 
     func encodedPixelSize(for source: CGSize) throws -> CGSize {
         let content = try contentPixelSize(for: source)

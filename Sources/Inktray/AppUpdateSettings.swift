@@ -104,25 +104,25 @@ struct AppUpdateSettings: View {
 
     var body: some View {
         SettingsCard {
-            HStack(spacing: 16) {
+            HStack(spacing: AppStyle.Space.lg) {
                 Image(nsImage: NSImage(named: NSImage.applicationIconName) ?? NSImage())
                     .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("InkTray").font(.system(size: 20, weight: .semibold))
-                    Text("版本 \(AppVersion.number)").font(.system(size: 12)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
+                    Text("InkTray").font(AppStyle.Fonts.heading)
+                    Text("版本 \(AppVersion.number)").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
                 if !updates.isWorking {
                     Button("检查更新", action: updates.check)
-                        .interactivePointer()
+                        .appActionButton()
                 }
             }
-            .padding(.vertical, 16)
+            .padding(.vertical, AppStyle.Space.lg)
             if updates.state != .idle || updates.installation != .idle {
                 Divider()
                 updateStatus
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 14)
+                    .padding(.vertical, AppStyle.Space.md)
             }
             Divider()
             AppUpdateMonitoringToggle(monitor: updates.monitor)
@@ -132,12 +132,12 @@ struct AppUpdateSettings: View {
     @ViewBuilder private var updateStatus: some View {
         switch updates.installation {
         case .preparing(.downloading(let percent)):
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
                 HStack {
                     Text("正在下载更新…")
                     Text("\(percent)%").monospacedDigit().foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消", action: updates.cancelDownload).interactivePointer()
+                    Button("取消", action: updates.cancelDownload).appActionButton()
                 }
                 ProgressView(value: Double(percent), total: 100)
                     .accessibilityLabel("更新下载进度")
@@ -147,12 +147,12 @@ struct AppUpdateSettings: View {
         case .restarting: busy("正在安装，即将重新打开 InkTray…")
         case .completed: Label("已更新至 \(AppVersion.number)", systemImage: "checkmark.circle")
         case .failed(let message):
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
                 Label(message, systemImage: "exclamationmark.circle")
                     .fixedSize(horizontal: false, vertical: true)
                 if case .result(.available(_, let page, _)) = updates.state {
-                    HStack(spacing: 12) {
-                        Button("重试安装", action: updates.install).interactivePointer()
+                    HStack(spacing: AppStyle.Space.md) {
+                        Button("重试安装", action: updates.install).appActionButton()
                         Link("查看发布页", destination: page).interactivePointer()
                     }
                 }
@@ -166,21 +166,21 @@ struct AppUpdateSettings: View {
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.circle")
             case .result(.available(let version, let page, let package)):
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: AppStyle.Space.md) {
+                    VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                         Text("发现新版本 \(version)").fontWeight(.medium)
                         if package == nil {
                             Text(AppUpdateClient.nativeArchitecture == "x86_64"
                                  ? "新版仅提供 Apple 芯片安装包。"
                                  : "暂无可验证的安装包，请查看发布页。")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
                         }
                         Link("查看发布页", destination: page).interactivePointer()
                     }
                     Spacer(minLength: 0)
                     if package != nil {
                         Button("更新并重启", action: updates.install)
-                            .buttonStyle(.borderedProminent).interactivePointer()
+                            .appActionButton(prominent: true)
                     }
                 }
             }
@@ -188,7 +188,7 @@ struct AppUpdateSettings: View {
     }
 
     private func busy(_ message: String) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: AppStyle.Space.sm) {
             ProgressView().controlSize(.small)
             Text(message).foregroundStyle(.secondary)
         }

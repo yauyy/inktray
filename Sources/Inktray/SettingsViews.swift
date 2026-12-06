@@ -14,9 +14,12 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 }
+private enum SettingsFormMetrics {
+    static let fieldWidth: CGFloat = 360
+}
+
 struct PreferencesView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         NavigationSplitView {
             List(selection: sidebarSelection) {
@@ -40,13 +43,13 @@ struct PreferencesView: View {
             .navigationSplitViewColumnWidth(min: 160, ideal: 192, max: 240)
         } detail: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
+                    VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                         Text(model.settingsSection.rawValue)
-                            .font(.system(size: 25, weight: .semibold))
+                            .font(AppStyle.Fonts.title)
                             .accessibilityAddTraits(.isHeader)
                         if let detail = model.settingsSection.detail {
-                            Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                            Text(detail).font(AppStyle.Fonts.body).foregroundStyle(.secondary)
                         }
                     }
                     // The updater presents its own status, including failures after relaunch.
@@ -56,13 +59,16 @@ struct PreferencesView: View {
                     content
                 }
                 .frame(maxWidth: 680, alignment: .leading)
-                .padding(.horizontal, 30).padding(.vertical, 24)
+                .padding(AppStyle.Space.page)
                 .frame(maxWidth: .infinity)
                 .background(SettingsOverlayScroller().accessibilityHidden(true))
             }
+            .background(AppStyle.canvas)
             .id(model.settingsSection)
         }
         .tint(AppStyle.accent)
+        .environment(\.captureToolbarSkin, model.settings.captureToolbarSkin)
+        .modifier(KeyboardFocusPresentation())
     }
     private var sidebarSelection: Binding<SettingsSection?> {
         Binding(get: { model.settingsSection }, set: { section in
@@ -87,15 +93,18 @@ struct PreferencesView: View {
                 Divider()
                 LaunchAtLoginSetting()
             }.onChange(of:model.settings.localOnly) { model.saveSettings() }
-            Text("关闭窗口后，仍可从菜单栏或快捷键使用 InkTray。").font(.caption).foregroundStyle(.secondary)
+            Text("关闭窗口后，仍可从菜单栏或快捷键使用 InkTray。").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         case .appearance:
             SettingsCard {
                 SettingRow(title:"主题模式") {
                     SettingsTabs(title:"主题模式", selection:$model.settings.appearance, options:[
                         SettingsTab(value:"system",title:"跟随系统"), SettingsTab(value:"light",title:"浅色"), SettingsTab(value:"dark",title:"深色")
-                    ]).frame(width:246)
+                    ])
                 }
             }.onChange(of:model.settings.appearance) { model.saveSettings() }
+            SettingsCard {
+                ToolbarSkinChoices(selection: savedCaptureSettings.captureToolbarSkin)
+            }
         case .capture: captureSettings
         case .pin: pinSettings
         case .save:
@@ -103,11 +112,11 @@ struct PreferencesView: View {
                 SettingRow(title:"默认图片格式") {
                     SettingsTabs(title:"默认图片格式",selection:$model.settings.imageFormat,options:[
                         SettingsTab(value:"png",title:"PNG · 无损"),SettingsTab(value:"jpg",title:"JPEG · 较小")
-                    ]).frame(width:246)
+                    ])
                 }
             }.onChange(of:model.settings.imageFormat) { model.saveSettings() }
             Text("保存时可选择文件名和位置。截图会在手动保存时写入文件。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         case .shortcuts: shortcutSettings
         case .ocr: EngineSettingsCard(model:model,config:$model.settings.ocr,key:"ocr")
         case .translation: EngineSettingsCard(model:model,config:$model.settings.translation,key:"translation")
@@ -129,7 +138,7 @@ struct PreferencesView: View {
 
     private var captureSettings: some View {
         let settings = savedCaptureSettings
-        return VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
             SettingsCard {
                 toggleRow("自动识别窗口", detail: "悬停预览，单击选中窗口", isOn: settings.captureWindowDetection)
                 Divider()
@@ -145,32 +154,31 @@ struct PreferencesView: View {
                     toggleRow("显示鼠标光标", detail: "把光标包含在截图中", isOn: settings.captureCursor)
                     Divider()
                     SettingRow(title: "选区颜色") {
-                        HStack(spacing: 8) {
-                            AnchoredColorPicker(title: "选区颜色", hex: settings.captureSelectionColor)
+                        HStack(spacing: AppStyle.Space.sm) {
                             if model.settings.captureSelectionColor.uppercased() != "#2F80E7" {
                                 Button("恢复默认") { settings.captureSelectionColor.wrappedValue = "#2F80E7" }
-                                    .buttonStyle(.link).font(.caption).interactivePointer()
+                                    .appActionButton()
                             }
+                            AnchoredColorPicker(title: "选区颜色", hex: settings.captureSelectionColor)
                         }
                     }
                     Divider()
                     SettingRow(title: "长截图默认方向") {
                         SettingsTabs(title: "长截图默认方向", selection: settings.scrollCaptureAxis,
                                      options: ScrollCaptureAxis.allCases.map { SettingsTab(value: $0, title: $0.title) })
-                            .frame(width: 164)
                     }
                 }
             }
             captureToolbarSettings(settings)
             Text("Return 复制截图，Esc 退出。选中「选择」工具时可用方向键微调选区。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         }
     }
 
     private func captureToolbarSettings(_ settings: Binding<UserSettings>) -> some View {
         SettingsCard {
             Text("截图工具栏")
-                .font(.system(size: 13, weight: .semibold))
+                .font(AppStyle.Fonts.heading)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.top, 12)
             toggleRow("显示底部工具栏", detail: "标注、复制、保存、长截图与录制", isOn: settings.captureMainToolbar)
@@ -190,11 +198,10 @@ struct PreferencesView: View {
             SettingRow(title: "取色格式", detail: "截图工具栏和菜单栏的取色共用") {
                 SettingsTabs(title: "取色格式", selection: settings.colorValueFormat,
                              options: ColorValueFormat.allCases.map { SettingsTab(value: $0, title: $0.title) })
-                    .frame(width: 164)
             }
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: AppStyle.Space.md) {
                 Text("隐藏的功能仍可从底部工具栏的「更多操作」使用。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button("恢复两栏默认") {
                     var defaults = model.settings
@@ -202,13 +209,13 @@ struct PreferencesView: View {
                     defaults.captureSideToolbar = true
                     defaults.captureToolbar = CaptureToolbarConfiguration()
                     settings.wrappedValue = defaults
-                }.interactivePointer().font(.caption).fixedSize()
-            }.padding(.bottom, 12)
+                }.appActionButton().fixedSize()
+            }.padding(.bottom, AppStyle.Space.md)
         }
     }
     private var pinSettings: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 24) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
+            HStack(spacing: AppStyle.Space.page) {
                 pinPreview(selected: false)
                 pinPreview(selected: true)
             }.frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -219,7 +226,7 @@ struct PreferencesView: View {
                 Divider()
                 SettingRow(title: "选中高亮", detail: "点击贴图后显示") {
                     SettingsTabs(title:"选中高亮",selection:$model.settings.pinAppearance.highlightStyle,
-                                 options:PinHighlightStyle.allCases.map { SettingsTab(value:$0,title:$0.title) }).frame(width:216)
+                                 options:PinHighlightStyle.allCases.map { SettingsTab(value:$0,title:$0.title) })
                 }
                 if model.settings.pinAppearance.borderEnabled || model.settings.pinAppearance.highlightStyle != .none {
                     Divider()
@@ -239,12 +246,13 @@ struct PreferencesView: View {
                     }
                 }
             }
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: AppStyle.Space.md) {
                 Text("外观设置会应用于所有贴图。右键菜单可单独调整一张贴图。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button("恢复默认样式") { model.settings.pinAppearance = PinAppearance() }.interactivePointer().fixedSize()
-            }
+                Button("恢复默认样式") { model.settings.pinAppearance = PinAppearance() }
+                    .appActionButton().fixedSize()
+            }.padding(.horizontal, AppStyle.Space.lg)
             SettingsCard {
                 toggleRow("关闭前确认", detail: "关闭图片贴图或已保存的录制预览时询问。", isOn: $model.settings.confirmBeforeClosingPins)
                 Divider()
@@ -252,47 +260,54 @@ struct PreferencesView: View {
             }.onChange(of: model.settings.confirmBeforeClosingPins) { model.saveSettings() }
                 .onChange(of: model.settings.confirmBeforeDiscardingRecording) { model.saveSettings() }
         }.onChange(of: model.settings.pinAppearance) { model.saveSettings() }
-            .animation(reduceMotion ? nil : .easeInOut(duration:0.18),value:model.settings.pinAppearance.borderEnabled)
-            .animation(reduceMotion ? nil : .easeInOut(duration:0.18),value:model.settings.pinAppearance.highlightStyle)
+
     }
     private func pinWidth(_ key: WritableKeyPath<PinAppearance, Double>, label: String) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: AppStyle.Space.sm) {
             ControlSlider(value: Binding(get: { model.settings.pinAppearance[keyPath: key] }, set: { model.settings.pinAppearance[keyPath: key] = $0 }), range: 1...6, label: label).frame(width: 120)
             Text("\(Int(model.settings.pinAppearance[keyPath: key])) px").monospacedDigit().frame(width: 34)
-        }.font(.system(size: 12))
+        }.font(AppStyle.Fonts.compact)
     }
     private func pinPreview(selected: Bool) -> some View {
         let appearance = model.settings.pinAppearance
-        return VStack(spacing: 14) {
+        return VStack(spacing: AppStyle.Space.md) {
             ZStack {
                 Rectangle().fill(AppStyle.card)
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 6) { InterfaceIcon(symbol: "viewfinder"); Text("InkTray 贴图").fontWeight(.medium) }.font(.system(size: 12))
+                    HStack(spacing: 6) { InterfaceIcon(symbol: "viewfinder"); Text("InkTray 贴图").fontWeight(.medium) }.font(AppStyle.Fonts.compact)
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(height: 4)
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(width: 64, height: 4)
                 }.padding(18)
                 PinnedHighlightOverlay(appearance: appearance, selected: selected, includeRegularBorder: true)
             }.frame(width: 164, height: 94).shadow(color: appearance.shadowEnabled ? .black.opacity(0.18) : .clear, radius: 9, y: 4)
-            Text(selected ? "选中" : "未选中").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(selected ? "选中" : "未选中").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         }
     }
 
     private var shortcutSettings: some View {
-        VStack(alignment:.leading,spacing:17) {
+        VStack(alignment:.leading,spacing: AppStyle.Space.lg) {
             SettingsCard {
                 ForEach(ShortcutAction.allCases) { action in
                     SettingRow(title: action.title, detail: action.detail) {
-                        HStack(spacing: 10) {
-                            ShortcutRecorder(binding:model.settings.shortcuts[action.rawValue],onRecord:{ model.updateShortcut(action,binding:$0) },onRecording:{ model.suspendShortcuts?($0) }).frame(width:200,height:35)
-                            Button { model.updateShortcut(action,binding:nil) } label: { InterfaceIcon(symbol:"xmark.circle").font(.system(size:15)).foregroundStyle(.secondary) }.buttonStyle(.plain).help("清除\(action.title)快捷键").accessibilityLabel("清除\(action.title)快捷键").interactivePointer().disabled(model.settings.shortcuts[action.rawValue] == nil)
+                        HStack(spacing: AppStyle.Space.sm) {
+                            ShortcutRecorder(binding:model.settings.shortcuts[action.rawValue],onRecord:{ model.updateShortcut(action,binding:$0) },onRecording:{ model.suspendShortcuts?($0) })
+                                .frame(width: 200, height: AppStyle.Size.control)
+                            Button { model.updateShortcut(action,binding:nil) } label: {
+                                InterfaceIcon(symbol: "xmark.circle", size: 15).foregroundStyle(.secondary)
+                                    .frame(width: AppStyle.Size.control, height: AppStyle.Size.control)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).appControlFocus(radius: AppStyle.Radius.control).interactivePointer()
+                            .help("清除\(action.title)快捷键").accessibilityLabel("清除\(action.title)快捷键")
+                            .disabled(model.settings.shortcuts[action.rawValue] == nil)
                         }
                     }
                     if action != ShortcutAction.allCases.last { Divider() }
                 }
             }
-            if !model.shortcutMessage.isEmpty { Label { Text(model.shortcutMessage) } icon: { InterfaceIcon(symbol:model.shortcutFailure ? "exclamationmark.circle" : "checkmark.circle.fill") }.font(.system(size:12)).foregroundStyle(model.shortcutFailure ? Color.orange : Color.green) }
-            else { Text(model.hotkeyStatus).font(.system(size:11)).foregroundStyle(.secondary) }
-            Text("支持 ⌘ / ⌃ / ⌥ 组合键或单独的 F1–F20。录制时按 Esc 取消；快捷键只有通过系统注册后才会保存。菜单栏入口始终保留。").font(.system(size:11)).foregroundStyle(.secondary)
+            if !model.shortcutMessage.isEmpty { Label { Text(model.shortcutMessage) } icon: { InterfaceIcon(symbol:model.shortcutFailure ? "exclamationmark.circle" : "checkmark.circle.fill") }.font(AppStyle.Fonts.compact).foregroundStyle(model.shortcutFailure ? Color.orange : Color.green) }
+            else { Text(model.hotkeyStatus).font(AppStyle.Fonts.caption).foregroundStyle(.secondary) }
+            Text("支持 ⌘ / ⌃ / ⌥ 组合键或单独的 F1–F20。录制时按 Esc 取消；快捷键只有通过系统注册后才会保存。菜单栏入口始终保留。").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -337,9 +352,9 @@ private final class SettingsScroller: NSScroller {
 struct SettingsCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12)
+        let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous)
         VStack(alignment: .leading, spacing: 0, content: content)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, AppStyle.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(AppStyle.card, in: shape)
             .overlay { shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1).allowsHitTesting(false) }
@@ -350,16 +365,16 @@ struct SettingRow<Content: View>: View {
     var detail = ""
     @ViewBuilder let content: () -> Content
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 13))
+        HStack(spacing: AppStyle.Space.md) {
+            VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
+                Text(title).font(AppStyle.Fonts.body)
                 if !detail.isEmpty {
-                    Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(detail).font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
-            content()
-        }.padding(.vertical, 12)
+            content().layoutPriority(1)
+        }.padding(.vertical, AppStyle.Space.md)
     }
 }
 struct EngineSettingsCard: View {
@@ -376,7 +391,7 @@ struct EngineSettingsCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
             if config.mode == .remoteAPI || (!isOCR && config.mode != .localService) {
                 SettingsCard {
                     SettingRow(title: "切换引擎", detail: config.mode == .remoteAPI ? EngineMode.remoteUnavailableMessage : "") {
@@ -387,19 +402,16 @@ struct EngineSettingsCard: View {
                             } else {
                                 config.mode = mode
                             }
-                        }.interactivePointer()
+                        }.appActionButton()
                     }
                 }
             } else if isOCR {
                 SettingsCard {
                     SettingRow(title: "识别方式", detail: config.mode == .systemOCR ? "使用 macOS 在本机识别，无需配置" : "需要支持图像输入的模型") {
-                        Picker("识别方式", selection: $config.mode) {
-                            Text("系统识别").tag(EngineMode.systemOCR)
-                            Text("本地模型").tag(EngineMode.localService)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 200)
+                        SettingsTabs(title: "识别方式", selection: $config.mode, options: [
+                            SettingsTab(value: .systemOCR, title: "系统识别"),
+                            SettingsTab(value: .localService, title: "本地模型")
+                        ])
                     }
                 }
             }
@@ -408,63 +420,81 @@ struct EngineSettingsCard: View {
             }
             HStack {
                 if model.status == "设置已保存" {
-                    Text("设置已保存").font(.caption).foregroundStyle(.secondary)
+                    Text("设置已保存").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("保存设置") { model.saveSettings() }.buttonStyle(.borderedProminent).interactivePointer()
+                Button("保存设置") { model.saveSettings() }
+                    .appActionButton(prominent: true)
+                    .accessibilityIdentifier("settings-save-engine")
             }
+            .padding(.horizontal, AppStyle.Space.lg)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: config.mode)
     }
 
     private var serviceSettings: some View {
         SettingsCard {
-            SettingRow(title:"服务地址") {
-                TextField("http://127.0.0.1:1234/v1",text:$config.baseURL)
-                    .textFieldStyle(.roundedBorder).frame(maxWidth:330).accessibilityLabel("服务地址")
+            SettingRow(title: "服务地址") {
+                TextField("http://127.0.0.1:1234/v1", text: $config.baseURL)
+                    .appFormField()
+                    .frame(maxWidth: SettingsFormMetrics.fieldWidth)
+                    .accessibilityLabel("服务地址")
+                    .accessibilityIdentifier("settings-service-address")
             }
             Divider()
             SettingRow(title: "模型") {
-                HStack(spacing: 8) {
-                    Picker("模型列表", selection: $config.model) {
-                        Text(modelIDs.isEmpty ? "读取后选择模型" : "选择模型").tag("")
-                        ForEach(modelIDs, id: \.self) { Text($0).tag($0) }
+                HStack(spacing: AppStyle.Space.sm) {
+                    let placeholder = modelIDs.isEmpty ? "读取后选择模型" : "选择模型"
+                    AppChoiceMenu(title: "模型列表", value: config.model.isEmpty ? placeholder : config.model) {
+                        Picker("模型列表", selection: $config.model) {
+                            Text("选择模型").tag("")
+                            ForEach(modelIDs, id: \.self) { Text(verbatim: $0).tag($0) }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
                     }
-                    .labelsHidden().frame(maxWidth: .infinity)
-                    .interactivePointer().disabled(modelIDs.isEmpty)
-                    .accessibilityLabel("模型列表")
+                    .disabled(modelIDs.isEmpty)
+                    .accessibilityIdentifier("settings-model-list")
                     Button { model.loadModels(for: key) } label: {
-                        HStack(spacing: 5) {
-                            if loadingModels { ProgressView().controlSize(.small) }
+                        HStack(spacing: AppStyle.Space.xs) {
+                            if loadingModels { ProgressView().controlSize(.small).accessibilityHidden(true) }
                             Text(loadingModels ? "读取中" : "读取模型")
                         }
                     }
-                    .interactivePointer().disabled(loadingModels)
+                    .appActionButton()
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(loadingModels)
                     .accessibilityLabel(loadingModels ? "正在读取模型" : "读取模型")
-                }.frame(maxWidth: 330)
+                    .accessibilityIdentifier("settings-fetch-models")
+                }
+                .frame(maxWidth: SettingsFormMetrics.fieldWidth)
             }
             if let state = model.probeStatus[key], !state.isEmpty {
                 let isSuccess = state.hasPrefix("已连接")
-                Text(state).font(.caption)
+                Text(state).font(AppStyle.Fonts.caption)
                     .foregroundStyle(isSuccess ? .green : .orange)
-                    .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
+                    .fixedSize(horizontal: false, vertical: true).padding(.bottom, AppStyle.Space.md)
             } else if modelIDs.isEmpty {
                 Text("使用 LM Studio 时，先在 Developer 页面启动服务，再点「读取模型」。")
-                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 12)
+                    .font(AppStyle.Fonts.caption).foregroundStyle(.secondary).padding(.bottom, AppStyle.Space.md)
             }
             Divider()
             SettingsDisclosure(title: "手动填写模型 ID 与自定义指令") {
-                VStack(alignment: .leading, spacing: 10) {
+                SettingRow(title: "模型 ID") {
                     TextField("模型 ID", text: $config.model)
-                        .textFieldStyle(.roundedBorder).accessibilityLabel("模型 ID")
-                    TextField("自定义指令（留空使用内置指令）", text: $config.instruction, axis: .vertical)
-                        .textFieldStyle(.roundedBorder).lineLimit(3...5)
+                        .appFormField()
+                        .frame(maxWidth: SettingsFormMetrics.fieldWidth)
+                        .accessibilityLabel("模型 ID")
+                        .accessibilityIdentifier("settings-model-id")
+                }
+                SettingRow(title: "自定义指令", detail: isOCR ? "" : "使用 {source} 和 {target} 代表源语言与目标语言。") {
+                    TextField("留空使用内置指令", text: $config.instruction, axis: .vertical)
+                        .lineLimit(3...5)
+                        .appFormField(multiline: true)
+                        .frame(maxWidth: SettingsFormMetrics.fieldWidth)
                         .accessibilityLabel("自定义指令")
-                    if !isOCR {
-                        Text("使用 {source} 和 {target} 代表源语言与目标语言。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }.padding(.bottom, 12)
+                        .accessibilityIdentifier("settings-engine-instruction")
+                }
             }
         }
     }
