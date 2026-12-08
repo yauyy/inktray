@@ -60,8 +60,7 @@ struct TranslationReadingFooter: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             if let onClear {
-                Button("清空", action: onClear)
-                    .appActionButton()
+                IconButton(symbol: "trash", title: "清空原文", action: onClear)
             }
         }
         .padding(.horizontal, AppStyle.Space.lg).padding(.bottom, AppStyle.Space.sm)

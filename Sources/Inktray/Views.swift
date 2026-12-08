@@ -111,6 +111,7 @@ struct TranslationView: View {
     @ViewState private var expanded = false
     @ViewState private var showsHistory = false
     @ViewState private var sourceFocused = false
+    @ViewState private var submitHovered = false
     private let languages = [("zh-Hans","中文(简体)"),("zh-Hant","中文(繁体)"),("en","英语"),("ja","日语"),("ko","韩语"),("fr","法语"),("de","德语")]
     private var canTranslate: Bool { model.translationReady && !model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.isBusy && !model.mediaActive }
     var body: some View {
@@ -118,8 +119,7 @@ struct TranslationView: View {
             HStack(spacing: AppStyle.Space.xs) {
                 Spacer().frame(height: 44)
                     .overlay { TranslationWindowDragArea() }
-                Button("翻译记录") { showsHistory = true }
-                    .appActionButton()
+                IconButton(symbol: "history", title: "翻译记录") { showsHistory = true }
                     .keyboardShortcut("H", modifiers: [.command, .shift])
                     .accessibilityIdentifier("translation-history")
                 IconButton(symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: "切换对照布局", selected: expanded) { expanded.toggle() }
@@ -160,7 +160,7 @@ struct TranslationView: View {
                     }
                     Text("截图原文").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                     Spacer()
-                    Button("重新识别") { model.recognize() }.appActionButton().disabled(model.isBusy)
+                    toolbarAction("重新识别", symbol: "refresh") { model.recognize() }.disabled(model.isBusy)
                     IconButton(symbol: "xmark", title: "收起原图") { model.showSourceImage = false }
                 }.padding(.horizontal, AppStyle.Space.md).padding(.vertical, AppStyle.Space.xs)
                     .background(AppStyle.card, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
@@ -246,7 +246,7 @@ struct TranslationView: View {
                     ProgressView().controlSize(.small)
                     Text(model.status).font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消") { model.cancelTask() }.appActionButton()
+                    toolbarAction("取消", symbol: "xmark") { model.cancelTask() }
                 }.padding(AppStyle.Space.lg)
                 Spacer()
             } else {
@@ -265,22 +265,63 @@ struct TranslationView: View {
             .accessibilityAddTraits(.isHeader)
     }
     private var footer: some View {
-        HStack(spacing: AppStyle.Space.sm) {
+        HStack(spacing: AppStyle.Space.xs) {
+            toolbarAction("截图取字", symbol: "ocr") { model.captureRegion(intent: .ocr, ocrDestination: .translation) }
+                .disabled(model.isCapturing || model.isBusy)
+            toolbarAction("截图翻译", symbol: "translate") { model.captureRegion(intent: .translate, ocrDestination: .translation) }
+                .disabled(model.isCapturing || model.isBusy)
+            Spacer(minLength: AppStyle.Space.sm)
             if !model.translationReady {
-                Button("配置翻译引擎") { model.openSettings(.translation) }.appActionButton()
+                toolbarAction("配置翻译引擎", symbol: "settings") { model.openSettings(.translation) }
             }
-            Spacer(minLength: 0)
-            Button("截图取字") { model.captureRegion(intent: .ocr, ocrDestination: .translation) }
-                .appActionButton().disabled(model.isCapturing || model.isBusy)
-            Button("截图翻译") { model.captureRegion(intent: .translate, ocrDestination: .translation) }
-                .appActionButton().disabled(model.isCapturing || model.isBusy)
             Button { model.translate() } label: {
-                Text("翻译").frame(minWidth: 40)
+                HStack(spacing: AppStyle.Space.sm) {
+                    Text("翻译").font(AppStyle.Fonts.button)
+                    Text(verbatim: "⌘↩").font(AppStyle.Fonts.caption).opacity(0.8).accessibilityHidden(true)
+                }
             }
-            .appActionButton(prominent: true)
+            .buttonStyle(TranslationSubmitStyle(hovering: submitHovered))
+            .onHover { submitHovered = $0 }
+            .interactivePointer()
+            .appControlFocus(radius: AppStyle.Size.control / 2)
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(!canTranslate)
         }
+    }
+
+    private func toolbarAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: AppStyle.Space.xs) {
+                InterfaceIcon(symbol: symbol)
+                Text(verbatim: title).font(AppStyle.Fonts.body).lineLimit(1)
+            }
+            .padding(.horizontal, AppStyle.Space.sm)
+            .frame(height: AppStyle.Size.iconButton)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(IconButtonStyle())
+        .appControlFocus(radius: AppStyle.Radius.control)
+    }
+}
+
+private struct TranslationSubmitStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    let hovering: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
+            .padding(.horizontal, AppStyle.Space.lg)
+            .frame(height: AppStyle.Size.iconButton)
+            .background {
+                if enabled {
+                    Capsule().fill(AppStyle.accent)
+                        .overlay { Capsule().fill(.black.opacity(configuration.isPressed ? 0.28 : hovering ? 0.18 : 0.12)) }
+                } else {
+                    Capsule().fill(Color.primary.opacity(0.075))
+                }
+            }
+            .contentShape(Capsule())
     }
 }
 

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
-import Combine
+
+private typealias SidebarState<Value> = SwiftUI.State<Value>
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "通用", appearance = "外观", capture = "截图", pin = "贴图", save = "保存", shortcuts = "快捷键", ocr = "文字识别", translation = "翻译引擎", about = "关于"
@@ -25,7 +26,6 @@ private enum SettingsFormMetrics {
 
 @MainActor private final class SettingsSidebarAccessory: NSTitlebarAccessoryViewController {
     private let sidebar: SettingsSidebar
-    private var observation: AnyCancellable?
 
     init(sidebar: SettingsSidebar) {
         self.sidebar = sidebar
@@ -36,29 +36,46 @@ private enum SettingsFormMetrics {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 42, height: 28))
-        let button = NSButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil) ?? NSImage(),
-                              target: self, action: #selector(toggleSidebar))
-        button.bezelStyle = .toolbar
-        button.setAccessibilityIdentifier("settings-sidebar-toggle")
-        button.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            button.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            button.widthAnchor.constraint(equalToConstant: 32),
-            button.heightAnchor.constraint(equalToConstant: 28)
-        ])
-        observation = sidebar.$visibility.sink { [weak button] visibility in
-            let title = visibility == .detailOnly ? "显示设置侧栏" : "隐藏设置侧栏"
-            button?.toolTip = title
-            button?.setAccessibilityLabel(title)
-        }
-        view = container
+        let host = NSHostingView(rootView: SettingsSidebarToggle(sidebar: sidebar).frame(width: 42, height: 28))
+        host.frame.size = host.fittingSize
+        view = host
     }
+}
 
-    @objc private func toggleSidebar() {
-        sidebar.visibility = sidebar.visibility == .detailOnly ? .all : .detailOnly
+private struct SettingsSidebarToggle: View {
+    @ObservedObject var sidebar: SettingsSidebar
+    @SidebarState private var hovering = false
+    private var title: String { sidebar.visibility == .detailOnly ? "显示设置侧栏" : "隐藏设置侧栏" }
+
+    var body: some View {
+        Button {
+            sidebar.visibility = sidebar.visibility == .detailOnly ? .all : .detailOnly
+        } label: {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 14, weight: .regular))
+                .frame(width: 32, height: 28)
+                .contentShape(.interaction, Rectangle())
+        }
+        .buttonStyle(SettingsSidebarToggleStyle(hovering: hovering))
+        .onHover { hovering = $0 }
+        .contentShape(.focusEffect, Circle())
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("settings-sidebar-toggle")
+    }
+}
+
+private struct SettingsSidebarToggleStyle: ButtonStyle {
+    let hovering: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(hovering || configuration.isPressed ? Color.primary : .secondary)
+            .background {
+                Circle()
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.08 : 0))
+                    .frame(width: 26, height: 26)
+            }
     }
 }
 
@@ -68,6 +85,7 @@ struct PreferencesView: View {
 
     @MainActor static func install(in window: NSWindow, model: AppModel) {
         let sidebar = SettingsSidebar()
+        window.acceptsMouseMovedEvents = true
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unifiedCompact
