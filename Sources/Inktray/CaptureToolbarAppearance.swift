@@ -135,8 +135,8 @@ private struct CaptureToolbarButtonAppearance: ViewModifier {
     func body(content: Content) -> some View {
         if skin == .system {
             content.buttonStyle(IconButtonStyle(selected: selected, hovered: hovered))
-        } else if skin == .glass && controls.isOptionBar {
-            content.buttonStyle(CaptureGlassOptionButtonStyle(selected: selected, externalHover: hovered))
+        } else if skin == .glass, let shape = controls.glassButtonShape {
+            content.buttonStyle(CaptureGlassOptionButtonStyle(selected: selected, externalHover: hovered, shape: shape))
                 .interactivePointer()
         } else {
             content.buttonStyle(CaptureStyledButton(skin: skin, selected: selected, hovered: hovered ?? inside))

@@ -515,7 +515,7 @@ private struct AnnotationOptionsSurface: ViewModifier {
     let captureChrome: Bool
     @Environment(\.captureToolbarSkin) private var skin
     @ViewBuilder func body(content: Content) -> some View {
-        if captureChrome || skin != .system { content.modifier(CaptureToolbarSurface(isOptionBar: true)) }
+        if captureChrome || skin != .system { content.modifier(CaptureToolbarSurface(glassButtonShape: .capsule)) }
         else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel)).shadow(color: .black.opacity(0.07), radius: 8, y: 3) }
     }
 }

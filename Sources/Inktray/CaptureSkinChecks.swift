@@ -344,6 +344,35 @@ import SwiftUI
                 let region = frames.reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -6, dy: -6).intersection(b)
                 let key = appearance + "-" + scene
                 try png(cropped(visible, to: region, in: b)).write(to: directory.appendingPathComponent(key + ".png"))
+                if scene == "pale" {
+                    guard let side = bars[2] as? CaptureSideToolbarHost,
+                          let index = side.rootView.configuration.visibleSideItems.firstIndex(of: .radius) else {
+                        throw failure("未找到截图侧边栏的圆角按钮。")
+                    }
+                    let y = CaptureChromeLayout.radiusButtonCenterY(side: side.frame, radiusIndex: index,
+                        itemCount: side.rootView.configuration.visibleSideItems.count)
+                    let sample = CGRect(x: side.frame.minX, y: y - side.frame.width / 2,
+                                        width: side.frame.width, height: side.frame.width)
+                    let selected = try cropped(visible, to: sample, in: b)
+                    try await press("截图圆角", in: side)
+                    side.clearHover()
+                    try require(!view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有取消选中。")
+                    try await settle()
+                    let inactive = try await pixels(of: window, screenCapture: actualWindow)
+                    let unselected = try cropped(inactive, to: sample, in: b)
+                    try png(cropped(visible, to: side.frame, in: b)).write(to: directory.appendingPathComponent(appearance + "-side-selected.png"))
+                    cases[appearance + "-side-selection"] = try measureSideSelection(selected, unselected, sample: sample)
+                    let center = CGPoint(x: sample.midX, y: sample.midY)
+                    let up = try event(.leftMouseUp, at: center, in: view)
+                    NSApp.postEvent(try event(.leftMouseDown, at: center, in: view), atStart: false)
+                    try await settle()
+                    let held = try await pixels(of: window, screenCapture: actualWindow)
+                    NSApp.postEvent(up, atStart: false)
+                    try await settle()
+                    try png(cropped(held, to: side.frame, in: b)).write(to: directory.appendingPathComponent(appearance + "-side-pressed.png"))
+                    cases[appearance + "-side-press"] = try measureSideSelection(cropped(held, to: sample, in: b), unselected, sample: sample)
+                    try require(view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有重新选中。")
+                }
                 bars.forEach { $0.isHidden = true }
                 window.displayIfNeeded()
                 try await settle()
@@ -374,6 +403,42 @@ import SwiftUI
             .write(to: directory.appendingPathComponent("glass-pair-pixels.json"))
         try require(failures.isEmpty, failures.joined(separator: " "))
         return report
+    }
+
+    /// Measure the visible lens on the same icon with and without selection. The
+    /// bounds exclude the column's edge. Its unchanged plate and glyph cancel out.
+    private static func measureSideSelection(_ selected: CGImage, _ unselected: CGImage, sample: CGRect) throws -> [String: Double] {
+        let on = NSBitmapImageRep(cgImage: selected), off = NSBitmapImageRep(cgImage: unselected)
+        let width = on.pixelsWide, height = on.pixelsHigh
+        guard width == off.pixelsWide, height == off.pixelsHigh else { throw failure("侧栏选中前后取样尺寸不一致。") }
+        var changed = CGRect.null
+        var silhouettePixels = 0
+        for y in 0..<height {
+            var first = width, last = -1
+            for x in 0..<width {
+                guard let a = on.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                      let b = off.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { throw failure("无法读取侧栏选中像素。") }
+                let delta = max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+                                abs(a.blueComponent - b.blueComponent))
+                if delta * 255 >= 7 {
+                    first = min(first, x)
+                    last = x
+                }
+            }
+            // A raised lens can be transparent in the middle. Measure its outer contour.
+            if last >= first {
+                let span = last - first + 1
+                changed = changed.union(CGRect(x: first, y: y, width: span, height: 1))
+                silhouettePixels += span
+            }
+        }
+        guard !changed.isNull else { throw failure("侧栏圆角按钮没有可见的选中效果。") }
+        let diameterX = changed.width * sample.width / CGFloat(width), diameterY = changed.height * sample.height / CGFloat(height)
+        let coverage = CGFloat(silhouettePixels) / (changed.width * changed.height)
+        // A disk occupies pi/4 of its bounding box, with small variations at antialiased edges.
+        try require(min(diameterX, diameterY) >= 20 && abs(diameterX - diameterY) <= 1.5 && (0.65...0.86).contains(coverage),
+                    "侧栏选中轮廓为 \(diameterX) × \(diameterY) pt，像素占比 \(coverage)，预期为正圆。")
+        return ["widthPt": diameterX, "heightPt": diameterY, "silhouetteCoverage": coverage]
     }
 
     static func rgbDistance(_ a: [Double], _ b: [Double]) -> Double {

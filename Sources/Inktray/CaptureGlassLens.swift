@@ -137,22 +137,32 @@ struct GlassMotionReader<Content: View>: View {
 }
 
 struct CaptureGlassLens {
+    enum Shape {
+        case capsule, circle
+
+        func path(in rect: CGRect) -> Path {
+            switch self {
+            case .capsule: Path(roundedRect: rect, cornerRadius: rect.height / 2)
+            case .circle: Path(ellipseIn: rect)
+            }
+        }
+    }
+
     let dark: Bool
     let increasedContrast: Bool
     let reduceTransparency: Bool
     var backdrop: (() -> CaptureGlassBackdrop?)?
     var rowOrigin: CGPoint = .zero
+    var shape: Shape = .capsule
 
     static func size(_ resting: CGSize, lift: CGFloat, maxWidthGrowth: CGFloat = .infinity) -> CGSize {
         CGSize(width: resting.width + min(maxWidthGrowth, resting.width * 0.255) * lift,
                height: resting.height * (1 + 0.32 * lift))
     }
 
-    private func capsule(_ rect: CGRect) -> Path { Path(roundedRect: rect, cornerRadius: rect.height / 2) }
-
     func draw(in context: GraphicsContext, rect lens: CGRect, lift: CGFloat,
               drawContent: (GraphicsContext, CGFloat) -> Void = { _, _ in }) {
-        let hull = capsule(lens)
+        let hull = shape.path(in: lens)
         let fog = CaptureGlassPalette.restingFill(dark: dark, increasedContrast: increasedContrast)
         let solid = reduceTransparency || increasedContrast
         context.fill(hull, with: .color(fog.opacity(solid ? 1 : 1 - lift)))
@@ -172,8 +182,8 @@ struct CaptureGlassLens {
                      (outer: 1.2 * bevel, inner: 3.3 * bevel, zoom: 1.36),
                      (outer: 3.3 * bevel, inner: 0, zoom: 1.22)]
         for band in bands {
-            var shell = capsule(lens.insetBy(dx: band.outer, dy: band.outer))
-            if band.inner > 0 { shell.addPath(capsule(lens.insetBy(dx: band.inner, dy: band.inner))) }
+            var shell = shape.path(in: lens.insetBy(dx: band.outer, dy: band.outer))
+            if band.inner > 0 { shell.addPath(shape.path(in: lens.insetBy(dx: band.inner, dy: band.inner))) }
             var glass = context
             glass.clip(to: shell, style: FillStyle(eoFill: true))
             let zoom = 1 + (band.zoom - 1) * lift
@@ -193,13 +203,13 @@ struct CaptureGlassLens {
 
         // A dark lower reflection and a narrow highlight give clear glass a visible edge
         // on both white windows and detailed photographs, while leaving its center clear.
-        let edge = capsule(lens.insetBy(dx: 0.55, dy: 0.55))
+        let edge = shape.path(in: lens.insetBy(dx: 0.55, dy: 0.55))
         let rim = Gradient(colors: [.white.opacity(0.90), .white.opacity(0.14), .black.opacity(0.25),
                                     .white.opacity(0.78), .black.opacity(0.16), .white.opacity(0.90)])
         var light = context
         light.opacity = lift
         light.stroke(edge, with: .conicGradient(rim, center: CGPoint(x: lens.midX, y: lens.midY), angle: .degrees(-55)), lineWidth: 1.1)
-        let inner = capsule(lens.insetBy(dx: 2.4 * bevel, dy: 2.4 * bevel))
+        let inner = shape.path(in: lens.insetBy(dx: 2.4 * bevel, dy: 2.4 * bevel))
         light.stroke(inner, with: .linearGradient(Gradient(colors: [.white.opacity(0.40), .clear, .black.opacity(0.13)]),
                                                   startPoint: lens.origin, endPoint: CGPoint(x: lens.midX, y: lens.maxY)), lineWidth: 0.8)
     }

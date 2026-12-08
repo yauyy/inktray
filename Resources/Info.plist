@@ -1,17 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>app.inktray.desktop</string>
-  <key>CFBundleName</key><string>InkTray</string>
-  <key>CFBundleDisplayName</key><string>InkTray</string>
-  <key>CFBundleExecutable</key><string>Inktray</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.0.11</string>
-  <key>CFBundleVersion</key><string>11</string>
-  <key>InktrayUpdateRepository</key><string>yauyy/inktray</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>LSMinimumSystemVersion</key><string>15.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSScreenCaptureUsageDescription</key><string>仅在你发起截图或录屏时获取所选屏幕内容，用于标注、取字和翻译。</string>
-  <key>NSMicrophoneUsageDescription</key><string>仅在开启麦克风录制时采集声音。</string>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>InkTray</string>
+	<key>CFBundleExecutable</key>
+	<string>Inktray</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.inktray.desktop</string>
+	<key>CFBundleName</key>
+	<string>InkTray</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.12</string>
+	<key>CFBundleVersion</key>
+	<string>12</string>
+	<key>InktrayUpdateRepository</key>
+	<string>yauyy/inktray</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>仅在开启麦克风录制时采集声音。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>仅在你发起截图或录屏时获取所选屏幕内容，用于标注、取字和翻译。</string>
+</dict>
+</plist>

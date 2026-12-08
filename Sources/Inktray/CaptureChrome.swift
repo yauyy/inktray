@@ -203,7 +203,7 @@ struct CaptureToolbarControlPalette {
     let skin: CaptureSkin
     let dark: Bool
     let increasedContrast: Bool
-    var isOptionBar = false
+    var glassButtonShape: CaptureGlassLens.Shape?
     static let system = Self(skin: .system, dark: false, increasedContrast: false)
 
     var accent: Color {
@@ -289,12 +289,12 @@ struct CaptureToolbarSurface: ViewModifier {
     var glassTrackHeight: CGFloat?
     /// Taller popovers use a rounded panel; a single row or side column stays a capsule.
     var glassCornerRadius: CGFloat?
-    var isOptionBar = false
+    var glassButtonShape: CaptureGlassLens.Shape?
 
     func body(content: Content) -> some View {
         surface(content)
             .environment(\.captureToolbarControls, CaptureToolbarControlPalette(
-                skin: skin, dark: colorScheme == .dark, increasedContrast: contrast == .increased, isOptionBar: isOptionBar))
+                skin: skin, dark: colorScheme == .dark, increasedContrast: contrast == .increased, glassButtonShape: glassButtonShape))
     }
 
     @ViewBuilder private func surface(_ content: Content) -> some View {
@@ -722,6 +722,7 @@ struct CaptureSideToolbar: View {
     let onRefresh: () -> Void
     var configuration = CaptureToolbarConfiguration()
     var skinOverride: CaptureSkin?
+    var glassBackdrop: (() -> CaptureGlassBackdrop?)?
     var body: some View {
         VStack(spacing: CaptureChromeLayout.gap) {
             ForEach(configuration.visibleSideItems) { item in
@@ -751,7 +752,9 @@ struct CaptureSideToolbar: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(CaptureToolbarSurface(isOptionBar: true))
+        .modifier(CaptureToolbarSurface(glassButtonShape: .circle))
+        .coordinateSpace(name: "capture-option-bar")
+        .environment(\.captureOptionBackdrop, glassBackdrop)
         .modifier(CaptureSkinRoot(toolbar: skinOverride))
     }
 }

@@ -510,7 +510,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                 let side = CaptureSideToolbarHost(rootView: CaptureSideToolbar(presentation: view.presentation,
                     onAction: { [weak self] in self?.complete($0) },
                     onRefresh: { [weak self] in self?.refreshSelection() }, configuration: configuration,
-                    skinOverride: settings.captureToolbarSkin))
+                    skinOverride: settings.captureToolbarSkin, glassBackdrop: { [weak self, weak view] in
+                        guard let view, let host = self?.sideToolbar else { return nil }
+                        return CaptureGlassBackdrop(image: view.image, canvasSize: view.bounds.size, toolbarOrigin: host.frame.origin)
+                    }))
                 side.sizingOptions = []; side.isHidden = true
                 side.identifier = NSUserInterfaceItemIdentifier("capture-side"); view.addSubview(side); sideToolbar = side
                 if configuration.visibleSideItems.contains(.radius) {
