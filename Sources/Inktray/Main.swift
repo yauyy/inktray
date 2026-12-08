@@ -275,10 +275,7 @@ enum AppVersion {
         translationWindow.styleMask.insert(.fullSizeContentView); translationWindow.titleVisibility = .hidden
         translationWindow.contentView = NSHostingView(rootView:TranslationView(model:model).tint(AppStyle.accent).ignoresSafeArea())
         preferencesWindow = makeWindow(title:"InkTray 设置",size:CGSize(width:920,height:680),minimum:CGSize(width:850,height:600))
-        preferencesWindow.titleVisibility = .hidden
-        preferencesWindow.toolbarStyle = .unifiedCompact
-        preferencesWindow.titlebarSeparatorStyle = .none
-        preferencesWindow.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
+        PreferencesView.install(in: preferencesWindow, model: model)
         editorWindow = makeWindow(title:"InkTray · 图片编辑",size:CGSize(width:1120,height:760),minimum:CGSize(width:900,height:600))
         editorWindow.acceptsMouseMovedEvents = true
         editorObservation = model.$document.sink { [weak self] document in

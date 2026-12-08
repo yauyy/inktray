@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "通用", appearance = "外观", capture = "截图", pin = "贴图", save = "保存", shortcuts = "快捷键", ocr = "文字识别", translation = "翻译引擎", about = "关于"
@@ -18,10 +19,67 @@ private enum SettingsFormMetrics {
     static let fieldWidth: CGFloat = 360
 }
 
+@MainActor final class SettingsSidebar: ObservableObject {
+    @Published var visibility: NavigationSplitViewVisibility = .all
+}
+
+@MainActor private final class SettingsSidebarAccessory: NSTitlebarAccessoryViewController {
+    private let sidebar: SettingsSidebar
+    private var observation: AnyCancellable?
+
+    init(sidebar: SettingsSidebar) {
+        self.sidebar = sidebar
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .leading
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 42, height: 28))
+        let button = NSButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil) ?? NSImage(),
+                              target: self, action: #selector(toggleSidebar))
+        button.bezelStyle = .toolbar
+        button.setAccessibilityIdentifier("settings-sidebar-toggle")
+        button.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            button.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            button.widthAnchor.constraint(equalToConstant: 32),
+            button.heightAnchor.constraint(equalToConstant: 28)
+        ])
+        observation = sidebar.$visibility.sink { [weak button] visibility in
+            let title = visibility == .detailOnly ? "显示设置侧栏" : "隐藏设置侧栏"
+            button?.toolTip = title
+            button?.setAccessibilityLabel(title)
+        }
+        view = container
+    }
+
+    @objc private func toggleSidebar() {
+        sidebar.visibility = sidebar.visibility == .detailOnly ? .all : .detailOnly
+    }
+}
+
 struct PreferencesView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var sidebar = SettingsSidebar()
+
+    @MainActor static func install(in window: NSWindow, model: AppModel) {
+        let sidebar = SettingsSidebar()
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.toolbarStyle = .unifiedCompact
+        window.titlebarSeparatorStyle = .none
+        window.contentViewController = NSHostingController(rootView: PreferencesView(model: model, sidebar: sidebar))
+        // The system sidebar toggle tracks the split separator. Put the button in
+        // the window chrome so clicks can keep using the same screen coordinates.
+        window.addTitlebarAccessoryViewController(SettingsSidebarAccessory(sidebar: sidebar))
+    }
+
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $sidebar.visibility) {
             List(selection: sidebarSelection) {
                 Section("应用") {
                     sidebarRow(.general)
@@ -41,6 +99,8 @@ struct PreferencesView: View {
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 160, ideal: 192, max: 240)
+            .toolbar(removing: .sidebarToggle)
+            .toolbarVisibility(.hidden, for: .automatic)
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
@@ -65,6 +125,7 @@ struct PreferencesView: View {
             }
             .background(AppStyle.canvas)
             .id(model.settingsSection)
+            .toolbarVisibility(.hidden, for: .automatic)
         }
         .tint(AppStyle.accent)
         .environment(\.captureToolbarSkin, model.settings.captureToolbarSkin)
@@ -83,6 +144,7 @@ struct PreferencesView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         .contentShape(Rectangle())
+        .accessibilityIdentifier("settings-sidebar-row-" + section.rawValue)
         .tag(section)
     }
     @ViewBuilder private var content: some View {

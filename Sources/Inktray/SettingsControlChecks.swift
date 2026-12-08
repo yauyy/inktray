@@ -19,12 +19,9 @@ import SwiftUI
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "InkTray 设置控件验收"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.toolbarStyle = .unifiedCompact
         model.openSettings(.pin)
         window.minSize = CGSize(width: 850, height: 600)
-        window.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
+        PreferencesView.install(in: window, model: model)
         window.setContentSize(CGSize(width: min(980, screen.visibleFrame.width - 40), height: min(800, screen.visibleFrame.height - 40)))
         window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -32,14 +29,28 @@ import SwiftUI
         try await settle()
         let probe = try await Probe(window: window)
         var appearances: [[String: Any]] = []
-        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        let themes = [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)]
+        for (name, appearance) in themes {
             NSApp.appearance = NSAppearance(named: appearance)
             model.settings.pinAppearance.highlightStyle = .none
             model.openSettings(.pin)
             try await settle()
+            let sidebar = try await checkSidebar(model, probe)
+            model.openSettings(.pin)
+            try await settle()
             let pin = try await checkPin(model, probe, directory: directory, prefix: name)
             let ocr = try await checkOCR(model, probe, directory: directory, prefix: name)
-            appearances.append(["appearance": name, "pin": pin, "OCR": ocr])
+            appearances.append(["appearance": name, "sidebar": sidebar, "pin": pin, "OCR": ocr])
+        }
+        // Blurring the settings window changes its keyboard focus chain. Do this
+        // after the input tests, using the production window buttons for the capture.
+        window.styleMask.insert(.miniaturizable)
+        for (index, theme) in themes.enumerated() {
+            NSApp.appearance = NSAppearance(named: theme.1)
+            window.makeKeyAndOrderFront(nil)
+            try await settle()
+            let titlebarProbe = try await Probe(window: window)
+            appearances[index]["titlebar"] = try await checkTitlebar(titlebarProbe, directory: directory, prefix: theme.0)
         }
         window.orderOut(nil)
         let appWindows = try await checkAppWindows(model, store: store, directory: directory, screen: screen)
@@ -48,6 +59,92 @@ import SwiftUI
               persisted.settings.ocr.model == OfflineCatalog.chosen else { throw Failure("重开隔离设置后没有读到实际选择。") }
         return ["appearances": appearances, "appWindows": appWindows, "persisted": true, "source": "生产设置窗口；自有窗口 SCK；离线 URLProtocol 模型目录",
                 "systemReduceMotion": NSWorkspace.shared.accessibilityDisplayShouldReduceMotion]
+    }
+
+    private static func checkSidebar(_ model: AppModel, _ probe: Probe) async throws -> [[String: Any]] {
+        let window = probe.window
+        let originalFrame = window.frame
+        defer { window.setFrame(originalFrame, display: true) }
+
+        let toggleID = "settings-sidebar-toggle"
+        let activeSection = model.settingsSection
+        let rowID = "settings-sidebar-row-" + activeSection.rawValue
+        func rowIsVisible() -> Bool {
+            guard let row = try? probe.rect(rowID), !row.isEmpty else { return false }
+            return window.frame.contains(CGPoint(x: row.midX, y: row.midY))
+        }
+        func moved(_ before: CGRect, _ after: CGRect) -> Bool {
+            abs(before.minX - after.minX) > 0.5 || abs(before.minY - after.minY) > 0.5 ||
+                abs(before.width - after.width) > 0.5 || abs(before.height - after.height) > 0.5
+        }
+
+        let minimumSize = CGSize(width: 850, height: 600)
+        let minimumFrame = CGRect(x: originalFrame.midX - minimumSize.width / 2, y: originalFrame.midY - minimumSize.height / 2,
+                                  width: minimumSize.width, height: minimumSize.height)
+        var scenarios: [[String: Any]] = []
+        for (name, frame) in [("regular", originalFrame), ("minimum", minimumFrame)] {
+            window.setFrame(frame, display: true)
+            try await settle()
+            try await expect("设置侧栏初始可见") { rowIsVisible() }
+            let windowFrame = window.frame
+            let toggle = try probe.rect(toggleID)
+            let point = CGPoint(x: toggle.midX, y: toggle.midY)
+
+            for sidebarShown in [false, true, false, true] {
+                try await probe.click(at: point)
+                // Sample during the transition as well as after it. Every click uses the same screen point.
+                for _ in 0..<5 {
+                    if moved(toggle, try probe.rect(toggleID)) || moved(windowFrame, window.frame) {
+                        throw Failure("切换设置侧栏时，标题栏按钮或窗口发生了位移。")
+                    }
+                    try await Task.sleep(for: .milliseconds(55))
+                }
+                let actionLabel = sidebarShown ? "隐藏设置侧栏" : "显示设置侧栏"
+                try await expect("设置侧栏切换") {
+                    rowIsVisible() == sidebarShown && probe.optionalElement(actionLabel) != nil
+                }
+                guard model.settingsSection == activeSection else { throw Failure("切换侧栏改变了当前设置页。") }
+            }
+            scenarios.append(["case": name, "windowFrame": NSStringFromRect(windowFrame),
+                              "toggleFrame": NSStringFromRect(toggle), "clicksAtSamePoint": 4])
+        }
+        try await settle()
+        try await probe.click("settings-sidebar-row-" + SettingsSection.general.rawValue)
+        try await expect("侧栏恢复后选择通用设置") { model.settingsSection == .general }
+        return scenarios
+    }
+
+    private static func checkTitlebar(_ probe: Probe, directory: URL, prefix: String) async throws -> [String: CGFloat] {
+        let window = probe.window
+        func measure(_ state: String) async throws -> CGFloat {
+            let frame = window.frame
+            let contentTop = window.convertToScreen(window.contentLayoutRect).maxY
+            let toggle = try probe.rect("settings-sidebar-toggle")
+            let minX = toggle.maxX + 6
+            let maxX = min(frame.minX + 310, frame.maxX - 8)
+            let titlebar = CGRect(x: frame.minX, y: contentTop, width: frame.width, height: frame.maxY - contentTop)
+            let region = CGRect(x: minX, y: contentTop + 3, width: maxX - minX, height: titlebar.height - 6)
+            guard region.width > 0, region.height >= 10 else { throw Failure("无法读取设置窗口标题栏的有效范围。") }
+            let picture = try await probe.picture()
+            try picture.save(CGRect(x: titlebar.minX, y: titlebar.minY, width: maxX - frame.minX, height: titlebar.height),
+                             to: directory.appendingPathComponent(prefix + "-titlebar-" + state + ".png"))
+            let stripe = picture.verticalStripeLength(in: region)
+            guard stripe < 10 else { throw Failure("设置标题栏出现多余的竖线。\(prefix) \(state)，连续长度 \(stripe) pt。") }
+            return stripe
+        }
+
+        try await expect("设置窗口为活动窗口") { window.isKeyWindow }
+        let active = try await measure("active")
+        // Toggle window focus inside this test process without reading another app's surface.
+        let focusWindow = NSWindow(contentRect: CGRect(x: window.frame.midX, y: window.frame.minY + 50,
+                                                       width: 120, height: 60),
+                                   styleMask: .titled, backing: .buffered, defer: false)
+        focusWindow.isReleasedWhenClosed = false
+        focusWindow.makeKeyAndOrderFront(nil)
+        defer { focusWindow.close(); window.makeKeyAndOrderFront(nil) }
+        try await expect("设置窗口失去焦点") { focusWindow.isKeyWindow && !window.isKeyWindow }
+        try await settle()
+        return ["activeStripePt": active, "inactiveStripePt": try await measure("inactive")]
     }
 
     private static func checkAppWindows(_ model: AppModel, store: URL, directory: URL, screen: NSScreen) async throws -> [[String: Any]] {
@@ -327,7 +424,10 @@ import SwiftUI
         }
         func click(_ label: String) async throws {
             let bounds = try rect(label)
-            let point = window.convertPoint(fromScreen: CGPoint(x: bounds.midX, y: bounds.midY))
+            try await click(at: CGPoint(x: bounds.midX, y: bounds.midY))
+        }
+        func click(at screenPoint: CGPoint) async throws {
+            let point = window.convertPoint(fromScreen: screenPoint)
             for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
                 guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
@@ -366,6 +466,32 @@ import SwiftUI
         func delta(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Int {
             max(abs(a.0 - b.0), abs(a.1 - b.1), abs(a.2 - b.2))
         }
+        func verticalStripeLength(in rect: CGRect) -> CGFloat {
+            let step = 1 / scale
+            func brightness(at x: CGFloat, _ y: CGFloat) -> Int {
+                let (red, green, blue) = rgb(x, y)
+                return (red + green + blue) / 3
+            }
+            var longest: CGFloat = 0
+            for x in stride(from: rect.minX, to: rect.maxX, by: step) {
+                var length: CGFloat = 0
+                for y in stride(from: rect.minY, to: rect.maxY, by: step) {
+                    let middle = brightness(at: x, y)
+                    let left = middle - brightness(at: x - 2.5, y)
+                    let right = middle - brightness(at: x + 2.5, y)
+                    // A boundary only differs on one side. Track thin strokes with the
+                    // same contrast to both neighbors, regardless of their light/dark tone.
+                    if (left >= 8 && right >= 8) || (left <= -8 && right <= -8) {
+                        length += step
+                        longest = max(longest, length)
+                    } else {
+                        length = 0
+                    }
+                }
+            }
+            return longest
+        }
+
         func thumbCenter(in track: CGRect) throws -> CGFloat {
             // A scanline below the labels crosses the flat face of the pill. The third
             // segment stays empty throughout this first-to-second segment transition.
