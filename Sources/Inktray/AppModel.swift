@@ -105,6 +105,7 @@ enum ScreenshotOCRDestination {
     var suspendShortcuts: ((Bool) -> Void)?
     var onSettingsChanged: (() -> Void)?
     var showWindow: (() -> Void)?
+    var showSettingsWindow: ((NSScreen?) -> Void)?
     var onScreenCaptureRestartRequested: (() -> Void)?
     var setScreenCapturePermissionGuideVisible: ((Bool) -> Void)?
     var onCaptureFailure: ((String, Bool) -> Void)?
@@ -691,7 +692,12 @@ enum ScreenshotOCRDestination {
     var effectiveTargetLanguage: String {
         EngineClient.resolvedTargetLanguage(for: sourceText, source: sourceLanguage, selectedTarget: targetLanguage)
     }
-    func openSettings(_ section: SettingsSection = .general) { settingsSection = section; page = .settings; showWindow?() }
+    func openSettings(_ section: SettingsSection = .general, on screen: NSScreen? = nil) {
+        settingsSection = section
+        page = .settings
+        if let showSettingsWindow { showSettingsWindow(screen) }
+        else { showWindow?() }
+    }
     func updateShortcut(_ action: ShortcutAction, binding: ShortcutBinding?) {
         let old = settings.shortcuts
         var proposed = old; proposed[action.rawValue] = binding

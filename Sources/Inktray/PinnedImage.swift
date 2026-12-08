@@ -56,7 +56,7 @@ import UniformTypeIdentifiers
 @MainActor final class PinnedImageStore {
     private(set) var items: [UUID: PinnedImageController] = [:]
     var onRecognize: ((CGImage, Bool) -> Void)?
-    var onOpenSettings: (() -> Void)?
+    var onOpenSettings: ((NSScreen?) -> Void)?
     var shouldConfirmClose: () -> Bool = { true }
     var disableCloseConfirmation: () -> Void = {}
     private(set) var appearance = PinAppearance()
@@ -72,7 +72,7 @@ import UniformTypeIdentifiers
         let item = PinnedImageController(image: image, frame: frame, appearance: appearance)
         item.onClose = { [weak self] id in self?.items[id] = nil }
         item.onRecognize = { [weak self] image, translate in self?.onRecognize?(image, translate) }
-        item.onOpenSettings = { [weak self] in self?.onOpenSettings?() }
+        item.onOpenSettings = { [weak self] screen in self?.onOpenSettings?(screen) }
         item.shouldConfirmClose = { [weak self] in self?.shouldConfirmClose() ?? true }
         item.disableCloseConfirmation = { [weak self] in self?.disableCloseConfirmation() }
         items[item.id] = item
@@ -94,7 +94,7 @@ import UniformTypeIdentifiers
     private(set) var isLocked = false
     var onClose: ((UUID) -> Void)?
     var onRecognize: ((CGImage, Bool) -> Void)?
-    var onOpenSettings: (() -> Void)?
+    var onOpenSettings: ((NSScreen?) -> Void)?
     var onEdit: ((CGImage) -> Bool)?
     var shouldConfirmClose: () -> Bool = { true }
     var disableCloseConfirmation: () -> Void = {}
@@ -313,7 +313,7 @@ import UniformTypeIdentifiers
         guard let raw = sender.representedObject as? String, let style = PinHighlightStyle(rawValue: raw) else { return }
         var value = appearance; value.highlightStyle = style; applyAppearance(value)
     }
-    @objc func openAppearanceSettings() { onOpenSettings?() }
+    @objc func openAppearanceSettings() { onOpenSettings?(panel.screen) }
     @objc func toggleShadow() { var value = appearance; value.shadowEnabled.toggle(); applyAppearance(value) }
     @objc func toggleTopmost() { panel.level = panel.level == .floating ? .normal : .floating }
     @objc func toggleLock() {

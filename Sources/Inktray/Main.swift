@@ -284,7 +284,7 @@ enum AppVersion {
         pins.updateAppearance(model.settings.pinAppearance)
         pins.shouldConfirmClose = { [weak model] in model?.settings.confirmBeforeClosingPins ?? true }
         pins.disableCloseConfirmation = { [weak model] in model?.disablePinCloseConfirmation() }
-        pins.onOpenSettings = { [weak self] in self?.model.openSettings(.pin) }
+        pins.onOpenSettings = { [weak self] screen in self?.model.openSettings(.pin, on: screen) }
         model.pinImage = { [weak self] image, frame in self?.pins.pin(image, at: frame) }
         pins.onRecognize = { [weak self] image, translate in
             guard let self else { return }
@@ -300,6 +300,7 @@ enum AppVersion {
         model.onTransientFeedback = { [weak self] message in self?.transientFeedback.show(message) }
         model.onNavigate = { [weak self] in self?.show() }
         model.showWindow = { [weak self] in self?.show() }
+        model.showSettingsWindow = { [weak self] screen in self?.showSettings(on: screen) }
         model.onScreenCaptureRestartRequested = { [weak self] in self?.restartForScreenCapturePermission() }
         screenCapturePermissionGuide.onRestart = { [weak self] in self?.restartForScreenCapturePermission() }
         model.setScreenCapturePermissionGuideVisible = { [weak self] visible in
@@ -469,9 +470,45 @@ enum AppVersion {
         quitApplication()
     }
     @objc func show() {
+        if model.page == .settings {
+            showSettings(on: nil)
+            return
+        }
         ApplicationBackgroundMode.restore()
-        let window = model.page == .settings ? preferencesWindow : model.page == .image ? editorWindow : translationWindow
+        let window = model.page == .image ? editorWindow : translationWindow
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+    }
+
+    private var pointerScreen: NSScreen? {
+        let point = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(point) }
+    }
+
+    private func settingsMenuScreen(_ sender: NSMenuItem) -> NSScreen? {
+        if sender.menu === statusItem.menu { return pointerScreen }
+        switch NSApp.currentEvent?.type {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp: return pointerScreen
+        default: return nil
+        }
+    }
+
+    private func showSettings(on requestedScreen: NSScreen?) {
+        let source = [NSApp.currentEvent?.window, NSApp.keyWindow, NSApp.mainWindow]
+            .compactMap { $0 }.first { $0.isVisible && ($0 === preferencesWindow || $0 === translationWindow || $0 === editorWindow) }
+        let screen = requestedScreen ?? source?.screen ?? pointerScreen ?? NSScreen.main
+        if let screen, preferencesWindow.screen?.frame != screen.frame {
+            let visible = screen.visibleFrame
+            let minimum = preferencesWindow.minSize
+            let current = preferencesWindow.frame.size
+            let width = min(current.width, max(minimum.width, visible.width))
+            let height = min(current.height, max(minimum.height, visible.height))
+            let frame = CGRect(x: visible.midX - width / 2, y: min(visible.midY - height / 2, visible.maxY - height),
+                               width: width, height: height)
+            preferencesWindow.setFrame(frame, display: false)
+        }
+        ApplicationBackgroundMode.restore()
+        preferencesWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
     @objc func capture() { model.captureRegion() }
     @objc func captureOCR() { model.captureRegion(intent:.ocr) }
@@ -492,16 +529,18 @@ enum AppVersion {
         else if let panel = NSApp.keyWindow as? PinnedImagePanel { panel.pin?.saveImage() }
         else { model.saveImage() }
     }
-    @objc func settings() { model.openSettings(model.mediaActive ? model.settingsSection : .general) }
-    @objc private func checkForUpdates() {
-        model.openSettings(.about)
+    @objc func settings(_ sender: NSMenuItem) {
+        model.openSettings(model.mediaActive ? model.settingsSection : .general, on: settingsMenuScreen(sender))
+    }
+    @objc private func checkForUpdates(_ sender: NSMenuItem) {
+        model.openSettings(.about, on: settingsMenuScreen(sender))
         model.updates.showFromMenu()
     }
     @objc func undoImage() { model.document?.undo() }
     @objc func redoImage() { model.document?.redo() }
     private func makeMenus() {
         let main = NSMenu(), appMenu = NSMenu(), appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
-        appMenu.addItem(item("关于 InkTray",action:#selector(about),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出 InkTray",action:#selector(quitApplication),key:"q"))
+        appMenu.addItem(item("关于 InkTray",action:#selector(about(_:)),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings(_:)),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出 InkTray",action:#selector(quitApplication),key:"q"))
         let file = NSMenu(title:"文件"), fileItem = NSMenuItem(title:"文件",action:nil,keyEquivalent:""); fileItem.submenu = file; main.addItem(fileItem)
         file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片…",action:#selector(openImage),key:"o")); file.addItem(item("保存图片…",action:#selector(saveImage),key:"s"))
         file.insertItem(item("长截图…", action:#selector(scrollCapture), key:""), at:3)
@@ -531,8 +570,8 @@ enum AppVersion {
         tray.addItem(item(ShortcutAction.screenColor.title,action:#selector(pickScreenColor),key:""))
         tray.addItem(item("文字翻译",action:#selector(translate),key:""))
         tray.addItem(item("打开图片",action:#selector(openImage),key:""))
-        tray.addItem(item("设置",action:#selector(settings),key:""))
-        tray.addItem(item("检查更新",action:#selector(checkForUpdates),key:""))
+        tray.addItem(item("设置",action:#selector(settings(_:)),key:""))
+        tray.addItem(item("检查更新",action:#selector(checkForUpdates(_:)),key:""))
         tray.addItem(.separator())
         tray.addItem(item("退出",action:#selector(quitApplication),key:""))
         tray.delegate = self; statusItem.menu = tray
@@ -541,7 +580,7 @@ enum AppVersion {
         let recording = model.recordingController
         let state = recording?.session.state
         for entry in menu.items {
-            if entry.action == #selector(checkForUpdates) {
+            if entry.action == #selector(checkForUpdates(_:)) {
                 entry.title = model.updates.monitor.menuVersion.map { "发现新版本 " + $0 + "…" } ?? "检查更新"
             } else if entry.action == #selector(pauseRecording) {
                 entry.title = state == .paused ? "继续录制" : "暂停录制"
@@ -564,6 +603,8 @@ enum AppVersion {
         }
         return true
     }
-    @objc private func about() { model.openSettings(.about) }
+    @objc private func about(_ sender: NSMenuItem) {
+        model.openSettings(.about, on: settingsMenuScreen(sender))
+    }
     private func item(_ title: String, action: Selector, key: String) -> NSMenuItem { let item = NSMenuItem(title:title,action:action,keyEquivalent:key); item.target = self; return item }
 }

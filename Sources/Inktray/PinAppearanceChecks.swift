@@ -46,9 +46,14 @@ import AppKit
         try require(first.appearance.shadowEnabled && !first.appearance.borderEnabled && !second.appearance.shadowEnabled && second.appearance.borderEnabled,
                     "Per-pin menu changes affected another pin")
         var settingsOpened = 0
-        pins.onOpenSettings = { settingsOpened += 1 }
+        var settingsScreen: NSScreen?
+        pins.onOpenSettings = { screen in
+            settingsOpened += 1
+            settingsScreen = screen
+        }
         first.openAppearanceSettings()
         try require(settingsOpened == 1, "Pin appearance menu did not open its settings entry")
+        try require(settingsScreen?.frame == first.panel.screen?.frame, "Pin appearance settings did not receive the pin's screen")
         try require(first.makeMenu().items.contains(where: { $0.title == "贴图外观" && $0.submenu != nil }), "Pin style submenu is missing")
         var invalid = settings.pinAppearance
         invalid.borderWidth = -.infinity; invalid.highlightWidth = 999
