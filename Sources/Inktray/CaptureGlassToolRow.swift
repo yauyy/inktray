@@ -177,7 +177,7 @@ private struct GlassToolDisplay: View {
     private let bleed: CGFloat = 16
 
     var body: some View {
-        GlassMotionReader(request: request, stepExtent: cellWidth + 2) { x, lift in
+        GlassMotionReader(request: request, stepExtent: cellWidth + 2) { x, lift, _ in
             Canvas { context, size in
                 var row = context
                 row.translateBy(x: bleed, y: 0)

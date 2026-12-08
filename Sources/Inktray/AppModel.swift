@@ -535,11 +535,19 @@ enum ScreenshotOCRDestination {
             let recognized = try await client.recognize(image, config: ocrConfig, credential: ocrKey,
                                                         localOnly: localOnly, languageHint: source)
             try Task.checkCancellation()
-            original = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !original.isEmpty, let lines = try? await visionLines() {
-                blocks = SystemOCR.locateModelText(original, using: lines) ?? []
+            let modelText = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lines = (try? await visionLines()) ?? []
+            if let located = SystemOCR.locateModelText(modelText, using: lines) {
+                blocks = located
+                original = modelText
+            } else if !lines.isEmpty {
+                // The model returns plain text. If it disagrees with the image's line geometry,
+                // use the positioned recognition result so translations still align to the screenshot.
+                blocks = SystemOCR.mergeParagraphBlocks(lines)
+                original = blocks.map(\.text).joined(separator: "\n")
             } else {
                 blocks = []
+                original = modelText
             }
         }
         try Task.checkCancellation()
@@ -558,7 +566,7 @@ enum ScreenshotOCRDestination {
                                                     config: translationConfig, credential: translationKey,
                                                     localOnly: localOnly, domain: domain)
         try Task.checkCancellation()
-        return withLanguages(.fallback(sourceText: original, translatedText: translated))
+        return withLanguages(.unpositioned(sourceText: original, translatedText: translated))
     }
 
     func translate() {

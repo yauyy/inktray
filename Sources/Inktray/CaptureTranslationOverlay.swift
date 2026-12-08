@@ -57,7 +57,7 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
         )
     }
 
-    static func fallback(sourceText: String, translatedText: String) -> CaptureTranslationOverlay {
+    static func unpositioned(sourceText: String, translatedText: String) -> CaptureTranslationOverlay {
         CaptureTranslationOverlay(blocks: [], sourceText: sourceText, translatedText: translatedText)
     }
 
@@ -67,7 +67,7 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
 
     /// Preview and exported pixels use the same point-space line breaks.
     func draw(in rect: CGRect, scale: CGFloat = 1, layout prepared: CaptureTranslationLayout? = nil) {
-        guard !isEmpty, scale > 0, !rect.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
+        guard !blocks.isEmpty, scale > 0, !rect.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
         defer { context.restoreGState() }
         context.clip(to: rect)
@@ -75,17 +75,11 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
         let size = prepared?.size ?? CGSize(width: rect.width / scale, height: rect.height / scale)
         guard size.width > 0, size.height > 0 else { return }
         context.scaleBy(x: rect.width / size.width, y: rect.height / size.height)
-        if blocks.isEmpty {
-            drawFallbackCard(in: CGRect(origin: .zero, size: size), scale: 1)
-        } else if let prepared {
-            prepared.draw(in: context)
-        } else {
-            layout(for: size).draw(in: context)
-        }
+        (prepared ?? layout(for: size)).draw(in: context)
     }
 
     func composited(onto image: CGImage, pointScale: CGFloat = 1, layout: CaptureTranslationLayout? = nil) -> CGImage? {
-        guard !isEmpty else { return image }
+        guard !blocks.isEmpty else { return image }
         let width = image.width, height = image.height
         guard let context = CGContext(data: nil, width: width, height: height,
             bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -101,54 +95,6 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
         return context.makeImage()
     }
 
-    private func drawFallbackCard(in bounds: CGRect, scale: CGFloat) {
-        let text = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        let margin = min(10 * scale, min(bounds.width, bounds.height) * 0.08)
-        let card = bounds.insetBy(dx: margin, dy: margin)
-        guard card.width >= 20 * scale, card.height >= 20 * scale else { return }
-
-        let radius = min(10 * scale, min(card.width, card.height) / 5)
-        let path = NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius)
-        NSColor(white: 0.08, alpha: 0.88).setFill()
-        path.fill()
-        NSColor.white.withAlphaComponent(0.16).setStroke()
-        path.lineWidth = max(0.75, 1 * scale)
-        path.stroke()
-
-        let padding = min(14 * scale, min(card.width, card.height) * 0.14)
-        let textArea = card.insetBy(dx: padding, dy: padding)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
-        paragraph.lineSpacing = 3 * scale
-
-        let minFont = 11 * scale
-        var fontSize = min(18 * scale, max(minFont, card.height * 0.12))
-        var measured = measure(text, fontSize: fontSize, width: textArea.width, paragraph: paragraph)
-        while fontSize > minFont && measured.height > textArea.height {
-            fontSize = max(minFont, fontSize * 0.9)
-            measured = measure(text, fontSize: fontSize, width: textArea.width, paragraph: paragraph)
-        }
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
-            .foregroundColor: NSColor(white: 0.97, alpha: 1),
-            .paragraphStyle: paragraph
-        ]
-        (text as NSString).draw(with: textArea, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
-    }
-
-    private func measure(_ text: String, fontSize: CGFloat, width: CGFloat, paragraph: NSParagraphStyle) -> CGSize {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
-            .paragraphStyle: paragraph
-        ]
-        return (text as NSString).boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin],
-            attributes: attrs
-        ).size
-    }
 }
 
 private struct BackgroundSampler {

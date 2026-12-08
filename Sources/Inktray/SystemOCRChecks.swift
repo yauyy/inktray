@@ -52,6 +52,21 @@ import AppKit
         let merged = SystemOCR.mergeParagraphBlocks(lines)
         try require(merged.count == 2 && merged[0].text == "First line second line" && merged[1].text == "Separate block",
                     "Paragraph block merging grouped unrelated lines or missed adjacent lines")
+        func listRow(_ text: String, x: CGFloat, y: CGFloat) -> RecognizedTextBlock {
+            RecognizedTextBlock(normalizedRect: CGRect(x: x, y: y, width: 0.28, height: 0.04), text: text)
+        }
+        let wrappedItem = listRow("5. Preserve every", x: 0.08, y: 0.10)
+        let itemContinuation = listRow("line in the list.", x: 0.10, y: 0.15)
+        let nextItem = listRow("６．保存结果", x: 0.08, y: 0.20)
+        let firstBullet = listRow("• First note", x: 0.60, y: 0.10)
+        let secondBullet = listRow("- Second note", x: 0.60, y: 0.15)
+        let list = SystemOCR.mergeParagraphBlocks([wrappedItem, firstBullet, itemContinuation, secondBullet, nextItem])
+        try require(list.count == 4 &&
+                    list.contains(where: { $0.text == "5. Preserve every line in the list." &&
+                        $0.sourceLineRects == [wrappedItem.normalizedRect, itemContinuation.normalizedRect] }) &&
+                    [nextItem, firstBullet, secondBullet].allSatisfy { entry in
+                        list.contains(where: { $0.text == entry.text && $0.sourceLineRects == [entry.normalizedRect] })
+                    }, "List merging combined separate items or detached a wrapped line from its original item")
         let local = SystemOCR.locateModelText("First  line\nsecond line\n\nSeparate block", using: lines)
         try require(local?.first?.text == "First  line\nsecond line" &&
                     local?.first?.sourceLineRects == Array(lines.prefix(2)).map(\.normalizedRect),

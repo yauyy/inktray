@@ -27,7 +27,7 @@ import AppKit
     static func run(directory: URL) throws -> [[String: Any]] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard let screen = NSScreen.main else { throw failure("找不到原生截图画布使用的显示器") }
-        let rows = [Row("Display settings", "选择要显示的内容，然后检查截图中的文字是否清晰。", x: 44, y: 82),
+        let rows = [Row("Display settings", "选择显示内容，并检查截图中的文字是否清晰。", x: 44, y: 82),
                     Row("Save an image", "保存图像", x: 44, y: 151),
                     Row("Keyboard shortcuts", "键盘快捷键", x: 376, y: 82),
                     Row("Magnifier", "放大镜", x: 376, y: 151)]
@@ -71,11 +71,17 @@ import AppKit
                 }
                 let edgeA = try edgeVariant("未"), edgeB = try edgeVariant("末")
                 try check(edgeA.bytes != edgeB.bytes, "\(tag) 两种句尾产生相同图像，底部译文可能被截断")
-                measurements["shortenedParagraphShiftPoints"] = try shortenedParagraph(dark: dark, scale: scale)
+                measurements["shortenedParagraphAnchorOffsetPoints"] = try shortenedParagraph(dark: dark, scale: scale)
                 measurements["multilinePitchPoints"] = try [26, 34].map { try multilinePitch($0, dark: dark, scale: scale) }
                 measurements["case"] = tag
                 measurements["originalTogglePixelExact"] = true
                 measurements["bottomSuffixVisible"] = true
+                view.applyTranslationOverlay(.unpositioned(sourceText: "Screenshot", translatedText: "截图"))
+                guard let unpositioned = view.croppedImage() else { throw failure("无坐标译文不能导出原图") }
+                try check(!view.toggleTranslationOverlayVisibility() && view.presentation.hasTranslationOverlay &&
+                          view.presentation.translationActionTitle == "在翻译窗口查看译文", "无坐标的结果应可查看且不应显示在原图上")
+                try check(try Pixels(unpositioned, scale: scale).bytes == originalPixels.bytes, "无坐标译文修改了导出原图")
+                measurements["unpositionedExportPixelExact"] = true
                 result.append(measurements)
             }
         }
@@ -98,15 +104,9 @@ import AppKit
         let left = pixels.inkBands(in: CGRect(x: 36, y: 72, width: 225, height: 185), dark: dark)
         let side = pixels.inkBands(in: CGRect(x: 368, y: 72, width: 225, height: 185), dark: dark)
         try check(left.count == 2 && side.count == 2, "三行原文缩为一行后应只看到两段和两项右栏文字")
-        let sourcePixels = try Pixels(source, scale: scale)
-        let sourceInk = sourcePixels.inkBands(in: CGRect(x: 36, y: 72, width: 225, height: 185), dark: dark, sourceBlue: true)
-        try check(sourceInk.count == 4, "未能测出原图的三行与下一段")
-        let originalGap = sourceInk[3].minY - sourceInk[2].maxY
-        let gap = left[1].minY - left[0].maxY
-        // The right label shares the next paragraph's original top; both translated labels have the same leading.
         let shift = side[1].minY - left[1].minY
-        try check(abs(gap - originalGap) <= 4 && abs(shift - 56) <= 2,
-                  "短译文段后留白或上移量不符：原间距 \(originalGap)，实际 \(gap)，上移 \(shift)")
+        try check(abs(shift) <= 2 && abs(left[1].minY - next.rect.minY) <= 3,
+                  "前段缩短后移动了下一段，实际位置偏移 \(shift) pt")
         try check(zip(side, right).allSatisfy { abs($0.minY - $1.rect.minY) <= 3 },
                   "独立右栏因左栏缩短而移动：\(side)")
         return shift
@@ -118,11 +118,11 @@ import AppKit
         let lines = [first.block.normalizedRect, second.block.normalizedRect]
         let block = RecognizedTextBlock(normalizedRect: lines[0].union(lines[1]), text: first.text + "\n" + second.text,
                                         lineRects: lines)
-        let overlay = CaptureTranslationOverlay.make(image: original, blocks: [block], translatedBlocks: ["画面设置\n画面设置\n画面设置"])
+        let overlay = CaptureTranslationOverlay.make(image: original, blocks: [block], translatedBlocks: ["画面设置\n画面设置"])
         guard let image = overlay.composited(onto: original, pointScale: scale) else { throw failure("多行段落导出失败") }
         let bands = try Pixels(image, scale: scale).inkBands(in: CGRect(x: 36, y: 70, width: 220, height: 145), dark: dark)
         let expected = second.rect.minY - first.rect.minY
-        try check(bands.count == 3 && zip(bands, bands.dropFirst()).allSatisfy { abs(($1.minY - $0.minY) - expected) <= 1 },
+        try check(bands.count == 2 && abs((bands[1].minY - bands[0].minY) - expected) <= 1,
                   "段落译文没有保留原行距 \(expected)pt：\(bands)")
         return expected
     }
@@ -132,17 +132,17 @@ import AppKit
         let right = pixels.inkBands(in: CGRect(x: 368, y: 66, width: 215, height: 247), dark: dark)
         try check(left.count >= 3 && right.count == 2, "左列应自然换行，右列应保留两行。左 \(left)，右 \(right)")
         let wrapped = left.dropLast(), next = left[left.count - 1]
-        try check(wrapped.map(\.height).max()! >= rows[0].rect.height * 0.65 &&
-                  next.minY >= rows[1].rect.maxY, "空间充足时仍缩小字体或未为新行腾出位置：\(left)")
+        try check(abs(next.minY - rows[1].rect.minY) <= 3, "前段换行后移动了原文下一段：\(next)")
+        let sourceGap = rows[1].rect.minY - rows[0].rect.maxY
+        try check(wrapped.map(\.height).max()! >= rows[0].rect.height * 0.45, "可用留白充足时译文字号过小：\(wrapped)")
         for band in wrapped {
             try check(band.minX >= rows[0].rect.minX - 1 && band.maxX <= rows[0].rect.maxX + 1,
                       "长译文越过原文宽度：\(band)")
+            try check(band.minY >= rows[0].rect.minY - 1 && band.maxY <= rows[0].rect.maxY + sourceGap / 2 + 1,
+                      "长译文超出原段和可用留白：\(band)")
         }
-        let sourceGap = rows[1].rect.minY - rows[0].rect.maxY
         let visibleGap = next.minY - wrapped.last!.maxY
-        // The OCR box includes font leading; compare actual glyphs to it with an allowance for that leading.
-        try check(visibleGap >= sourceGap - 2 && visibleGap <= sourceGap + 12,
-                  "长译文与下一段的实际留白 \(visibleGap)pt，原框留白 \(sourceGap)pt")
+        try check(visibleGap >= sourceGap / 2 - 2, "长译文占用过多段间留白：\(visibleGap)pt，原框留白 \(sourceGap)pt")
         for (index, band) in right.enumerated() {
             let anchor = rows[index + 2].rect
             try check(abs(band.minX - anchor.minX) <= 3 && band.minY >= anchor.minY - 1 && band.minY <= anchor.minY + 9,
@@ -218,19 +218,19 @@ import AppKit
             return found
         }
 
-        func inkBands(in area: CGRect, dark: Bool, sourceBlue: Bool = false) -> [CGRect] {
+        func inkBands(in area: CGRect, dark: Bool) -> [CGRect] {
             var bands: [CGRect] = []
             for y in Int(area.minY * scale)..<Int(area.maxY * scale) {
                 var line = CGRect.null
                 for x in Int(area.minX * scale)..<Int(area.maxX * scale) {
                     let i = (y * width + x) * 4, r = Int(bytes[i]), b = Int(bytes[i + 2])
-                    let ink = sourceBlue ? b - r > 40 : abs(r - b) < 30 && (dark ? r > 145 : r < 105)
+                    let ink = abs(r - b) < 30 && (dark ? r > 145 : r < 105)
                     if ink {
                         line = line.union(CGRect(x: x, y: y, width: 1, height: 1))
                     }
                 }
                 guard !line.isNull else { continue }
-                if let previous = bands.last, line.minY - previous.maxY < 2 * scale {
+                if let previous = bands.last, line.minY - previous.maxY < scale {
                     bands[bands.count - 1] = previous.union(line)
                 } else { bands.append(line) }
             }

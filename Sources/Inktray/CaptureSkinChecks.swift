@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreMedia
 import ScreenCaptureKit
 import SwiftUI
 
@@ -351,17 +352,21 @@ import SwiftUI
                     }
                     let y = CaptureChromeLayout.radiusButtonCenterY(side: side.frame, radiusIndex: index,
                         itemCount: side.rootView.configuration.visibleSideItems.count)
-                    let sample = CGRect(x: side.frame.minX, y: y - side.frame.width / 2,
-                                        width: side.frame.width, height: side.frame.width)
+                    let plate = CaptureChromeLayout.visibleSideToolbar(side.frame, skin: .glass)
+                    let sample = CGRect(x: plate.minX, y: y - plate.width / 2,
+                                        width: plate.width, height: plate.width)
                     let selected = try cropped(visible, to: sample, in: b)
                     try await press("截图圆角", in: side)
                     side.clearHover()
                     try require(!view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有取消选中。")
-                    try await settle()
+                    // Accessibility activation also animates. Take the resting
+                    // reference after the deselection lens has finished fading.
+                    try await Task.sleep(for: .milliseconds(650))
                     let inactive = try await pixels(of: window, screenCapture: actualWindow)
                     let unselected = try cropped(inactive, to: sample, in: b)
                     try png(cropped(visible, to: side.frame, in: b)).write(to: directory.appendingPathComponent(appearance + "-side-selected.png"))
-                    cases[appearance + "-side-selection"] = try measureSideSelection(selected, unselected, sample: sample)
+                    let resting = try measureSideSelection(selected, unselected, sample: sample)
+                    cases[appearance + "-side-selection"] = resting
                     let center = CGPoint(x: sample.midX, y: sample.midY)
                     let up = try event(.leftMouseUp, at: center, in: view)
                     NSApp.postEvent(try event(.leftMouseDown, at: center, in: view), atStart: false)
@@ -370,8 +375,30 @@ import SwiftUI
                     NSApp.postEvent(up, atStart: false)
                     try await settle()
                     try png(cropped(held, to: side.frame, in: b)).write(to: directory.appendingPathComponent(appearance + "-side-pressed.png"))
-                    cases[appearance + "-side-press"] = try measureSideSelection(cropped(held, to: sample, in: b), unselected, sample: sample)
+                    let iconAtRest = sideAccentWidth(selected, sampleWidth: sample.width)
+                    let iconWhileHeld = sideAccentWidth(try cropped(held, to: sample, in: b), sampleWidth: sample.width)
+                    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        try require(iconWhileHeld >= iconAtRest + 2, "长按时侧栏玻璃没有放大图标。")
+                    }
+                    cases[appearance + "-side-press"] = ["restingIconWidthPt": iconAtRest, "raisedIconWidthPt": iconWhileHeld]
                     try require(view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有重新选中。")
+                    if actualWindow {
+                        try await press("截图圆角", in: side)
+                        side.clearHover()
+                        try require(!view.presentation.isRadiusPopoverPresented, "快速点击前圆角面板未关闭。")
+                        cases[appearance + "-side-click"] = try await verifySideClickMotion(
+                            in: view, window: window, sample: sample, restingWidth: resting["widthPt"] ?? CaptureChromeLayout.sideButtonSize,
+                            evidence: directory.appendingPathComponent(appearance + "-side-click.gif")
+                        )
+                        coordinator.onTranslateInPlace = { image in
+                            .make(image: image, blocks: [
+                                RecognizedTextBlock(normalizedRect: CGRect(x: 0.10, y: 0.14, width: 0.45, height: 0.12),
+                                                    text: "Screen capture")
+                            ], translatedBlocks: ["屏幕截图"])
+                        }
+                        cases[appearance + "-side-transfer"] = try await verifySideTransfer(in: view, window: window, side: side,
+                            evidence: directory.appendingPathComponent(appearance + "-side-transfer.gif"))
+                    }
                 }
                 bars.forEach { $0.isHidden = true }
                 window.displayIfNeeded()
@@ -403,6 +430,171 @@ import SwiftUI
             .write(to: directory.appendingPathComponent("glass-pair-pixels.json"))
         try require(failures.isEmpty, failures.joined(separator: " "))
         return report
+    }
+
+    /// Record the window continuously so a fresh screenshot request cannot miss a short click.
+    private static func recordSideTap(at point: CGPoint, in view: SelectionView, window: NSWindow,
+                                      crop: CGRect) async throws -> (movie: GlassEvidenceFrames, down: TimeInterval, up: TimeInterval) {
+        let movie = GlassEvidenceFrames()
+        let film = try await movie.record(window: window, bounds: view.bounds, crop: crop)
+        let clock = CMClockGetHostTimeClock()
+        let down: TimeInterval
+        let up: TimeInterval
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            let press = try event(.leftMouseDown, at: point, in: view)
+            down = CMClockGetTime(clock).seconds
+            NSApp.postEvent(press, atStart: false)
+            try await Task.sleep(for: .milliseconds(16))
+            let release = try event(.leftMouseUp, at: point, in: view)
+            up = CMClockGetTime(clock).seconds
+            NSApp.postEvent(release, atStart: false)
+            try await Task.sleep(for: .milliseconds(720))
+        } catch {
+            try? await film.stopCapture()
+            throw error
+        }
+        try await film.stopCapture()
+        return (movie, down, up)
+    }
+
+    private static func verifySideClickMotion(in view: SelectionView, window: NSWindow, sample: CGRect,
+                                              restingWidth: Double, evidence: URL) async throws -> [String: Any] {
+        try await Task.sleep(for: .milliseconds(650))
+        let beforeClick = try await pixels(of: window, screenCapture: true)
+        let baseline = try cropped(beforeClick, to: sample, in: view.bounds)
+        let center = CGPoint(x: sample.midX, y: sample.midY)
+        let (movie, down, up) = try await recordSideTap(at: center, in: view, window: window, crop: sample)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduced { try movie.save(to: evidence, minimumFrames: 1) }
+        try require(view.presentation.isRadiusPopoverPresented, "快速点击没有开启圆角面板。")
+        let frames = movie.snapshots()
+        // The stream may omit the final static frame. Measure both endpoints using the same still capture.
+        window.displayIfNeeded()
+        let afterClick = try await pixels(of: window, screenCapture: true)
+        let final = try cropped(afterClick, to: sample, in: view.bounds)
+        try png(final).write(to: evidence.deletingPathExtension().appendingPathExtension("png"))
+        let settled = try measureSideSelection(final, baseline, sample: sample)
+        let settledWidth = settled["widthPt"] ?? 0
+        try require(abs(settledWidth - restingWidth) <= 1.5,
+                    "侧边栏点击后未恢复静止圆形尺寸。点击前 \(restingWidth) pt，松手后已静止 \(settledWidth) pt。")
+        var result: [String: Any] = ["frames": frames.count, "inputDurationMs": (up - down) * 1000,
+                                     "restingWidthPt": restingWidth, "settledWidthPt": settledWidth, "reduceMotion": reduced]
+        if !reduced {
+            // The plate expands too. Its edge invalidates any comparison of the
+            // whole crop during a press, while the blue ink isolates refraction.
+            let restingIcon = sideAccentWidth(final, sampleWidth: sample.width)
+            let measured = frames.filter { $0.0 > up + 0.035 && $0.0 < up + 0.28 }.map { _, image in
+                sideAccentWidth(image, sampleWidth: sample.width)
+            }
+            let peak = measured.max() ?? 0
+            try require(peak >= restingIcon + 2, "快速点击松开后未出现可见的折射放大。静止图标 \(restingIcon) pt，抬起最大宽度 \(peak) pt。")
+            result["restingIconWidthPt"] = restingIcon
+            result["raisedIconWidthPt"] = peak
+        }
+        return result
+    }
+
+    private static func sideAccentWidth(_ image: CGImage, sampleWidth: CGFloat) -> CGFloat {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let columns = (0..<bitmap.pixelsWide).filter { x in
+            (0..<bitmap.pixelsHigh).contains { y in
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return c.blueComponent - c.redComponent >= 0.48 && c.greenComponent - c.redComponent >= 0.16
+            }
+        }
+        guard let first = columns.first, let last = columns.last else { return 0 }
+        return CGFloat(last - first + 1) * sampleWidth / CGFloat(bitmap.pixelsWide)
+    }
+
+    private static func verifySideTransfer(in view: SelectionView, window: NSWindow, side: CaptureSideToolbarHost,
+                                           evidence: URL) async throws -> [String: Any] {
+        let items = side.rootView.configuration.visibleSideItems
+        guard let ocrIndex = items.firstIndex(of: .ocr), let translationIndex = items.firstIndex(of: .translate) else {
+            throw failure("侧栏切换检查缺少文字识别或翻译按钮。")
+        }
+        let crop = side.frame.insetBy(dx: -4, dy: -5).intersection(view.bounds)
+        let ocrY = CaptureChromeLayout.radiusButtonCenterY(side: side.frame, radiusIndex: ocrIndex, itemCount: items.count)
+        let translationY = CaptureChromeLayout.radiusButtonCenterY(side: side.frame, radiusIndex: translationIndex, itemCount: items.count)
+        let target = CGPoint(x: side.frame.midX, y: translationY)
+        let (movie, down, up) = try await recordSideTap(at: target, in: view, window: window, crop: crop)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduced { try movie.save(to: evidence) }
+        try require(view.presentation.isTranslationOverlayVisible && !view.presentation.isRadiusPopoverPresented,
+                    "从圆角切换到翻译后没有显示译文并收起圆角面板。")
+
+        let frames = movie.snapshots()
+        let settled = try cropped(try await pixels(of: window, screenCapture: true), to: crop, in: view.bounds)
+        guard let before = frames.last(where: { $0.0 < down })?.1 else {
+            throw failure("没有取得侧栏切换前的实拍画面。")
+        }
+        func blueInk(_ image: CGImage, at y: CGFloat) -> Int {
+            let rgb = NSBitmapImageRep(cgImage: image)
+            let sx = CGFloat(rgb.pixelsWide) / crop.width, sy = CGFloat(rgb.pixelsHigh) / crop.height
+            let rowSpan = (Int((y - 9 - crop.minY) * sy)..<Int((y + 9 - crop.minY) * sy)).clamped(to: 0..<rgb.pixelsHigh)
+            let columnSpan = Int((crop.width / 2 - 11) * sx)..<Int((crop.width / 2 + 11) * sx)
+            var bluePixels = 0
+            for row in rowSpan {
+                for col in columnSpan {
+                    if let pixel = rgb.colorAt(x: col, y: row)?.usingColorSpace(.sRGB),
+                       pixel.blueComponent - pixel.redComponent >= 0.33,
+                       pixel.greenComponent - pixel.redComponent >= 0.11 {
+                        bluePixels += 1
+                    }
+                }
+            }
+            return bluePixels
+        }
+        func railEdges(_ image: CGImage) throws -> (top: CGFloat, bottom: CGFloat) {
+            let rgb = NSBitmapImageRep(cgImage: image)
+            let sy = CGFloat(rgb.pixelsHigh) / crop.height
+            guard let reference = rgb.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB) else {
+                throw failure("无法读取侧栏底板外的浅色背景。")
+            }
+            func edge(in rows: [Int]) throws -> CGFloat {
+                let center = rgb.pixelsWide / 2
+                for row in rows {
+                    if let pixel = rgb.colorAt(x: center, y: row)?.usingColorSpace(.sRGB),
+                       max(abs(pixel.redComponent - reference.redComponent),
+                           abs(pixel.greenComponent - reference.greenComponent),
+                           abs(pixel.blueComponent - reference.blueComponent)) > 0.06 {
+                        return (CGFloat(row) + 0.5) / sy
+                    }
+                }
+                throw failure("没有找到侧栏底板端点。")
+            }
+            let cap = Int(24 * sy)
+            return try (edge(in: Array(0..<cap)), edge(in: Array((rgb.pixelsHigh - cap..<rgb.pixelsHigh).reversed())))
+        }
+        let startEdges = try railEdges(before)
+        let finalEdges = try railEdges(settled)
+        let railTolerance: CGFloat = 1.3
+        try require(abs(startEdges.top - finalEdges.top) <= railTolerance &&
+                    abs(startEdges.bottom - finalEdges.bottom) <= railTolerance,
+                    "侧边栏底板切换完成后没有恢复静止尺寸。")
+        var result: [String: Any] = ["frames": frames.count, "reduceMotion": reduced,
+                                     "restingRailLengthPt": startEdges.bottom - startEdges.top,
+                                     "settledRailLengthPt": finalEdges.bottom - finalEdges.top]
+        if !reduced {
+            let middleAtRest = max(blueInk(before, at: ocrY), blueInk(settled, at: ocrY))
+            let travel = frames.filter { $0.0 > up && $0.0 < up + 0.24 }
+            let middleFrames = travel.filter { blueInk($0.1, at: ocrY) >= middleAtRest + 6 }.count
+            try require(middleFrames >= 2, "翻译切换时未看到玻璃经过中间的文字识别图标。")
+            let expanding = try travel.map { try railEdges($0.1) }
+            let topGrowth = expanding.map { startEdges.top - $0.top }.max() ?? 0
+            let bottomGrowth = expanding.map { $0.bottom - startEdges.bottom }.max() ?? 0
+            try require(min(topGrowth, bottomGrowth) >= 1.4,
+                        "侧栏底板切换期间未向两端展开，上端 \(topGrowth) pt，下端 \(bottomGrowth) pt。")
+            result["inFlightOCRFrames"] = middleFrames
+            result["railTopExpansionPt"] = topGrowth
+            result["railBottomExpansionPt"] = bottomGrowth
+        }
+
+        try await press("截图圆角", in: side)
+        try require(view.presentation.isRadiusPopoverPresented && view.presentation.isTranslationOverlayVisible,
+                    "从译文打开圆角时，两个独立选中状态没有同时保留。")
+        view.clearTranslationOverlay()
+        return result
     }
 
     /// Measure the visible lens on the same icon with and without selection. The

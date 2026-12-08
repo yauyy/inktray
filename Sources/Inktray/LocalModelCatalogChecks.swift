@@ -619,18 +619,20 @@ import AppKit
         model.sourceLanguage = "en"
         model.targetLanguage = "zh-Hans"
         let image = try filePathFixture(lines: ["Read the second page."])
-        for (modelText, matches) in [("Read  the second page.", true), ("Read the fifth page.", false)] {
+        for (modelText, positionedText) in [("Read  the second page.", "Read  the second page."),
+                                             ("Read the fifth page.", "Read the second page.")] {
             let index = CatalogFixtureProtocol.count
             let capture = Task { try await model.translateImageInPlace(image) }
             defer { capture.cancel() }
             try await wait { CatalogFixtureProtocol.count > index }
             respondWithText(modelText, at: index)
             try await wait { CatalogFixtureProtocol.count > index + 1 }
-            try require(try chatMessage(at: index + 1, role: "user") == modelText, "位置核对改变了 OCR 模型提供的原文")
+            try require(try chatMessage(at: index + 1, role: "user") == positionedText, "截图翻译没有使用能够定位的原文")
             respondWithText("阅读指定页面。", at: index + 1)
             let overlay = try await capture.value
-            try require(overlay.sourceText == modelText && overlay.translatedText == "阅读指定页面。" &&
-                        overlay.blocks.count == (matches ? 1 : 0), "本地 OCR 的译文丢失或使用了错误的文字位置")
+            try require(overlay.sourceText == positionedText && overlay.translatedText == "阅读指定页面。" &&
+                        overlay.blocks.count == 1 && overlay.blocks[0].sourceText == positionedText &&
+                        !overlay.blocks[0].normalizedRect.isEmpty, "本地 OCR 失配后未能保留 Vision 识别出的行位置")
         }
         for count in [2, 7] {
             let inputs = (1...count).map { "Open page \($0)." }

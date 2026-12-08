@@ -15,6 +15,8 @@ struct RecognizedTextBlock: Equatable, Sendable {
 /// from before annotations/redactions were composited.
 enum SystemOCR {
     static let preparationPadding = 16
+    private static let listEntryMarker = try! NSRegularExpression(pattern:
+        #"^\s*(?:[-+*]\s+|[•◦▪▫‣●○·①-⑳]\s*|(?:\p{Nd}{1,4}|[A-Za-z])(?:[.．](?=\s|\p{Han}|$)|[)）、])|[（(](?:\p{Nd}{1,4}|[一二三四五六七八九十]+)[)）]|[一二三四五六七八九十]+、)"#)
     private static let filePath = try! NSRegularExpression(pattern:
         #"(?:^|(?<=[\s`"'(（]))(?:[A-Za-z]:)?[\p{L}\p{M}\p{N}_~./\\-]+\.[A-Za-z]{2,12}(?=$|[\s`"'.,;:!?）)])"#)
 
@@ -146,6 +148,13 @@ enum SystemOCR {
         var groups: [Group] = []
         for line in sorted {
             let r = line.normalizedRect
+            let textRange = NSRange(line.text.startIndex..., in: line.text)
+            // A list marker starts its own item. A later line without one still joins
+            // that item when the usual row alignment and spacing indicate a wrap.
+            if listEntryMarker.firstMatch(in: line.text, range: textRange) != nil {
+                groups.append(Group(rect: r, lines: [line]))
+                continue
+            }
             var merged = false
             for idx in groups.indices.reversed() {
                 guard let prev = groups[idx].lines.last?.normalizedRect else { continue }

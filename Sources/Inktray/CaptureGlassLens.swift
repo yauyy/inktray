@@ -5,6 +5,8 @@ struct GlassLensRequest: Equatable {
     let held: Bool
     let scrub: CGFloat?
     let generation: Int
+    var activation: Int = 0
+    var startingPoint: CGFloat?
 }
 
 /// The slide and the optical lift have separate clocks. Releasing the mouse can schedule
@@ -73,7 +75,7 @@ private struct GlassMotion {
 struct GlassMotionReader<Content: View>: View {
     let request: GlassLensRequest
     let stepExtent: CGFloat
-    @ViewBuilder var content: (CGFloat?, CGFloat) -> Content
+    @ViewBuilder var content: (CGFloat?, CGFloat, CGFloat) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduced
     @GlassState private var motion: GlassMotion?
     @GlassState private var animating = false
@@ -83,7 +85,8 @@ struct GlassMotionReader<Content: View>: View {
         TimelineView(.animation(minimumInterval: 1 / 90, paused: !animating || reduced)) { _ in
             let time = now
             let x = request.scrub ?? (reduced ? nil : motion?.slide.position(at: time).x) ?? request.target
-            content(x, reduced ? 0 : motion?.lift.value(at: time) ?? 0)
+            content(x, reduced ? 0 : motion?.lift.value(at: time) ?? 0,
+                    reduced ? 0 : motion?.plate.value(at: time) ?? 0)
         }
         .preference(key: CaptureGlassLiftPreference.self, value: motion.map { [$0.plate] } ?? [])
         .onChange(of: request, initial: true) { old, next in retarget(from: old, to: next) }
@@ -100,13 +103,18 @@ struct GlassMotionReader<Content: View>: View {
         guard !reduced, let target = next.scrub ?? next.target else { motion = nil; animating = false; return }
         guard old != next else { return }
         let time = now
-        let current = motion?.slide.position(at: time)
-        let x = old.scrub ?? current?.x ?? old.target ?? target
+        let current = motion.flatMap { motion in
+            next.startingPoint == nil || old.held || time < motion.lastFrame ? motion.slide.position(at: time) : nil
+        }
+        let x = old.scrub ?? current?.x ?? next.startingPoint ?? old.target ?? target
         let velocity = old.scrub == nil ? current?.velocity ?? 0 : 0
         let steps = min(4, abs(target - x) / stepExtent)
         let duration = 0.158 + 0.037 * steps
         let slide = GlassSlide(origin: x, target: target, velocity: velocity, began: time, duration: duration)
-        let isNewPress = old.generation != next.generation || (!old.held && next.held)
+        // A native button can deliver both pointer events before SwiftUI renders a
+        // held frame. Its activation still starts the same lift and landing.
+        let completedBetweenFrames = !old.held && !next.held && old.activation != next.activation
+        let isNewPress = old.generation != next.generation || (!old.held && next.held) || completedBetweenFrames
         let programmaticSelection = !old.held && !next.held && old.target != next.target && old.target != nil
         var nextMotion: GlassMotion
         if isNewPress || programmaticSelection || (motion == nil && next.held) {

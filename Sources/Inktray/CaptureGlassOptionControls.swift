@@ -29,7 +29,7 @@ struct CaptureGlassOptionTrack: View {
             return cellExtent / 2 + CGFloat(index) * step
         }
         let request = GlassLensRequest(target: target, held: pressed != nil, scrub: nil, generation: 0)
-        GlassMotionReader(request: request, stepExtent: step) { position, lift in
+        GlassMotionReader(request: request, stepExtent: step) { position, lift, _ in
             if let position, target != nil {
                 CaptureGlassOptionDrawing(restingSize: lensSize, axis: axis, position: position, lift: lift)
             }
@@ -41,12 +41,11 @@ struct CaptureGlassOptionFace: View {
     let selected: Bool
     let pressed: Bool
     var hovered = false
-    var shape: CaptureGlassLens.Shape = .capsule
 
     var body: some View {
         let request = GlassLensRequest(target: 0, held: pressed, scrub: nil, generation: 0)
-        GlassMotionReader(request: request, stepExtent: 1) { _, lift in
-            CaptureGlassOptionDrawing(lift: lift, shape: shape)
+        GlassMotionReader(request: request, stepExtent: 1) { _, lift, _ in
+            CaptureGlassOptionDrawing(lift: lift)
                 .opacity(selected || pressed ? 1 : max(lift, hovered ? 0.48 : 0))
         }
     }
@@ -57,7 +56,6 @@ private struct CaptureGlassOptionDrawing: View {
     var axis: Axis = .horizontal
     var position: CGFloat?
     let lift: CGFloat
-    var shape: CaptureGlassLens.Shape = .capsule
     @Environment(\.captureOptionBackdrop) private var backdrop
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -68,12 +66,13 @@ private struct CaptureGlassOptionDrawing: View {
             let size = geometry.size
             let center = CGPoint(x: axis == .horizontal ? position ?? size.width / 2 : size.width / 2,
                                  y: axis == .vertical ? position ?? size.height / 2 : size.height / 2)
-            let expanded = lensSize(in: size)
+            let resting = restingSize ?? CGSize(width: size.width, height: min(size.height, size.width * 0.64))
+            let expanded = CaptureGlassLens.size(resting, lift: lift, maxWidthGrowth: min(14, resting.height * 0.43))
             // Give the optical edge room without increasing the button or panel's layout size.
             let bleed: CGFloat = 8
             let origin = geometry.frame(in: .named("capture-option-bar")).origin
             let glass = CaptureGlassLens(dark: scheme == .dark, increasedContrast: contrast == .increased,
-                                         reduceTransparency: opaque, backdrop: backdrop, rowOrigin: origin, shape: shape)
+                                         reduceTransparency: opaque, backdrop: backdrop, rowOrigin: origin)
             Canvas { context, _ in
                 var ink = context
                 ink.translateBy(x: bleed, y: bleed)
@@ -87,24 +86,11 @@ private struct CaptureGlassOptionDrawing: View {
         .allowsHitTesting(false)
     }
 
-    private func lensSize(in size: CGSize) -> CGSize {
-        switch shape {
-        case .circle:
-            // Scale both axes together so the refraction and rim stay concentric throughout a press.
-            let diameter = min(size.width, size.height)
-            let raised = CaptureGlassLens.size(CGSize(width: diameter, height: diameter), lift: lift).width
-            return CGSize(width: raised, height: raised)
-        case .capsule:
-            let resting = restingSize ?? CGSize(width: size.width, height: min(size.height, size.width * 0.64))
-            return CaptureGlassLens.size(resting, lift: lift, maxWidthGrowth: min(14, resting.height * 0.43))
-        }
-    }
 }
 
 struct CaptureGlassOptionButtonStyle: ButtonStyle {
     var selected = false
     var externalHover: Bool?
-    var shape: CaptureGlassLens.Shape = .capsule
     @Environment(\.isEnabled) private var enabled
     @Environment(\.captureToolbarControls) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -117,7 +103,7 @@ struct CaptureGlassOptionButtonStyle: ButtonStyle {
             .animation(reduced ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
             .background {
                 CaptureGlassOptionFace(selected: selected, pressed: configuration.isPressed,
-                                      hovered: enabled && (externalHover ?? hovered), shape: shape)
+                                      hovered: enabled && (externalHover ?? hovered))
             }
             .contentShape(Rectangle())
             .onHover { if externalHover == nil { hovered = $0 } }

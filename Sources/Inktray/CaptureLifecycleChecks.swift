@@ -161,7 +161,7 @@ import AppKit
         canceledCapture.onTranslateInPlace = { _ in
             started = true
             try? await Task.sleep(for: .seconds(2))
-            return .fallback(sourceText: "Canceled capture", translatedText: "已取消的截图")
+            return .unpositioned(sourceText: "Canceled capture", translatedText: "已取消的截图")
         }
         canceledCapture.translateInPlace()
         try waitUntil { started }

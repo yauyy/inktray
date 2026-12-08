@@ -10,40 +10,28 @@ struct CaptureTranslationLayout {
     init(blocks: [CaptureTranslatedBlock], size: CGSize) {
         self.size = size
         let bounds = CGRect(origin: .zero, size: size)
-        let sources = blocks.compactMap { Source(block: $0, in: bounds) }.sorted {
-            if $0.box.minY == $1.box.minY { return $0.box.minX < $1.box.minX }
-            return $0.box.minY < $1.box.minY
-        }
+        let sources = blocks.compactMap { Source(block: $0, in: bounds) }
         self.sources = sources
 
-        let preferred = sources.map { $0.typeset(factor: 1) }
-        let expansion = sources.indices.map { max(0, preferred[$0].height + 2 * sources[$0].verticalInset - sources[$0].box.height) }
-        let followers = Self.followingParagraphs(sources)
-        var freeBelow = sources.map { max(0, bounds.maxY - $0.box.maxY) }
-        var desiredGrowth = expansion
-        for i in sources.indices.reversed() {
-            for next in followers[i] {
-                freeBelow[i] = min(freeBelow[i], freeBelow[next])
-                desiredGrowth[i] = max(desiredGrowth[i], expansion[i] + desiredGrowth[next])
+        paragraphs = sources.map { source in
+            var frame = source.box.insetBy(dx: 0, dy: source.verticalInset)
+            var text = source.typeset(factor: 1)
+            if text.height > frame.height {
+                // Use at most one extra line of space, keeping half the original gap.
+                // The next block always starts at its own anchor.
+                let nextTop = sources.lazy.map(\.box).filter { box in
+                    box.minY > source.box.minY && box.maxX > source.box.minX && box.minX < source.box.maxX
+                }.map(\.minY).min() ?? bounds.maxY
+                let gap = max(0, nextTop - source.box.maxY)
+                frame.size.height += min(gap / 2, source.pitch)
             }
-        }
-
-        var shifts = Array<CGFloat?>(repeating: nil, count: sources.count)
-        var placed = [PlacedText]()
-        for i in sources.indices {
-            let source = sources[i]
-            let shift = shifts[i] ?? 0
-            let available = max(0, freeBelow[i] - shift)
-            let share = desiredGrowth[i] > available ? available / desiredGrowth[i] : 1
-            let allowed = source.box.height + expansion[i] * share - 2 * source.verticalInset
-            var text = preferred[i]
-            if text.height > allowed + 0.01 || text.width > source.box.width + 0.01 {
-                // Wrap at the original size first. Reduce type only if the crop cannot hold the result.
+            if text.height > frame.height || text.width > frame.width {
+                // Fit the wrapped translation without shifting neighbouring content.
                 var low: CGFloat = 0, high: CGFloat = 1
                 for _ in 0..<12 {
                     let factor = (low + high) / 2
                     let candidate = source.typeset(factor: factor)
-                    if candidate.height <= allowed && candidate.width <= source.box.width {
+                    if candidate.height <= frame.height && candidate.width <= frame.width {
                         low = factor
                         text = candidate
                     } else {
@@ -51,44 +39,12 @@ struct CaptureTranslationLayout {
                     }
                 }
             }
-            let top = source.box.minY + shift + source.verticalInset
-            let frame = CGRect(x: source.box.minX, y: top, width: source.box.width, height: min(text.height, allowed))
-            placed.append(PlacedText(frame: frame, text: text, color: source.block.foregroundColor))
-            // Keep the source line box for a one-line label. A shorter paragraph releases
-            // the space occupied by its removed lines, including their original leading.
-            let keptRows = source.rows.prefix(text.lines.count)
-            let sourceFootprint = (keptRows.map(\.maxY).max() ?? source.box.minY) - source.box.minY
-            let shiftAfter = shift + max(frame.height + 2 * source.verticalInset, sourceFootprint) - source.box.height
-            for next in followers[i] { shifts[next] = max(shifts[next] ?? shiftAfter, shiftAfter) }
+            return PlacedText(frame: frame, text: text, color: source.block.foregroundColor)
         }
-        paragraphs = placed
-    }
-
-    /// Track the closest paragraph above each horizontal interval. A heading spanning
-    /// both columns moves both; later edits to one column only move its own successors.
-    private static func followingParagraphs(_ sources: [Source]) -> [[Int]] {
-        let edges = Set(sources.flatMap { [$0.box.minX, $0.box.maxX] }).sorted()
-        var last = Array<Int?>(repeating: nil, count: max(0, edges.count - 1))
-        var following = Array(repeating: [Int](), count: sources.count)
-        for (i, source) in sources.enumerated() {
-            let box = source.box
-            var parents = Set<Int>()
-            for strip in last.indices where edges[strip] >= box.minX && edges[strip + 1] <= box.maxX {
-                if let previous = last[strip] {
-                    let above = sources[previous].box
-                    if box.minY >= above.maxY - min(box.height, above.height) * 0.15 {
-                        parents.insert(previous)
-                    }
-                }
-                last[strip] = i
-            }
-            for parent in parents { following[parent].append(i) }
-        }
-        return following
     }
 
     func draw(in context: CGContext) {
-        // Erase original ink in a separate pass so moved paragraphs cannot erase translated text.
+        // Erase the source ink before drawing any translated text.
         for source in sources {
             context.setFillColor(source.block.backgroundColor.cgColor)
             for row in source.rows {

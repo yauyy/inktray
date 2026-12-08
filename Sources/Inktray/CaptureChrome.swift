@@ -9,6 +9,7 @@ enum CaptureChromeLayout {
     static let glassExpansionInset: CGFloat = 4.5
     static let glassTrackHeight: CGFloat = 40
     static let glassVerticalInset: CGFloat = 4
+    static let glassSideInset = CGSize(width: 1, height: 4)
     static let toolbarSize = toolbarSize(configuration: CaptureToolbarConfiguration())
     static let optionsSize = CGSize(width: 660, height: 44)
     static let sideSize = sideSize(configuration: CaptureToolbarConfiguration())
@@ -106,13 +107,21 @@ enum CaptureChromeLayout {
 
     /// The side column belongs to the selection, not to the main/options rows.
     /// In particular, a short selection must never push it below those rows.
-    static func side(selection: CGRect, bounds: CGRect, avoiding _: [CGRect] = [], configuration: CaptureToolbarConfiguration = CaptureToolbarConfiguration()) -> CGRect {
+    static func side(selection: CGRect, bounds: CGRect, avoiding _: [CGRect] = [],
+                     configuration: CaptureToolbarConfiguration = CaptureToolbarConfiguration(), skin: CaptureSkin = .system) -> CGRect {
         let sideSize = sideSize(configuration: configuration)
         guard sideSize != .zero else { return .zero }
+        let inset = skin == .glass ? glassSideInset : .zero
         let right = selection.maxX + gap
-        let x = right + sideSize.width <= bounds.maxX - margin ? right :
-            (selection.minX - gap - sideSize.width >= bounds.minX + margin ? selection.minX - gap - sideSize.width : selection.maxX - gap - sideSize.width)
-        return clamped(CGRect(x: x, y: selection.minY, width: sideSize.width, height: sideSize.height), in: bounds)
+        let left = selection.minX - gap - sideSize.width
+        let x = right + sideSize.width + inset.width <= bounds.maxX - margin ? right :
+            (left - inset.width >= bounds.minX + margin ? left : selection.maxX - gap - sideSize.width)
+        let resting = CGRect(x: x, y: selection.minY, width: sideSize.width, height: sideSize.height)
+        return clamped(resting.insetBy(dx: -inset.width, dy: -inset.height), in: bounds)
+    }
+
+    static func visibleSideToolbar(_ host: CGRect, skin: CaptureSkin) -> CGRect {
+        skin == .glass ? host.insetBy(dx: glassSideInset.width, dy: glassSideInset.height) : host
     }
 
     struct Frames {
@@ -140,10 +149,11 @@ enum CaptureChromeLayout {
                         skin: CaptureSkin = .system) -> Frames {
         let area = bounds.insetBy(dx: margin, dy: margin)
         let sideItems = configuration.visibleSideItems
-        let anchoredSide = showsSide && !sideItems.isEmpty ? side(selection: selection, bounds: bounds, configuration: configuration) : .zero
+        let anchoredSide = showsSide && !sideItems.isEmpty ? side(selection: selection, bounds: bounds, configuration: configuration, skin: skin) : .zero
         let radiusIndex = sideItems.firstIndex(of: .radius)
         let anchoredRadius = !anchoredSide.isEmpty && radiusIndex != nil ?
-            radius(side: anchoredSide, bounds: bounds, radiusIndex: radiusIndex!, itemCount: sideItems.count) : .zero
+            radius(side: visibleSideToolbar(anchoredSide, skin: skin), bounds: bounds,
+                   radiusIndex: radiusIndex!, itemCount: sideItems.count) : .zero
         guard showsMain else { return Frames(toolbar: .zero, options: .zero, side: anchoredSide, radius: anchoredRadius) }
         // A hidden side column reserves no space for itself or its radius panel.
         let obstacles = [anchoredSide, anchoredRadius].filter { !$0.isEmpty }
@@ -156,14 +166,14 @@ enum CaptureChromeLayout {
         let inset = skin == .glass ? glassVerticalInset : 0
         let ys = [preferred.minY, selection.maxY + selectionGap - inset,
                   selection.minY - selectionGap - height + inset, area.minY, area.maxY - height] +
-            obstacles.flatMap { [$0.maxY + gap, $0.minY - gap - height] }
+            obstacles.flatMap { [$0.maxY + gap - inset, $0.minY - gap - height + inset] }
         var best: Frames?
         var bestMainDistance = CGFloat.greatestFiniteMagnitude
         var bestOptionDistance = CGFloat.greatestFiniteMagnitude
         for x in xs { for y in ys {
             let main = clamped(CGRect(x: x, y: y, width: width, height: height), in: bounds)
-            guard obstacles.allSatisfy({ separated(main, $0) }) else { continue }
             let plate = visibleToolbar(main, skin: skin)
+            guard obstacles.allSatisfy({ separated(plate, $0) }) else { continue }
             let preferredOptions = options(toolbar: main, selection: selection, bounds: bounds, skin: skin)
             let optionXs = [preferredOptions.minX, main.minX, area.minX, area.maxX - optionWidth] +
                 obstacles.flatMap { [$0.minX - gap - optionWidth, $0.maxX + gap] }
@@ -203,7 +213,7 @@ struct CaptureToolbarControlPalette {
     let skin: CaptureSkin
     let dark: Bool
     let increasedContrast: Bool
-    var glassButtonShape: CaptureGlassLens.Shape?
+    var isOptionBar = false
     static let system = Self(skin: .system, dark: false, increasedContrast: false)
 
     var accent: Color {
@@ -289,12 +299,12 @@ struct CaptureToolbarSurface: ViewModifier {
     var glassTrackHeight: CGFloat?
     /// Taller popovers use a rounded panel; a single row or side column stays a capsule.
     var glassCornerRadius: CGFloat?
-    var glassButtonShape: CaptureGlassLens.Shape?
+    var isOptionBar = false
 
     func body(content: Content) -> some View {
         surface(content)
             .environment(\.captureToolbarControls, CaptureToolbarControlPalette(
-                skin: skin, dark: colorScheme == .dark, increasedContrast: contrast == .increased, glassButtonShape: glassButtonShape))
+                skin: skin, dark: colorScheme == .dark, increasedContrast: contrast == .increased, isOptionBar: isOptionBar))
     }
 
     @ViewBuilder private func surface(_ content: Content) -> some View {
@@ -671,7 +681,7 @@ struct CaptureAnnotationButton: View {
             }
             if !configuration.hiddenMainItems.isEmpty { Divider() }
             Button("文字识别") { onAction(.ocr) }
-            Button(presentation.hasTranslationOverlay ? (presentation.isTranslationOverlayVisible ? "隐藏原位译文" : "显示原位译文") : "截图翻译") { onAction(.translate) }
+            Button(presentation.translationActionTitle) { onAction(.translate) }
             if presentation.hasTranslationOverlay {
                 if let onCopyTranslation { Button("复制译文") { onCopyTranslation() } }
                 if let onOpenTranslationWindow { Button("在翻译窗口中打开") { onOpenTranslationWindow() } }
@@ -723,40 +733,52 @@ struct CaptureSideToolbar: View {
     var configuration = CaptureToolbarConfiguration()
     var skinOverride: CaptureSkin?
     var glassBackdrop: (() -> CaptureGlassBackdrop?)?
+    @Environment(\.captureToolbarSkin) private var inheritedSkin
+
     var body: some View {
-        VStack(spacing: CaptureChromeLayout.gap) {
-            ForEach(configuration.visibleSideItems) { item in
-                switch item {
-                case .radius:
-                    CaptureChromeButton(symbol: item.symbol, title: item.title,
-                               selected: presentation.isRadiusPopoverPresented, hovered: presentation.hoveredSideItem == item) {
-                        presentation.isRadiusPopoverPresented.toggle()
-                    }.disabled(presentation.isRefreshing)
-                case .ocr:
-                    CaptureChromeButton(symbol: item.symbol, title: item.title, hovered: presentation.hoveredSideItem == item) { onAction(.ocr) }
-                case .translate:
-                    CaptureChromeButton(
-                        symbol: item.symbol,
-                        title: presentation.isTranslating ? "正在原位翻译…" : (presentation.hasTranslationOverlay ? (presentation.isTranslationOverlayVisible ? "隐藏译文（显示原文）" : "显示原位译文") : item.title),
-                        selected: presentation.isTranslationOverlayVisible || presentation.isTranslating,
-                        hovered: presentation.hoveredSideItem == item
-                    ) { onAction(.translate) }
-                    .disabled(presentation.isRefreshing || presentation.isTranslating)
-                case .refresh:
-                    CaptureChromeButton(symbol: item.symbol, title: presentation.isRefreshing ? "正在刷新截图" : item.title,
-                               hovered: presentation.hoveredSideItem == item) {
-                        presentation.isRadiusPopoverPresented = false
-                        onRefresh()
-                    }.disabled(presentation.isRefreshing)
+        let controls = configuration.visibleSideItems.map(control)
+        Group {
+            if (skinOverride ?? inheritedSkin) == .glass {
+                CaptureGlassSideRail(controls: controls, hovered: presentation.hoveredSideItem, backdrop: glassBackdrop)
+            } else {
+                VStack(spacing: CaptureChromeLayout.gap) {
+                    ForEach(controls) { control in
+                        CaptureChromeButton(symbol: control.id.symbol, title: control.title, selected: control.selected,
+                                            hovered: presentation.hoveredSideItem == control.id, action: control.action)
+                            .disabled(!control.enabled)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(CaptureToolbarSurface())
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(CaptureToolbarSurface(glassButtonShape: .circle))
-        .coordinateSpace(name: "capture-option-bar")
-        .environment(\.captureOptionBackdrop, glassBackdrop)
         .modifier(CaptureSkinRoot(toolbar: skinOverride))
     }
+
+    private func control(_ item: CaptureSideToolbarItem) -> CaptureSideControl {
+        switch item {
+        case .radius:
+            CaptureSideControl(id: item, title: item.title, selected: presentation.isRadiusPopoverPresented,
+                               enabled: !presentation.isRefreshing) {
+                presentation.isRadiusPopoverPresented.toggle()
+            }
+        case .ocr:
+            CaptureSideControl(id: item, title: item.title) { onAction(.ocr) }
+        case .translate:
+            CaptureSideControl(id: item, title: presentation.translationActionTitle,
+                               selected: presentation.isTranslationOverlayVisible || presentation.isTranslating,
+                               enabled: !presentation.isRefreshing && !presentation.isTranslating) {
+                onAction(.translate)
+            }
+        case .refresh:
+            CaptureSideControl(id: item, title: presentation.isRefreshing ? "正在刷新截图" : item.title,
+                               enabled: !presentation.isRefreshing) {
+                presentation.isRadiusPopoverPresented = false
+                onRefresh()
+            }
+        }
+    }
+
 }
 
 @MainActor final class CaptureSideToolbarHost: NSHostingView<CaptureSideToolbar> {

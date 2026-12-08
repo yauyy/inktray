@@ -392,7 +392,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         guard translateTask == nil else { return }
         view.presentation.isRadiusPopoverPresented = false
-        if view.translationOverlay != nil {
+        if let overlay = view.translationOverlay {
+            guard !overlay.blocks.isEmpty else { openTranslationInWindow(); return }
             let visible = view.toggleTranslationOverlayVisibility()
             view.feedback = visible ? "已显示译文 · 再次点击翻译可切换原文" : "已显示原文 · 再次点击翻译可查看译文"
             view.needsDisplay = true
@@ -420,7 +421,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                 } else {
                     view.applyTranslationOverlay(overlay)
                     view.feedback = overlay.blocks.isEmpty
-                        ? "未能定位原文字行，已显示整段译文 · 再次点击翻译可切换原文"
+                        ? "未能定位原文字行 · 再次点击翻译可在窗口查看译文"
                         : "已原位翻译 · 再次点击翻译可切换原文"
                     self.onTranslationDisplayed?(overlay)
                 }
@@ -699,11 +700,12 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         translationOverlay = overlay
         cachedTranslationLayout = nil
         presentation.hasTranslationOverlay = !overlay.isEmpty
-        presentation.isTranslationOverlayVisible = !overlay.isEmpty
+        presentation.canShowTranslationInPlace = !overlay.blocks.isEmpty
+        presentation.isTranslationOverlayVisible = presentation.canShowTranslationInPlace
         needsDisplay = true
     }
     @discardableResult func toggleTranslationOverlayVisibility() -> Bool {
-        guard translationOverlay != nil else { return false }
+        guard presentation.canShowTranslationInPlace else { return false }
         presentation.isTranslationOverlayVisible.toggle()
         needsDisplay = true
         return presentation.isTranslationOverlayVisible
@@ -713,6 +715,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         translationOverlay = nil
         cachedTranslationLayout = nil
         presentation.hasTranslationOverlay = false
+        presentation.canShowTranslationInPlace = false
         presentation.isTranslationOverlayVisible = false
         if hadOverlay { onSelectionInvalidated?() }
     }

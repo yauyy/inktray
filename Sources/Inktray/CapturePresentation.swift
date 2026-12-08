@@ -10,7 +10,15 @@ import Combine
     @Published var isTranslating = false
     @Published var hoveredSideItem: CaptureSideToolbarItem?
     @Published var hasTranslationOverlay = false
+    @Published var canShowTranslationInPlace = false
     @Published var isTranslationOverlayVisible = false
+
+    var translationActionTitle: String {
+        if isTranslating { return "正在原位翻译…" }
+        if !hasTranslationOverlay { return "截图翻译" }
+        if !canShowTranslationInPlace { return "在翻译窗口查看译文" }
+        return isTranslationOverlayVisible ? "隐藏译文（显示原文）" : "显示原位译文"
+    }
 }
 
 enum CaptureImageOutput {
