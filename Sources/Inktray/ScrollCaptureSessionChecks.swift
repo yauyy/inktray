@@ -35,31 +35,59 @@ import SwiftUI
         try require(session.scrollDirection == -1, "An unchanged frame overwrote the user's selected scroll direction")
         session.setAutomatic(false)
 
-        // The live viewport has moved since the most recent sampling. Crop must
-        // re-match it rather than using the stale position at y=180.
-        feed.image = crop(page, at: 50)
-        session.cropBeforeCurrent()
-        try await wait("crop before live viewport") { !session.isBusy }
-        try require(session.phase == .paused && session.error == nil && session.snapshot?.height == 330 &&
-                    session.snapshot?.position == 50 && session.snapshot?.viewportRect.minY == 0,
-                    "Crop-before used a stale viewport instead of the current live image")
-        feed.image = crop(page, at: 120)
-        session.cropAfterCurrent()
-        try await wait("crop after live viewport") { !session.isBusy }
-        try require(session.error == nil && session.snapshot?.height == 270 && session.snapshot?.position == 120 &&
-                    session.snapshot?.viewportRect.minY == 70 && session.currentFrameMatched,
-                    "Crop-after did not retain the correct live viewport and earlier cropped content")
+        let document = session.annotationDocument
+        document.tool = .pen
+        try await wait("open the stitched annotation canvas") { session.annotationSurface != nil && !session.isBusy }
+        guard let surface = session.annotationSurface else { throw failure("Missing annotation surface") }
+        try require(session.phase == .paused && session.isAnnotating && !session.autoScrolling &&
+                    abs(surface.visiblePixels.minY - 180) < 1, "Annotating did not pause at the latest matched viewport \(surface.visiblePixels)")
+        let before = feed.calls
+        session.captureNext()
+        try require(!session.isBusy && feed.calls == before, "An annotation triggered a new capture")
+        let canvas = surface.canvas
+        try drag(canvas, from: CGPoint(x: 20, y: 210), to: CGPoint(x: 135, y: 242))
+        try require(document.marks.count == 1 && document.marks[0].points.first == CGPoint(x: 20, y: 210),
+                    "Drawing in a scrolled viewport lost its document offset")
+        document.tool = .select
+        try drag(canvas, from: CGPoint(x: 60, y: 185), to: CGPoint(x: 60, y: 370))
+        try await wait("overview follows the independent scroll view") { session.displayedViewport.minY == 0 }
+        var sampled: NSColor?
+        session.onPickColor = { sampled = $0; return true }
+        session.toggleColorPicker()
+        try drag(canvas, from: CGPoint(x: 30, y: 40), to: CGPoint(x: 30, y: 40))
+        try require(sampled != nil && !session.isPickingColor && document.marks.count == 1,
+                    "The color picker failed to sample the stitched pixels without drawing")
+        for tool: MarkTool in [.rectangle, .ellipse, .arrow, .number, .mosaic] {
+            document.tool = tool
+            // Start the ellipse away from the previous shape's resize handles.
+            let start = tool == .ellipse ? CGPoint(x: 115, y: 110) : CGPoint(x: 14, y: 14)
+            try drag(canvas, from: start, to: CGPoint(x: 90, y: 70))
+            try require(document.marks.last?.tool == tool, "Failed to draw \(tool.title)")
+        }
+        document.tool = .text
+        try drag(canvas, from: CGPoint(x: 20, y: 115), to: CGPoint(x: 20, y: 115))
+        guard let input = surface.panel.firstResponder as? NSTextView else { throw failure("Missing inline text input") }
+        input.insertText("长图", replacementRange: NSRange(location: NSNotFound, length: 0))
         session.pauseOrResume()
-        try require(session.phase == .capturing, "Paused crop did not resume")
-        session.pauseOrResume()
-        try require(session.phase == .paused && session.snapshot?.height == 270,
-                    "Pause lost the trusted crop result")
+        try require(!session.isAnnotating && session.phase == .capturing && document.marks.last?.text == "长图",
+                    "Continue must commit pending text, keep the marks and release the scroll view")
+        document.undo()
+        try require(document.marks.last?.tool == .mosaic, "Undo did not remove only the last annotation")
+        feed.image = crop(page, at: 270)
+        session.captureNext()
+        try await wait("resume after annotation") { !session.isBusy && session.snapshot?.position == 270 }
+        document.redo()
+        try require(document.marks.count == 7 && session.snapshot?.height == 470, "Redo changed stitched dimensions")
         var completed: CGImage?
         session.onFinish = { completed = $0 }
-        session.requestFinish()
-        try await wait("finish cropped result") { session.phase == .finished && completed != nil }
-        try identical(completed!, page.cropping(to: CGRect(x: 0, y: 50, width: 160, height: 270))!,
-                      "Session completion exported stale or damaged cropped pixels")
+        session.requestFinish(action: .copy)
+        try await wait("finish annotated result") { session.phase == .finished && completed != nil }
+        let source = page.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 470))!
+        let expected = ImageRenderer.render(image: source, marks: document.marks)!
+        try ScrollCaptureChecks.identical(completed!, expected, "Session completion lost annotations or changed stitched pixels")
+        for axis in ScrollCaptureAxis.allCases {
+            try await checkPrepending(region: region, axis: axis)
+        }
 
         let axisFeed = ViewportFeed(image: crop(page, at: 0))
         let axisSession = makeSession(region: region, feed: axisFeed, environment: WheelEnvironment(region: region))
@@ -79,6 +107,9 @@ import SwiftUI
         lateSession.onFinish = { _ in lateFinishes += 1 }; lateSession.onCancel = { cancellations += 1 }
         lateSession.start()
         try await wait("delayed capture continuation") { delayed.pending != nil }
+        lateSession.toggleAutoScroll()
+        try require(!lateSession.autoScrolling && lateSession.presentedOverlay == nil,
+                    "Disabled auto-scroll accepted input during startup")
         lateSession.cancel(); delayed.resolve()
         try await wait("late capture completion") { delayed.returned }
         await Task.yield()
@@ -132,17 +163,69 @@ import SwiftUI
                     "Three unchanged scroll attempts did not stop wheel movement while preserving manual capture")
         unchanged.cancel()
 
+        // Each automatic movement is half a repeated row. Without the posted
+        // command the forward and backward candidates are equally credible.
+        let periodicWheel = WheelEnvironment(region: region)
+        let distance = Int(floor(region.rect.height * 0.18) * scale)
+        let repeated = try ScrollCaptureChecks.periodicFixture(width: 160, height: 520, period: 2 * distance, seed: 7891)
+        let periodic = ScrollCaptureSession(region: region, initialImage: crop(repeated, at: 0),
+            autoScrollEnvironment: periodicWheel.value) {
+            crop(repeated, at: min(3, periodicWheel.commands.count) * distance)
+        }
+        defer { periodic.cancel() }
+        periodic.start()
+        try await wait("repeated list start") { periodic.phase == .capturing }
+        periodic.toggleAutoScroll()
+        try await wait("automatic repeated rows", timeout: 8) {
+            periodic.snapshot?.position == 3 * distance || !periodic.autoScrolling
+        }
+        try require(periodic.snapshot?.height == 200 + 3 * distance && periodic.mismatchWarning == nil &&
+                    !periodic.waitingForAlignment && periodic.autoScrolling, "Repeated rows blocked automatic scrolling")
+        periodic.cancel()
+
+        // Hold an unchanged sample until after a half-row drag. Recording the
+        // new frame origin against the old pixels would lose the only tie break.
+        let inFlight = DelayedViewport(image: crop(repeated, at: 0))
+        var sampleCount = 0
+        let dragging = ScrollCaptureSession(region: region, document: ImageDocument(image: inFlight.image),
+            autoScrollEnvironment: WheelEnvironment(region: region).value) { captured in
+            sampleCount += 1
+            if sampleCount == 2 { return try await inFlight.capture() }
+            let offset = Int(((region.rect.minY - captured.rect.minY) * scale).rounded())
+            return crop(repeated, at: offset)
+        }
+        defer { dragging.cancel(); inFlight.resolve() }
+        dragging.start()
+        try await wait("automatic sample in flight") { inFlight.pending != nil }
+        dragging.dragSelectionFrame(.zero, beginning: true)
+        dragging.dragSelectionFrame(CGPoint(x: 0, y: -CGFloat(distance) / scale), beginning: false)
+        dragging.endDragSelectionFrame()
+        inFlight.resolve()
+        try await wait("pending drag after late sample") { !dragging.isBusy && sampleCount >= 3 }
+        try require(dragging.snapshot?.position == distance && dragging.currentFrameMatched &&
+                    dragging.snapshot?.height == 200 + distance && dragging.mismatchWarning == nil,
+                    "An in-flight sample consumed the drag displacement or blocked its final frame")
+        dragging.cancel()
+
         let layoutFeed = ViewportFeed(image: crop(page, at: 0))
-        let layout = makeSession(region: region, feed: layoutFeed, environment: WheelEnvironment(region: region))
-        defer { layout.cancel() }
         var measurements: [[String: Any]] = []
-        try render(layout, state: "ready", directory: directory, measurements: &measurements)
-        layout.setAutomatic(false); layout.start()
-        try await wait("toolbar collecting layout") { layout.phase == .capturing }
-        try render(layout, state: "capturing", directory: directory, measurements: &measurements)
-        layout.pauseOrResume()
-        try render(layout, state: "paused", directory: directory, measurements: &measurements)
-        layout.cancel()
+        for skin in CaptureSkin.toolbarChoices {
+            let layout = makeSession(region: region, feed: layoutFeed, environment: WheelEnvironment(region: region))
+            defer { layout.cancel() }
+            layout.updateToolbarSkin(skin)
+            try render(layout, state: "ready", directory: directory, measurements: &measurements)
+            layout.setAutomatic(false); layout.start()
+            try await wait("toolbar collecting layout") { layout.phase == .capturing }
+            try render(layout, state: "capturing", directory: directory, measurements: &measurements)
+            layout.pauseOrResume()
+            try require(layout.phase == .paused, "Pause did not expose the resume action")
+            try render(layout, state: "paused", directory: directory, measurements: &measurements)
+            let compact = NSHostingView(rootView: ScrollCaptureToolbar(session: layout, availableWidth: 800))
+            compact.layoutSubtreeIfNeeded()
+            let compactSize = compact.fittingSize
+            try require((400...784).contains(compactSize.width) && (90...104).contains(compactSize.height),
+                        "Narrow screen must keep both tool rows visible: \(skin) \(compactSize)")
+        }
 
         // Recoverable alignment mismatch must keep automatic sampling alive instead of pausing forever.
         let recoverFeed = ViewportFeed(image: crop(page, at: 0))
@@ -161,7 +244,7 @@ import SwiftUI
 
         // Dragging the move button during capture locks movement to the capture axis and scans new pixels.
         let dragStartRect = region.rect
-        let dragSession = ScrollCaptureSession(region: region, initialImage: crop(page, at: 0),
+        let dragSession = ScrollCaptureSession(region: region, document: ImageDocument(image: crop(page, at: 0)),
                                                autoScrollEnvironment: WheelEnvironment(region: region).value) { currentRegion in
             let dy = Int(((dragStartRect.minY - currentRegion.rect.minY) * scale).rounded())
             let clampedOffset = min(max(0, dy), 520)
@@ -178,6 +261,11 @@ import SwiftUI
         dragSession.endDragSelectionFrame()
         try await wait("drag extend append") { !dragSession.isBusy && (dragSession.snapshot?.height ?? 0) > 200 }
         try require(dragSession.dragExtendCompleted, "Drag scanning did not mark completion feedback")
+        dragSession.toggleColorPicker()
+        try await wait("color picker after drag") { dragSession.annotationSurface != nil && !dragSession.isBusy }
+        try require(!dragSession.dragExtendCompleted && dragSession.isPickingColor &&
+                    dragSession.annotationSurface?.canvas.pickColor != nil,
+                    "Drag feedback obscured the color picker or prevented opening its canvas")
         dragSession.cancel()
 
         // Horizontal drag must lock Y axis.
@@ -185,10 +273,11 @@ import SwiftUI
         let hRegion = CaptureMediaRegion(displayID: region.displayID, screenFrame: region.screenFrame,
                                          rect: CGRect(x: screen.frame.midX - 80 / scale, y: screen.frame.midY - 100 / scale,
                                                       width: 160 / scale, height: 200 / scale), scale: scale)
-        let hSession = ScrollCaptureSession(region: hRegion, initialImage: horizontalPage.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 200))!,
+        let initial = horizontalPage.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 200))!
+        let hSession = ScrollCaptureSession(region: hRegion, document: ImageDocument(image: initial),
                                             defaultAxis: .horizontal,
                                             autoScrollEnvironment: WheelEnvironment(region: hRegion).value) { _ in
-            horizontalPage.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 200))!
+            initial
         }
         defer { hSession.cancel() }
         hSession.setAutomatic(false); hSession.start()
@@ -229,14 +318,74 @@ import SwiftUI
         previewSession.cancel()
 
         return ["automaticStableSampling": "passed", "manualCaptureAppend": "passed",
-                "cropRematchesCurrentLiveViewport": "passed: both edges; exact retained output pixels", "pauseAndResume": "passed",
+                "inlineAnnotations": "passed: all drawing tools, text commit, resume, undo and redo, precise export",
+                "prependPreservesAnnotations": "passed: both axes", "pauseAndResume": "passed",
                 "singleSegmentAxisRestart": "passed", "lateCaptureAfterCancelIgnored": "passed",
                 "missingPermissionIsReadOnly": "passed", "pointerOutsideWaits": "passed", "stableFrameEmitsInjectedWheel": "passed",
                 "pauseAndCancelStopWheel": "passed", "threeUnchangedAttemptsStopWheel": "passed",
+                "automaticHalfRowMovement": "passed: matched three repeated rows using actual posted steps",
                 "recoverableMismatchAutoResumes": "passed", "axisLockedSelectionFrameDrag": "passed",
+                "dragDuringAutomaticSample": "passed", "colorPickerClearsDragFeedback": "passed",
                 "previewConstantWidthAndNonDestructiveReverseScroll": "passed",
+                "toolbarActionsRestUnselectedWithVisibleAxisSelection": "passed",
                 "toolbarLayouts": measurements, "previewAndStatusLayouts": previewLayouts,
                 "source": "generated pixels and fake wheel environment; real display geometry only; no desktop capture, visible UI, real wheel events or permission changes"]
+    }
+
+    /// Exercise AppKit's normal mouse handlers, including flipped scroll coordinates.
+    static func drag(_ canvas: CanvasView, from start: CGPoint, to end: CGPoint) throws {
+        func event(_ type: NSEvent.EventType, _ pixel: CGPoint) throws -> NSEvent {
+            let point = CGPoint(x: pixel.x * canvas.bounds.width / canvas.document.size.width,
+                                y: pixel.y * canvas.bounds.height / canvas.document.size.height)
+            guard let window = canvas.window,
+                  let event = NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw failure("Cannot create local canvas events")
+            }
+            return event
+        }
+        canvas.mouseDown(with: try event(.leftMouseDown, start))
+        canvas.mouseDragged(with: try event(.leftMouseDragged, end))
+        canvas.mouseUp(with: try event(.leftMouseUp, end))
+    }
+
+    private static func checkPrepending(region: CaptureMediaRegion, axis: ScrollCaptureAxis) async throws {
+        let page = try fixture(width: 400, height: 400)
+        let offset = axis == .vertical ? CGPoint(x: 0, y: 80) : CGPoint(x: 80, y: 0)
+        let rect = CGRect(x: 0, y: 0, width: 160, height: 200)
+        let feed = ViewportFeed(image: page.cropping(to: rect.offsetBy(dx: offset.x, dy: offset.y))!)
+        let session = ScrollCaptureSession(region: region, document: ImageDocument(image: feed.image), defaultAxis: axis,
+            autoScrollEnvironment: WheelEnvironment(region: region).value) { _ in feed.image }
+        defer { session.cancel() }
+        session.setAutomatic(false)
+        session.start()
+        try await wait("prepare reverse scroll") { session.phase == .capturing }
+        let doc = session.annotationDocument
+        doc.tool = .arrow
+        try await wait("annotate first viewport") { session.annotationSurface != nil }
+        let start = CGPoint(x: 30, y: 38)
+        try drag(session.annotationSurface!.canvas, from: start, to: CGPoint(x: 95, y: 92))
+        let original = doc.marks[0]
+        doc.undo()
+        session.pauseOrResume()
+        feed.image = page.cropping(to: rect)!
+        session.captureNext()
+        try await wait("prepend") { !session.isBusy }
+        try require(session.snapshot?.lowerBound == -80, "Did not prepend \(axis) content")
+        doc.redo()
+        doc.tool = .rectangle
+        try await wait("reopen after prepending") { session.annotationSurface != nil }
+        let shifted = original.translated(by: offset)
+        try require(doc.marks.first?.points == shifted.points && doc.marks.first?.id == original.id,
+                    "Prepending \(axis) broke mark geometry or redo")
+        let base = page.cropping(to: CGRect(x: 0, y: 0, width: rect.width + offset.x, height: rect.height + offset.y))!
+        let expected = ImageRenderer.render(image: base, marks: [shifted])!
+        var result: CGImage?
+        session.onFinish = { result = $0 }
+        session.requestFinish(action: .save)
+        try await wait("export after prepending") { result != nil }
+        try ScrollCaptureChecks.identical(result!, expected, "Reopened canvas did not match the \(axis) stitched output")
     }
 
     private static func makeSession(region: CaptureMediaRegion, feed: ViewportFeed, environment: WheelEnvironment) -> ScrollCaptureSession {
@@ -277,25 +426,60 @@ import SwiftUI
 
     private static func render(_ session: ScrollCaptureSession, state: String, directory: URL,
                                measurements: inout [[String: Any]]) throws {
+        let skin = session.toolbarSkin
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            let host = NSHostingView(rootView: ScrollCaptureToolbar(session: session))
+            let host = NSHostingView(rootView: ScrollCaptureToolbar(session: session, availableWidth: 960))
             host.sizingOptions = [.intrinsicContentSize]; host.appearance = NSAppearance(named: appearance)
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 680, height: 52),
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 52),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.contentView = host
             defer { window.contentView = nil; window.close() }
             host.layoutSubtreeIfNeeded()
             let size = host.fittingSize
-            try require(size.width.isFinite && size.height.isFinite && size.width > 400 && size.width <= 680 &&
-                        size.height >= 30 && size.height <= 52, "Compact \(state) toolbar exceeded 680 × 52 pt: \(size)")
+            try require(size.width > 400 && size.width <= 960 && abs(size.height - 48) < 0.01,
+                        "\(skin) \(state) \(name) toolbar must fit a single 48 pt row: \(size)")
             window.setContentSize(size); host.frame = CGRect(origin: .zero, size: size); host.layoutSubtreeIfNeeded()
             guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw failure("Cannot render compact toolbar") }
             host.cacheDisplay(in: host.bounds, to: bitmap)
             guard let data = bitmap.representation(using: .png, properties: [:]) else { throw failure("Cannot encode compact toolbar") }
-            let filename = "scroll-toolbar-\(state)-\(name).png"
+            let prefix = skin == .system ? "scroll-toolbar" : "scroll-toolbar-\(skin.rawValue)"
+            let filename = "\(prefix)-\(state)-\(name).png"
             try data.write(to: directory.appendingPathComponent(filename))
-            measurements.append(["state": state, "appearance": name, "width": size.width, "height": size.height, "file": filename])
+            try checkRestingControls(bitmap, size: size, skin: skin, file: filename)
+            measurements.append(["skin": skin.rawValue, "state": state, "appearance": name,
+                                 "width": size.width, "height": size.height, "file": filename])
         }
+    }
+
+    /// Compare the margins inside each button, clear of the glyphs. The adjacent
+    /// commands provide a reference on the very same material and pixel row.
+    private static func checkRestingControls(_ bitmap: NSBitmapImageRep, size: CGSize,
+                                             skin: CaptureSkin, file: String) throws {
+        func contrast(_ x1: CGFloat, _ x2: CGFloat, dy: CGFloat = 0) throws -> CGFloat {
+            let scale = CGFloat(bitmap.pixelsWide) / size.width
+            let y = Int(CGFloat(bitmap.pixelsHigh) / 2 + dy * scale)
+            guard let a = bitmap.colorAt(x: Int(x1 * scale), y: y)?.usingColorSpace(.sRGB),
+                  let b = bitmap.colorAt(x: Int(x2 * scale), y: y)?.usingColorSpace(.sRGB) else {
+                throw failure("Cannot sample toolbar background in \(file)")
+            }
+            return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+                       abs(a.blueComponent - b.blueComponent), abs(a.alphaComponent - b.alphaComponent))
+        }
+        let trailing = size.width - AppStyle.Space.sm - (skin == .glass ? CaptureChromeLayout.glassExpansionInset : 0)
+        let button = AppStyle.Size.iconButton, pitch = button + CaptureChromeLayout.buttonSpacing
+        func center(_ fromRight: Int) -> CGFloat { trailing - button / 2 - CGFloat(fromRight) * pitch }
+        // From right: cancel, copy, save, pin, start/pause/resume, auto-scroll.
+        for (name, action, neighbor) in [("copy", 1, 2), ("playback", 4, 5)] {
+            for dx: CGFloat in [-12, 12] {
+                let difference = try contrast(center(action) + dx, center(neighbor) + dx)
+                try require(difference < 0.02, "\(file): unexpected highlight on \(name), contrast \(difference)")
+            }
+            let visible = try (-8...8).contains { try contrast(center(action) + CGFloat($0), center(action) - 12) > 0.04 }
+            try require(visible, "\(file): missing \(name) glyph")
+        }
+        let axisRight = trailing - 6 * pitch, segment: CGFloat = 90 / 2
+        let axisContrast = try contrast(axisRight - 1.5 * segment, axisRight - 0.5 * segment, dy: -9)
+        try require(axisContrast > 0.025, "\(file): the selected direction lost its background")
     }
 
     private static func wait(_ name: String, timeout: TimeInterval = 5,
@@ -369,17 +553,6 @@ import SwiftUI
     }
     private static func crop(_ page: CGImage, at offset: Int) -> CGImage {
         page.cropping(to: CGRect(x: 0, y: offset, width: 160, height: 200))!
-    }
-    private static func identical(_ actual: CGImage, _ expected: CGImage, _ message: String) throws {
-        try require(actual.width == expected.width && actual.height == expected.height, message)
-        func pixels(_ image: CGImage) throws -> Data {
-            guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw failure("Cannot compare session output") }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            return Data(bytes: context.data!, count: image.width * image.height * 4)
-        }
-        try require(try pixels(actual) == pixels(expected), message)
     }
     private static func require(_ condition: Bool, _ message: String) throws { if !condition { throw failure(message) } }
     private static func failure(_ message: String) -> NSError {

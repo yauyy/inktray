@@ -4,12 +4,14 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 
 /// Track the input method once per window or popover; detached controls retain the system focus indicator.
 struct KeyboardFocusPresentation: ViewModifier {
+    /// Letter shortcuts such as A and L must not outline the first button in a panel.
+    var navigationOnly = false
     @ViewState private var usesKeyboard = false
 
     func body(content: Content) -> some View {
         content.environment(\.keyboardInputSource, usesKeyboard)
             .background {
-                WindowInputObserver(usesKeyboard: $usesKeyboard)
+                WindowInputObserver(usesKeyboard: $usesKeyboard, navigationOnly: navigationOnly)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
     }
@@ -65,16 +67,23 @@ private struct AppControlFocus: ViewModifier {
 
 private struct WindowInputObserver: NSViewRepresentable {
     @Binding var usesKeyboard: Bool
+    let navigationOnly: Bool
 
     func makeNSView(context: Context) -> Observer { Observer() }
     func updateNSView(_ view: Observer, context: Context) {
-        view.update = { keyboard in
+        view.update = { event in
+            let keyboard = event.type == .keyDown
+            if keyboard && navigationOnly {
+                // Tab, arrows, Space, Return and keypad Enter.
+                guard [48, 123, 124, 125, 126, 49, 36, 76].contains(event.keyCode),
+                      event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return }
+            }
             if usesKeyboard != keyboard { usesKeyboard = keyboard }
         }
     }
 
     final class Observer: NSView {
-        var update: ((Bool) -> Void)?
+        var update: ((NSEvent) -> Void)?
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -83,7 +92,7 @@ private struct WindowInputObserver: NSViewRepresentable {
             guard let window else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self, weak window] event in
                 if let window, event.window === window {
-                    self?.update?(event.type == .keyDown)
+                    self?.update?(event)
                 }
                 return event
             }

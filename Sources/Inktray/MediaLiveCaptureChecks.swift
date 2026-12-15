@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import CoreImage
 import ImageIO
@@ -229,8 +230,8 @@ import Vision
         let verticalROI = window.convertToScreen(root.convert(root.bounds, to: nil))
         let verticalRegion = try CaptureMediaRegion(globalFrame: verticalROI)
         let initialV = try await ScreenCaptureService.capture(region: verticalRegion)
-        let vSession = ScrollCaptureSession(region: verticalRegion, initialImage: initialV, defaultAxis: .vertical,
-                                            automaticCrop: false, targetApplication: nil) { r in
+        let vSession = ScrollCaptureSession(region: verticalRegion, document: ImageDocument(image: initialV), defaultAxis: .vertical, toolbarSkin: .glass,
+                                            targetApplication: nil) { r in
             try await ScreenCaptureService.capture(region: r)
         }
         var verticalResult: CGImage?
@@ -248,9 +249,55 @@ import Vision
                 throw failure("live vertical stitch \(topY) failed (\(diag))")
             }
         }
+        guard let toolbar = NSApp.windows.first(where: { $0.title == "InkTray · 长截图" && $0.isVisible }),
+              let controls = toolbar.contentView else { throw failure("未找到长截图主栏。") }
+        let annotations = vSession.annotationDocument
+        guard let shape = CaptureSkinChecks.element("形状", in: controls),
+              AXUIElementPerformAction(shape, kAXPressAction as CFString) == .success else {
+            throw failure("无法点按长截图形状按钮。")
+        }
+        try await wait("live stitched canvas") { !vSession.isBusy && vSession.annotationSurface != nil }
+        guard let surface = vSession.annotationSurface, surface.panel.isVisible else { throw failure("长图原位标注未显示。") }
+        surface.scrollView.contentView.scroll(to: CGPoint(x: 0, y: 236))
+        surface.scrollView.reflectScrolledClipView(surface.scrollView.contentView)
+        let scale = verticalRegion.scale
+        func draw(_ tool: MarkTool, _ x: CGFloat, _ y: CGFloat, _ x2: CGFloat, _ y2: CGFloat) throws {
+            annotations.tool = tool
+            try ScrollCaptureSessionChecks.drag(surface.canvas, from: CGPoint(x: x * scale, y: y * scale),
+                to: CGPoint(x: x2 * scale, y: y2 * scale))
+        }
+        annotations.lineWidth = 2
+        try draw(.rectangle, 62, 298, 220, 323)
+        annotations.tool = .arrow
+        annotations.lineWidth = 2
+        try draw(.arrow, 310, 280, 230, 309)
+        annotations.fontSize = 16
+        try draw(.text, 303, 259, 303, 259)
+        guard let editor = surface.panel.firstResponder as? NSTextView else { throw failure("长图文字未开始编辑。") }
+        editor.insertText("重点", replacementRange: NSRange(location: NSNotFound, length: 0))
+        annotations.tool = .pen
+        annotations.lineWidth = 3
+        try draw(.pen, 103, 412, 206, 412)
+        annotations.obscureShape = .rectangle
+        try draw(.mosaic, 65, 482, 217, 506)
+        try await wait("live annotation options") { surface.options.isVisible && annotations.marks.count == 5 }
+        try await Task.sleep(for: .milliseconds(350))
+        try await captureAnnotationBars(toolbar, options: surface.options, screen: screen, directory: directory)
+        for (name, panel) in [("canvas", surface.panel as NSWindow), ("options", surface.options), ("toolbar", toolbar)] {
+            guard let content = panel.contentView, let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                throw failure("长图标注窗口渲染失败。")
+            }
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            guard let image = bitmap.cgImage else { throw failure("长图标注窗口没有图像。") }
+            try savePNG(image, to: directory.appendingPathComponent("live-scroll-\(name).png"))
+        }
+        let expectedSize = annotations.size
         vSession.requestFinish(action: .preview)
         try await wait("live vertical finish") { vSession.phase == .finished && verticalResult != nil }
         guard let vImage = verticalResult else { throw failure("真实纵向长截图未产出图像。") }
+        try require(CGSize(width: vImage.width, height: vImage.height) == expectedSize &&
+                    annotations.marks.map(\.tool) == [.rectangle, .arrow, .text, .pen, .mosaic],
+                    "标注改变了长图尺寸或丢失图层。")
         try savePNG(vImage, to: directory.appendingPathComponent("live-scroll-vertical.png"))
         let ocrRequest = VNRecognizeTextRequest()
         ocrRequest.recognitionLevel = .accurate
@@ -259,6 +306,58 @@ import Vision
         try require(recognized.contains("ROW01") && recognized.contains("ROW18"),
                     "真实纵向长截图文字未完整衔接（识别片段：\(recognized.prefix(120))）")
 
+        // Scroll the owned window without wheel events. Tiny row labels must
+        // suffice even when every other pixel repeats and the header stays put.
+        let table = LiveScrollDocumentView(frame: docView.frame, horizontal: false)
+        table.repeatedRows = true
+        scroll.documentView = table
+        scrollTo(x: 0, topY: 0)
+        try await Task.sleep(for: .milliseconds(300))
+        let firstList = try await ScreenCaptureService.capture(region: verticalRegion)
+        var lastListFrame = firstList
+        var referenceRows: [(offset: Int, pixels: CGImage)] = []
+        let list = ScrollCaptureSession(region: verticalRegion, initialImage: firstList) {
+            let frame = try await ScreenCaptureService.capture(region: verticalRegion)
+            lastListFrame = frame
+            return frame
+        }
+        defer { list.cancel() }
+        list.start()
+        try await wait("编号列表启动") { list.phase == .capturing && !list.isBusy }
+        let offsets: [CGFloat] = [10, 25, 55, 130, 250, 370, 315, 435]
+        for topY in offsets {
+            scrollTo(x: 0, topY: topY)
+            let target = Int(topY * scale)
+            do {
+                try await wait("列表对齐 \(topY)", timeout: 3) {
+                    list.snapshot?.position == target && list.currentFrameMatched && !list.isBusy
+                }
+                referenceRows.append((target, lastListFrame))
+            } catch {
+                throw failure("编号列表应对齐 \(target) px，实测 \(list.snapshot?.position ?? -1) px，\(list.status)")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(850))
+        try require(list.mismatchWarning == nil && list.currentFrameMatched && !list.waitingForAlignment &&
+                    list.snapshot?.height == firstList.height + Int(435 * scale), "静止列表发生了误报或重复拼接。")
+        var mergedList: CGImage?
+        list.onFinish = { mergedList = $0 }
+        list.requestFinish()
+        try await wait("编号列表导出") { mergedList != nil }
+        guard let result = mergedList else { throw failure("编号列表未能生成长图。") }
+        try savePNG(result, to: directory.appendingPathComponent("live-scroll-repeated-list.png"))
+        // Exclude the window's left border and the scrollbars. Check every
+        // body pixel, including the row numbers near the right edge.
+        let body = CGRect(x: scale, y: headerHeight * scale, width: (winFrame.width - 21) * scale,
+                          height: (winFrame.height - headerHeight - 20) * scale)
+        for (offset, frame) in referenceRows {
+            guard let expected = frame.cropping(to: body),
+                  let actual = result.cropping(to: body.offsetBy(dx: 0, dy: CGFloat(offset))) else {
+                throw failure("编号列表超出长图范围。")
+            }
+            try ScrollCaptureChecks.identical(actual, expected, "长图中第 \(offset) px 处的正文或编号与原窗口不一致。")
+        }
+
         // 2. Horizontal real SCK capture.
         scroll.documentView = LiveScrollDocumentView(frame: CGRect(x: 0, y: 0, width: 1120, height: 346), horizontal: true)
         scrollTo(x: 0, topY: 0)
@@ -266,8 +365,8 @@ import Vision
         let horizontalROI = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
         let horizontalRegion = try CaptureMediaRegion(globalFrame: horizontalROI)
         let initialH = try await ScreenCaptureService.capture(region: horizontalRegion)
-        let hSession = ScrollCaptureSession(region: horizontalRegion, initialImage: initialH, defaultAxis: .horizontal,
-                                            automaticCrop: false, targetApplication: nil) { r in
+        let hSession = ScrollCaptureSession(region: horizontalRegion, document: ImageDocument(image: initialH), defaultAxis: .horizontal,
+                                            targetApplication: nil) { r in
             try await ScreenCaptureService.capture(region: r)
         }
         var horizontalResult: CGImage?
@@ -292,8 +391,8 @@ import Vision
         let topHalfROI = CGRect(x: verticalROI.minX + 12, y: verticalROI.midY, width: verticalROI.width - 24, height: floor(verticalROI.height / 2) - 16)
         let dragRegion = try CaptureMediaRegion(globalFrame: topHalfROI)
         let initialD = try await ScreenCaptureService.capture(region: dragRegion)
-        let dSession = ScrollCaptureSession(region: dragRegion, initialImage: initialD, defaultAxis: .vertical,
-                                            automaticCrop: false, targetApplication: nil) { r in
+        let dSession = ScrollCaptureSession(region: dragRegion, document: ImageDocument(image: initialD), defaultAxis: .vertical,
+                                            targetApplication: nil) { r in
             try await ScreenCaptureService.capture(region: r)
         }
         var dragResult: CGImage?
@@ -319,8 +418,32 @@ import Vision
             "horizontalSize": ["width": hImage.width, "height": hImage.height, "initialWidth": initialH.width],
             "dragExtendedSize": ["width": dImage.width, "height": dImage.height, "initialHeight": initialD.height],
             "verticalOCRMatchedTopAndScrolledRows": true,
+            "repeatedListPositionsInPoints": offsets,
+            "repeatedListBodyPixels": "matched every captured viewport, including after rewind",
+            "inlineAnnotation": "real stitched background with in-process canvas events and native inline text",
             "scope": "In-process floating NSScrollView with sticky header and scrollbar captured via real ScreenCaptureKit; MediaCapturePanel overlays active and excluded."
         ]
+    }
+
+    private static func captureAnnotationBars(_ main: NSWindow, options: NSWindow, screen: NSScreen,
+                                              directory: URL) async throws {
+        let mainPlate = RecordingToolbarLayout.visibleToolbar(main.frame, skin: .glass)
+        let optionsPlate = RecordingToolbarLayout.visibleToolbar(options.frame, skin: .glass)
+        let gap = max(mainPlate.minY - optionsPlate.maxY, optionsPlate.minY - mainPlate.maxY)
+        try require(abs(gap - CaptureChromeLayout.gap) <= 1 && !mainPlate.intersects(optionsPlate),
+                    "长截图两级操作栏间距异常。")
+        let frame = main.frame.union(options.frame).insetBy(dx: -18, dy: -14).integral.intersection(screen.frame)
+        let background = MediaCapturePanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                           backing: .buffered, defer: false)
+        background.backgroundColor = NSColor(srgbRed: 0.49, green: 0.65, blue: 0.80, alpha: 1)
+        background.level = .floating
+        background.ignoresMouseEvents = true
+        background.hasShadow = false
+        background.order(.below, relativeTo: main.windowNumber)
+        defer { background.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(250))
+        let image = try await RecordingToolbarChecks.pixels(in: frame, screen: screen, windows: [background, main, options])
+        try savePNG(image, to: directory.appendingPathComponent("live-scroll-bars.png"))
     }
 
     private static func wait(_ label: String, timeout: TimeInterval = 8, _ condition: @MainActor () -> Bool) async throws {
@@ -347,12 +470,25 @@ import Vision
 
 @MainActor private final class LiveScrollDocumentView: NSView {
     let horizontal: Bool
+    var repeatedRows = false
     init(frame: NSRect, horizontal: Bool) { self.horizontal = horizontal; super.init(frame: frame) }
     required init?(coder: NSCoder) { nil }
     override var isOpaque: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.white.setFill()
         bounds.fill()
+        if repeatedRows {
+            for i in 0..<Int(bounds.height / 30) {
+                let y = bounds.height - CGFloat(i + 1) * 30
+                NSColor(white: 0.85, alpha: 1).setFill()
+                CGRect(x: 10, y: y, width: 380, height: 1).fill()
+                let label = String(format: "待处理事项                  已保存                 %03d", i + 1)
+                (label as NSString).draw(at: CGPoint(x: 18, y: y + 7),
+                    withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+                                     .foregroundColor: NSColor.black])
+            }
+            return
+        }
         if horizontal {
             for col in 0..<14 {
                 let x = CGFloat(col) * 78 + 14

@@ -29,7 +29,9 @@ private struct GlassToolChoice<Value: Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
     @GlassChoiceState private var open = false
-    @GlassChoiceState private var highlighted: Int?
+    @GlassChoiceState private var keyboardIndex: Int?
+    @GlassChoiceState private var hovered: Int?
+    private var highlighted: Int? { pressed ?? hovered ?? keyboardIndex ?? selectedIndex }
     @GlassChoiceState private var pressed: Int?
     @GlassChoiceState private var committing = false
     private let rowHeight: CGFloat = 28
@@ -52,8 +54,7 @@ private struct GlassToolChoice<Value: Hashable>: View {
             .padding(.horizontal, 8).frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Capsule())
         }
-        .buttonStyle(CaptureGlassOptionButtonStyle(selected: open))
-        .background { Capsule().fill(palette.field) }
+        .buttonStyle(CaptureGlassOptionButtonStyle(selected: open, field: palette.field))
         .disabled(options.isEmpty)
         .accessibilityLabel(label).accessibilityValue(title)
         .accessibilityIdentifier("glass-choice-" + label)
@@ -64,7 +65,7 @@ private struct GlassToolChoice<Value: Hashable>: View {
         }
         .background {
             if open {
-                CaptureGlassPopover(title: label, options: choiceList, prefersBelow: true, handleKey: keyDown, dismiss: close)
+                CaptureGlassPopover(title: label, options: choiceList, handleKey: keyDown, dismiss: close)
             }
         }
         .onChange(of: enabled) { _, enabled in if !enabled { close() } }
@@ -93,11 +94,14 @@ private struct GlassToolChoice<Value: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(GlassChoiceRowStyle { down in
-                    if down { highlighted = index; pressed = index }
+                    if down { pressed = index }
                     else if pressed == index { pressed = nil }
                 })
                 .interactivePointer()
-                .onHover { inside in if inside && !committing { highlighted = index } }
+                .onToolbarHover { inside in
+                    if inside && !committing { hovered = index }
+                    else if hovered == index { hovered = nil }
+                }
                 .accessibilityLabel(item.1)
                 .accessibilityIdentifier("glass-choice-" + label + "-" + item.1)
                 .accessibilityAddTraits(value == item.0 ? .isSelected : [])
@@ -112,7 +116,8 @@ private struct GlassToolChoice<Value: Hashable>: View {
 
     private func show() {
         guard enabled, !options.isEmpty else { return }
-        highlighted = selectedIndex ?? 0
+        hovered = nil
+        keyboardIndex = selectedIndex ?? 0
         pressed = nil
         committing = false
         open = true
@@ -120,26 +125,27 @@ private struct GlassToolChoice<Value: Hashable>: View {
 
     private func close() {
         open = false
+        keyboardIndex = nil; hovered = nil
         pressed = nil
         committing = false
     }
 
     private func commit(_ index: Int) {
         guard enabled, options.indices.contains(index) else { return }
-        highlighted = index
+        keyboardIndex = index; hovered = nil
         value = options[index].0
         committing = true
     }
 
     private func keyDown(_ event: NSEvent) -> Bool {
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty, !options.isEmpty else { return false }
-        let current = highlighted ?? selectedIndex ?? 0
+        let current = highlighted ?? 0
         switch Int(event.keyCode) {
         case kVK_Escape, kVK_Tab: close()
-        case kVK_DownArrow: highlighted = min(options.count - 1, current + 1)
-        case kVK_UpArrow: highlighted = max(0, current - 1)
-        case kVK_Home: highlighted = 0
-        case kVK_End: highlighted = options.count - 1
+        case kVK_DownArrow: keyboardIndex = min(options.count - 1, current + 1)
+        case kVK_UpArrow: keyboardIndex = max(0, current - 1)
+        case kVK_Home: keyboardIndex = 0
+        case kVK_End: keyboardIndex = options.count - 1
         case kVK_Return, kVK_Space, kVK_ANSI_KeypadEnter: commit(current)
         default: return false
         }

@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+private enum OptionMainFrameKey: EnvironmentKey {
+    static let defaultValue: (() -> CGRect?)? = nil
+}
+
+extension EnvironmentValues {
+    /// Screen coordinates, read when the popup is placed so moving the bars keeps the menu clear.
+    var captureOptionMainFrame: (() -> CGRect?)? {
+        get { self[OptionMainFrameKey.self] }
+        set { self[OptionMainFrameKey.self] = newValue }
+    }
+}
+
 /// A native popover adds its own opaque material behind a custom glass surface.
 /// Anchor a transparent child panel to the button so the shared plate can sample the scene.
 @MainActor final class CaptureGlassPopoverPanel: MediaCapturePanel {
@@ -15,14 +27,13 @@ import SwiftUI
 struct CaptureGlassPopover<Options: View>: NSViewRepresentable {
     let title: String
     let options: Options
-    var prefersBelow = false
     var handleKey: ((NSEvent) -> Bool)? = nil
     let dismiss: () -> Void
 
     func makeNSView(context: Context) -> Anchor { Anchor() }
     func updateNSView(_ anchor: Anchor, context: Context) {
         anchor.configure(options, title: title, scheme: context.environment.colorScheme,
-                         prefersBelow: prefersBelow, handleKey: handleKey,
+                         mainFrame: context.environment.captureOptionMainFrame, handleKey: handleKey,
                          backdrop: context.environment.captureOptionBackdrop, dismiss: dismiss)
     }
     static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.close() }
@@ -31,7 +42,7 @@ struct CaptureGlassPopover<Options: View>: NSViewRepresentable {
         private let placement = GlassPopoverPlacement()
         private var title = ""
         private var popup: CaptureGlassPopoverPanel?
-        private var prefersBelow = false
+        private var mainFrame: (() -> CGRect?)?
         private var handleKey: ((NSEvent) -> Bool)?
         private var hosting: NSHostingView<GlassPopoverContent<Options>>?
         private var dismiss: (() -> Void)?
@@ -41,10 +52,10 @@ struct CaptureGlassPopover<Options: View>: NSViewRepresentable {
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        func configure(_ options: Options, title: String, scheme: ColorScheme, prefersBelow: Bool,
+        func configure(_ options: Options, title: String, scheme: ColorScheme, mainFrame: (() -> CGRect?)?,
                        handleKey: ((NSEvent) -> Bool)?, backdrop: (() -> CaptureGlassBackdrop?)?,
                        dismiss: @escaping () -> Void) {
-            self.prefersBelow = prefersBelow
+            self.mainFrame = mainFrame
             self.handleKey = handleKey
             popup?.handleKey = handleKey
             self.title = title
@@ -88,12 +99,20 @@ struct CaptureGlassPopover<Options: View>: NSViewRepresentable {
             guard size.width > 0, size.height > 0 else { return }
             let anchor = parent.convertToScreen(convert(bounds, to: nil))
             let available = screen.visibleFrame.insetBy(dx: CaptureChromeLayout.margin, dy: CaptureChromeLayout.margin)
-            let above = available.maxY - anchor.maxY
-            let below = anchor.minY - available.minY
+            let x = min(max(anchor.midX - size.width / 2, available.minX), available.maxX - size.width).rounded()
+            // Open away from the main toolbar. Near a screen edge, clear both bars
+            // before placing the menu on the other side of the stack.
+            let main = mainFrame?()
+            let prefersBelow = main.map { $0.midY > anchor.midY } ?? false
+            var top = anchor.maxY, bottom = anchor.minY
+            if let main, main.maxX > x, main.minX < x + size.width {
+                if prefersBelow { top = max(top, main.maxY + CaptureChromeLayout.gap) }
+                else { bottom = min(bottom, main.minY - CaptureChromeLayout.gap) }
+            }
+            let above = available.maxY - top, below = bottom - available.minY
             let pointUp = prefersBelow ? (below >= size.height || below > above)
                                        : (above < size.height && below > above)
-            let x = min(max(anchor.midX - size.width / 2, available.minX), available.maxX - size.width).rounded()
-            let y = pointUp ? anchor.minY - size.height : anchor.maxY
+            let y = pointUp ? bottom - size.height : top
             let frame = NSRect(x: x, y: min(max(y, available.minY), available.maxY - size.height).rounded(),
                                width: ceil(size.width), height: ceil(size.height))
             placement.set(pointUp: pointUp, arrowX: anchor.midX - x - GlassPopoverPlacement.margin)

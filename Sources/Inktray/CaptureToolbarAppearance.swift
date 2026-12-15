@@ -24,11 +24,12 @@ extension CaptureMainToolbarItem {
 }
 
 enum CaptureGlassPalette {
-    static func plateFill(dark: Bool, accessible: Bool) -> Color {
-        if accessible { return Color(white: dark ? 0.18 : 0.94) }
-        let tint = dark ? Color(red: 0.18, green: 0.19, blue: 0.21)
-                        : Color(red: 0.96, green: 0.97, blue: 0.98)
-        return tint.opacity(0.72)
+    static func plateTint(dark: Bool) -> LinearGradient {
+        let tint: Color = dark ? Color(white: 0.10) : .white
+        return LinearGradient(colors: [tint.opacity(dark ? 0.48 : 0.14),
+                                       tint.opacity(dark ? 0.54 : 0.06),
+                                       tint.opacity(dark ? 0.44 : 0.21)],
+                              startPoint: .top, endPoint: .bottom)
     }
 
     static func selectedInk(dark: Bool, increasedContrast: Bool) -> Color {
@@ -74,14 +75,25 @@ enum CaptureGlassPalette {
     }
 }
 
+private enum ToolbarIconCatalogKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var useToolbarIconCatalog: Bool {
+        get { self[ToolbarIconCatalogKey.self] }
+        set { self[ToolbarIconCatalogKey.self] = newValue }
+    }
+}
+
 struct CaptureSkinGlyph: View {
+    @Environment(\.useToolbarIconCatalog) private var useCatalog
     let symbol: String
     var size: CGFloat = AppStyle.Size.icon
     var selected = false
     @Environment(\.captureToolbarSkin) private var skin
     @Environment(\.colorScheme) private var scheme
     var body: some View {
-        if skin == .cat, let image = CaptureToolbarArt.cat(symbol, dark: scheme == .dark && !selected) {
+        if useCatalog {
+            InterfaceIcon(symbol: symbol, size: size)
+        } else if skin == .cat, let image = CaptureToolbarArt.cat(symbol, dark: scheme == .dark && !selected) {
             Image(nsImage: image).resizable().frame(width: size, height: size).accessibilityHidden(true)
         } else if skin == .glass && symbol == "scroll" {
             Image(nsImage: CaptureToolbarArt.scrollCapture)
@@ -101,48 +113,65 @@ struct CaptureSkinGlyph: View {
     }
 }
 
+/// Commands such as Copy, Pause and Stop never have persistent selection.
+/// The same semantic state drives both the drawing and VoiceOver.
+enum CaptureButtonRole {
+    case action
+    case tool(active: Bool)
+    case toggle(on: Bool)
+    case popover(open: Bool)
+
+    var isSelected: Bool {
+        switch self {
+        case .action: false
+        case .tool(let active), .toggle(let active), .popover(let active): active
+        }
+    }
+}
+
 struct CaptureChromeButton: View {
     let symbol: String, title: String
-    var selected = false
-    var hovered: Bool? = nil
+    var role: CaptureButtonRole = .action
+    var text: String?
     var targetSize: CGFloat = AppStyle.Size.iconButton
     var targetWidth: CGFloat?
     var action: () -> Void
+
     var body: some View {
         Button(action: action) {
-            CaptureSkinGlyph(symbol: symbol, selected: selected)
-                .frame(width: targetWidth ?? targetSize, height: targetSize).contentShape(Rectangle())
+            HStack(spacing: AppStyle.Space.xs) {
+                CaptureSkinGlyph(symbol: symbol, selected: role.isSelected)
+                if let text { Text(text).lineLimit(1) }
+            }
+            .padding(.horizontal, text == nil ? 0 : AppStyle.Space.sm)
+            .frame(width: text == nil ? targetWidth ?? targetSize : nil, height: targetSize)
+            .contentShape(Rectangle())
         }
-        .captureToolbarButton(selected: selected, hovered: hovered)
+        .captureToolbarButton(role: role)
         .help(title).accessibilityLabel(title)
     }
 }
 
 extension View {
-    func captureToolbarButton(selected: Bool = false, hovered: Bool? = nil) -> some View {
-        modifier(CaptureToolbarButtonAppearance(selected: selected, hovered: hovered))
-            .accessibilityAddTraits(selected ? .isSelected : [])
+    func captureToolbarButton(role: CaptureButtonRole = .action) -> some View {
+        modifier(CaptureToolbarButtonAppearance(selected: role.isSelected))
+            .appControlFocus(radius: AppStyle.Radius.control)
+            .accessibilityAddTraits(role.isSelected ? .isSelected : [])
     }
 }
 
-private typealias SkinButtonState<Value> = SwiftUI.State<Value>
 private struct CaptureToolbarButtonAppearance: ViewModifier {
     let selected: Bool
-    let hovered: Bool?
     @Environment(\.captureToolbarSkin) private var skin
     @Environment(\.captureToolbarControls) private var controls
-    @SkinButtonState private var inside = false
 
     func body(content: Content) -> some View {
         if skin == .system {
-            content.buttonStyle(IconButtonStyle(selected: selected, hovered: hovered))
+            content.buttonStyle(IconButtonStyle(selected: selected))
         } else if skin == .glass && controls.isOptionBar {
-            content.buttonStyle(CaptureGlassOptionButtonStyle(selected: selected, externalHover: hovered))
-                .interactivePointer()
+            content.buttonStyle(CaptureGlassOptionButtonStyle(selected: selected)).interactivePointer()
         } else {
-            content.buttonStyle(CaptureStyledButton(skin: skin, selected: selected, hovered: hovered ?? inside))
-                .onHover { if hovered == nil { inside = $0 } }
-                .interactivePointer()
+            content.buttonStyle(CaptureStyledButton(skin: skin, selected: selected)).interactivePointer()
         }
     }
 }
@@ -150,7 +179,7 @@ private struct CaptureToolbarButtonAppearance: ViewModifier {
 private struct CaptureStyledButton: ButtonStyle {
     let skin: CaptureSkin
     let selected: Bool
-    let hovered: Bool
+    @GlassState private var hovered = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -158,7 +187,7 @@ private struct CaptureStyledButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let cat = skin == .cat
         let dark = scheme == .dark, increased = contrast == .increased
-        let shape = RoundedRectangle(cornerRadius: cat ? AppStyle.Radius.control : 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cat ? AppStyle.Radius.control : AppStyle.Size.iconButton / 2, style: .continuous)
         configuration.label.foregroundStyle(selected && !cat ? CaptureGlassPalette.selectedInk(dark: dark, increasedContrast: increased) : Color.primary)
             .background {
                 if selected && cat {
@@ -166,11 +195,12 @@ private struct CaptureStyledButton: ButtonStyle {
                                                       Color(red: 0.91, green: 0.66, blue: 0.42)], startPoint: .top, endPoint: .bottom))
                         .overlay { shape.strokeBorder(Color.brown.opacity(0.45), lineWidth: 0.75) }
                 } else if selected {
-                    Capsule().fill(CaptureGlassPalette.restingFill(dark: dark, increasedContrast: increased)).frame(height: 22)
-                } else if configuration.isPressed || hovered {
+                    shape.fill(CaptureGlassPalette.restingFill(dark: dark, increasedContrast: increased))
+                } else if enabled && (configuration.isPressed || hovered) {
                     shape.fill(Color.primary.opacity(configuration.isPressed ? 0.17 : 0.075))
                 }
             }
+            .onToolbarHover { hovered = $0 }
             .opacity(enabled ? 1 : 0.35)
     }
 }

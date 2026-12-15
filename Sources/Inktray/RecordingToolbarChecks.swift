@@ -166,6 +166,7 @@ import Vision
             }
             guard let popup, screen.visibleFrame.contains(popup.frame) else { throw failure("录制下拉菜单超出屏幕。") }
             try await settle()
+            guard !popup.frame.intersects(primary.frame) else { throw failure("录制下拉菜单遮住了主操作栏。") }
             let roi = primary.frame.union(options.frame).union(popup.frame).insetBy(dx: -8, dy: -8).intersection(fixture.frame)
             let image = try await pixels(in: roi, screen: screen, windows: [fixture, primary, options, popup])
             try save(image, to: directory.appendingPathComponent(name + "-effect-options.png"))

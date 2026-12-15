@@ -38,26 +38,24 @@ struct CaptureGlassToolRow: View {
         var x = cellWidth / 2
         for item in items {
             result[item] = x
-            x += cellWidth + 2 + (item == .shape ? 10 : 0)
+            x += cellWidth + CaptureChromeLayout.buttonSpacing + (item == .shape ? CaptureChromeLayout.disclosureWidth : 0)
         }
         return result
     }
 
     var body: some View {
-        HStack(spacing: 2 * scale) {
+        HStack(spacing: CaptureChromeLayout.buttonSpacing * scale) {
             ForEach(items) { item in
                 if item == .shape {
-                    HStack(spacing: -2 * scale) {
+                    HStack(spacing: 0) {
                         hit(item)
-                        CaptureToolbarMenu(title: "选择形状") {
+                        CaptureToolbarMenu(title: "选择形状", targetWidth: CaptureChromeLayout.disclosureWidth * scale) {
                             Button("矩形") { chooseShape(.rectangle) }
                             Button("椭圆") { chooseShape(.ellipse) }
                         } label: {
-                            Color.clear.frame(width: 12, height: 28).contentShape(Rectangle())
+                            Color.clear.frame(width: CaptureChromeLayout.disclosureWidth * scale, height: AppStyle.Size.iconButton).contentShape(Rectangle())
                         }
-                        .frame(width: 12 * scale)
                     }
-                    .frame(width: (cellWidth + 10) * scale)
                 } else { hit(item) }
             }
         }
@@ -67,7 +65,7 @@ struct CaptureGlassToolRow: View {
                 let positions = centers
                 let target = (pressed ?? selected).flatMap { positions[$0] }
                 let request = GlassLensRequest(target: target, held: pressed != nil, scrub: scrubX, generation: pressGeneration)
-                GlassToolDisplay(items: items, centers: positions, disclosureX: positions[.shape].map { $0 + cellWidth / 2 + 4 },
+                GlassToolDisplay(items: items, centers: positions, disclosureX: positions[.shape].map { $0 + (cellWidth + CaptureChromeLayout.disclosureWidth) / 2 },
                                  ellipse: ellipse, request: request, scale: scale,
                                  cellWidth: cellWidth, rowOrigin: geometry.frame(in: .named("capture-glass-bar")).origin,
                                  backdrop: backdrop)
@@ -128,7 +126,8 @@ private struct GlassSegmentInput: NSViewRepresentable {
             input?.release(y >= -10 && y <= bounds.height + 10)
         }
         override func becomeFirstResponder() -> Bool {
-            keyboardFocus = pressFraction == nil; needsDisplay = true
+            keyboardFocus = pressFraction == nil && NSApp.currentEvent?.type == .keyDown
+            needsDisplay = true
             return super.becomeFirstResponder()
         }
         override func resignFirstResponder() -> Bool { keyboardFocus = false; needsDisplay = true; return super.resignFirstResponder() }
@@ -174,19 +173,32 @@ private struct GlassToolDisplay: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     private var accent: Color { CaptureGlassPalette.selectedInk(dark: scheme == .dark, increasedContrast: contrast == .increased) }
-    private let bleed: CGFloat = 16
+    private let bleed = CGSize(width: CaptureChromeLayout.gap + 8, height: 7)
 
     var body: some View {
-        GlassMotionReader(request: request, stepExtent: cellWidth + 2) { x, lift, _ in
+        GlassMotionReader(request: request, stepExtent: cellWidth + CaptureChromeLayout.buttonSpacing) { x, lift, _, stretch in
             Canvas { context, size in
                 var row = context
-                row.translateBy(x: bleed, y: 0)
-                let area = CGRect(x: -bleed, y: 0, width: size.width, height: size.height)
+                row.translateBy(x: bleed.width, y: bleed.height)
+                let area = CGRect(x: -bleed.width, y: 0, width: size.width, height: size.height - 2 * bleed.height)
                 let rect = (request.target == nil ? nil : x).map { center -> CGRect in
-                    let size = CaptureGlassLens.size(CGSize(width: cellWidth + 8, height: cellWidth >= 46 ? 34 : 29), lift: lift)
-                    return CGRect(origin: CGPoint(x: center * scale - size.width / 2, y: area.midY - size.height / 2), size: size)
+                    let resting = CGSize(width: cellWidth + 8, height: cellWidth >= 46 ? 34 : 29)
+                    let raised = CaptureGlassLens.size(resting, lift: lift)
+                    // Leave room for both neighbours as the lens crosses the midpoint.
+                    let width = (raised.width + cellWidth * 0.12 * lift) * (1 + 0.12 * stretch * lift)
+                    // Keep the end caps centred without covering the grip or the next group.
+                    let x = center * scale
+                    let toEnd = min(x, size.width - 2 * bleed.width - x)
+                    let limit = max(resting.width, 2 * (toEnd + CaptureChromeLayout.gap))
+                    let extent = CGSize(width: min(width, limit), height: raised.height * (1 - 0.11 * stretch * lift))
+                    return CGRect(origin: CGPoint(x: x - extent.width / 2, y: area.midY - extent.height / 2), size: extent)
                 }
                 drawTools(row, in: area, lens: rect, lift: lift)
+                // The menu arrow has its own hit target. Keep it intact when the
+                // moving lens crosses the gap between the shape and pen tools.
+                if let disclosureX, let arrow = row.resolveSymbol(id: "disclosure") {
+                    row.draw(arrow, at: CGPoint(x: disclosureX * scale, y: area.midY))
+                }
             } symbols: {
                 ForEach(items) { item in
                     let symbol = item == .shape && ellipse ? "circle" : item.symbol
@@ -195,11 +207,11 @@ private struct GlassToolDisplay: View {
                 }
                 if disclosureX != nil {
                     CaptureSkinGlyph(symbol: "chevron.down", size: 12).foregroundStyle(.primary.opacity(0.75)).tag("disclosure")
-                    CaptureSkinGlyph(symbol: "chevron.down", size: 12).foregroundStyle(accent).tag("disclosure-lit")
                 }
             }
         }
-        .padding(.horizontal, -bleed)
+        .padding(.horizontal, -bleed.width)
+        .padding(.vertical, -bleed.height)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
 
@@ -213,20 +225,20 @@ private struct GlassToolDisplay: View {
             outer.clip(to: mask, style: FillStyle(eoFill: true))
         }
         func drawGlyphs(_ graphics: GraphicsContext, lit: Bool, zoom: CGFloat = 1) {
-            func glyph(_ key: String, at restingX: CGFloat) {
+            for item in items {
+                guard let restingX = centers[item] else { continue }
                 let x = restingX * scale
-                if lit, let lens, abs(x - lens.midX) > lens.width / 2 + 14 { return }
-                guard let symbol = context.resolveSymbol(id: lit ? key + "-lit" : key) else { return }
+                if lit, let lens, abs(x - lens.midX) > lens.width / 2 + 14 { continue }
+                let key = lit ? item.rawValue + "-lit" : item.rawValue
+                guard let symbol = context.resolveSymbol(id: key) else { continue }
                 var ink = graphics
-                let shift = lit ? (x - (lens?.midX ?? x)) * (zoom - 1) : 0
-                ink.translateBy(x: x + shift, y: area.midY)
-                ink.scaleBy(x: zoom, y: zoom)
+                ink.translateBy(x: x, y: area.midY)
+                if lit, let lens {
+                    let factor = CaptureGlassLens.glyphScale(offset: x - lens.midX, radius: lens.width / 2, zoom: zoom)
+                    ink.scaleBy(x: factor, y: factor)
+                }
                 ink.draw(symbol, at: .zero)
             }
-            for item in items {
-                if let x = centers[item] { glyph(item.rawValue, at: x) }
-            }
-            if let disclosureX { glyph("disclosure", at: disclosureX) }
         }
         drawGlyphs(outer, lit: false)
         guard let lens else { return }

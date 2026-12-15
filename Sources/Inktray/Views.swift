@@ -15,25 +15,13 @@ extension View {
     func interactivePointer() -> some View { modifier(InteractivePointer()) }
 }
 
-struct RootView: View {
-    @ObservedObject var model: AppModel
-    var body: some View {
-        Group {
-            if model.page == .settings { PreferencesView(model: model) }
-            else if model.page == .image, let document = model.document { EditorView(model: model, document: document) }
-            else { TranslationView(model: model) }
-        }.tint(AppStyle.accent)
-    }
-}
-
 struct IconButton: View {
     let symbol: String, title: String
     var selected = false
-    var hovered: Bool? = nil
     var action: () -> Void
     var body: some View {
         Button(action: action) { InterfaceIcon(symbol: symbol).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).contentShape(Rectangle()) }
-            .buttonStyle(IconButtonStyle(selected: selected, hovered: hovered))
+            .buttonStyle(IconButtonStyle(selected: selected))
             .appControlFocus(radius: AppStyle.Radius.control).help(title).accessibilityLabel(title)
     }
 }
@@ -43,17 +31,14 @@ struct IconButton: View {
 /// states differ in both shape fill and icon color, never color alone.
 struct IconButtonStyle: ButtonStyle {
     var selected = false
-    var hovered: Bool? = nil
     func makeBody(configuration: Configuration) -> some View {
-        IconButtonBody(configuration: configuration, selected: selected, hovered: hovered)
+        IconButtonBody(configuration: configuration, selected: selected)
     }
     private struct IconButtonBody: View {
         let configuration: ButtonStyleConfiguration
         let selected: Bool
-        let hovered: Bool?
         @Environment(\.isEnabled) private var enabled
-        @ViewState private var hovering = false
-        private var isHovered: Bool { hovered ?? hovering }
+        @ViewState private var isHovered = false
         var body: some View {
             let active = enabled && (isHovered || configuration.isPressed)
             configuration.label
@@ -61,8 +46,8 @@ struct IconButtonStyle: ButtonStyle {
                 .background(fill, in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
                 .opacity(enabled ? 1 : 0.35)
                 .pointerStyle(enabled ? .link : .default)
-                .onHover { if hovered == nil { hovering = $0 } }
-                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .onToolbarHover { isHovered = $0 }
+                .animation(isHovered ? .easeOut(duration: 0.08) : nil, value: isHovered)
                 .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
         }
         private var fill: Color {
@@ -75,14 +60,17 @@ struct IconButtonStyle: ButtonStyle {
 
 /// The same hover surface for menu buttons, which cannot take a ButtonStyle.
 struct IconHoverBackground: ViewModifier {
+    @Environment(\.captureToolbarSkin) private var skin
     @Environment(\.isEnabled) private var enabled
     @ViewState private var hovering = false
     func body(content: Content) -> some View {
         content
             .pointerStyle(enabled ? .link : .default)
-            .background(Color.primary.opacity(enabled && hovering ? 0.08 : 0), in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
+            .background(Color.primary.opacity(enabled && hovering ? 0.08 : 0),
+                        in: RoundedRectangle(cornerRadius: skin == .glass ? AppStyle.Size.iconButton / 2 : AppStyle.Radius.control,
+                                             style: .continuous))
+            .onToolbarHover { hovering = $0 }
+            .animation(hovering ? .easeOut(duration: 0.08) : nil, value: hovering)
     }
 }
 struct InlineNotice: View {
@@ -357,17 +345,16 @@ struct EditorView: View {
             InlineNotice(model: model).padding(.horizontal, AppStyle.Space.lg)
             ZStack(alignment:.bottom) {
                 ImageCanvas(document:document)
-                VStack(spacing: AppStyle.Space.sm) {
-                    AnnotationOptions(document:document)
-                    HStack(spacing:3) {
+                VStack(spacing: CaptureChromeLayout.gap) {
+                    CaptureAnnotationOptionsView(document: document)
+                    CaptureToolbar(skin: model.settings.captureToolbarSkin, placement: .editor) {
                         MarkTools(document:document)
-                        Divider().frame(height:22)
+                        CaptureToolbarDivider()
                         CaptureChromeButton(symbol:"text.viewfinder",title:"识别文字") { model.recognize() }.disabled(model.isBusy)
                         CaptureChromeButton(symbol:"character.bubble",title:"截图翻译") { model.recognize(thenTranslate:true) }.disabled(model.isBusy)
                         CaptureChromeButton(symbol:"square.and.arrow.down",title:"保存图片") { model.saveImage() }
                         CaptureChromeButton(symbol:"document.on.document",title:"复制图片") { model.copyImage() }
                     }
-                    .modifier(EditorToolbarSurface())
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("editor-annotation-toolbar")
                 }.padding(.bottom, AppStyle.Space.lg)
@@ -385,25 +372,10 @@ struct EditorView: View {
         .modifier(KeyboardFocusPresentation())
     }
 }
-private struct EditorToolbarSurface: ViewModifier {
-    @Environment(\.captureToolbarSkin) private var skin
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if skin == .system {
-            content.padding(AppStyle.Space.sm)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous).stroke(Color.primary.opacity(0.08)))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        } else {
-            content.padding(.horizontal, 9).padding(.vertical, skin == .glass ? 1 : 7)
-                .modifier(CaptureToolbarSurface(cornerRadius: AppStyle.Radius.panel))
-        }
-    }
-}
-
 struct MarkTools: View {
     @ObservedObject var document: ImageDocument
     var includeCrop = true
+    var showsToolSelection = true
     @Environment(\.captureToolbarSkin) private var skin
 
     private static let drawingItems = CaptureMainToolbarItem.annotationItems.filter { $0.markTool != nil }
@@ -412,21 +384,22 @@ struct MarkTools: View {
         Group {
             if skin == .glass {
                 CaptureGlassToolRow(items: Self.drawingItems, cellWidth: 39, scale: 1,
-                                    selected: document.tool == .ellipse ? .shape : Self.drawingItems.first { $0.markTool == document.tool },
+                                    selected: !showsToolSelection ? nil : document.tool == .ellipse ? .shape : Self.drawingItems.first { $0.markTool == document.tool },
                                     ellipse: document.tool == .ellipse,
                                     choose: { item in
                                         if item == .shape && document.tool == .ellipse { return }
                                         if let tool = item.markTool { document.tool = tool }
                                     }, chooseShape: { document.tool = $0 })
                     .coordinateSpace(name: "capture-glass-bar")
+                    .padding(.horizontal, CaptureChromeLayout.gap)
             } else {
-                ForEach(Self.drawingItems) { CaptureAnnotationButton(document: document, item: $0) }
+                ForEach(Self.drawingItems) { CaptureAnnotationButton(document: document, item: $0, showsToolSelection: showsToolSelection) }
             }
             if includeCrop {
                 CaptureChromeButton(symbol: MarkTool.crop.symbol, title: MarkTool.crop.title,
-                                    selected: document.tool == .crop) { document.tool = .crop }
+                                    role: .tool(active: document.tool == .crop)) { document.tool = .crop }
             }
-            Divider().frame(height: 22)
+            CaptureToolbarDivider()
             CaptureAnnotationButton(document: document, item: .undo)
             CaptureAnnotationButton(document: document, item: .redo)
         }
@@ -434,7 +407,6 @@ struct MarkTools: View {
 }
 struct AnnotationOptions: View {
     @ObservedObject var document: ImageDocument
-    var captureChrome = false
     @Environment(\.captureToolbarSkin) private var skin
     var body: some View {
         if document.tool != .select && document.tool != .crop {
@@ -452,7 +424,7 @@ struct AnnotationOptions: View {
                     }
                 } else {
                     if document.tool == .text {
-                        CaptureChromeButton(symbol: "bold", title: "文字粗体", selected: document.textBold,
+                        CaptureChromeButton(symbol: "bold", title: "文字粗体", role: .toggle(on: document.textBold),
                                             targetSize: 24, targetWidth: skin == .glass ? 34 : nil) {
                             document.textBold.toggle()
                         }
@@ -467,7 +439,7 @@ struct AnnotationOptions: View {
                 }
             }
             .padding(.horizontal, AppStyle.Space.md).padding(.vertical, AppStyle.Space.sm)
-            .modifier(AnnotationOptionsSurface(captureChrome: captureChrome))
+            .modifier(CaptureToolbarSurface(isOptionBar: true))
         }
     }
 
@@ -497,7 +469,7 @@ private struct AnnotationColorSwatches: View {
                             if down { pressed = index }
                             else if pressed == index { pressed = nil }
                         })
-                        .onHover { over in
+                        .onToolbarHover { over in
                             if over { hovered = index }
                             else if hovered == index { hovered = nil }
                         }
@@ -549,14 +521,5 @@ private struct GlassSwatchButtonStyle: ButtonStyle {
         configuration.label
             .background { CaptureGlassOptionFace(selected: false, pressed: false, hovered: hovered && !configuration.isPressed) }
             .onChange(of: configuration.isPressed) { _, down in onPress(down) }
-    }
-}
-
-private struct AnnotationOptionsSurface: ViewModifier {
-    let captureChrome: Bool
-    @Environment(\.captureToolbarSkin) private var skin
-    @ViewBuilder func body(content: Content) -> some View {
-        if captureChrome || skin != .system { content.modifier(CaptureToolbarSurface(isOptionBar: true)) }
-        else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel)).shadow(color: .black.opacity(0.07), radius: 8, y: 3) }
     }
 }

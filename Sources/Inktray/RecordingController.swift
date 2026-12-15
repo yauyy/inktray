@@ -531,7 +531,8 @@ import UniformTypeIdentifiers
         panel.contentView = canvas
         annotationPanel = panel; annotationCanvas = canvas
         let options = makeControlPanel(title: "录制标注选项")
-        options.contentView = toolbarHost(CaptureAnnotationOptionsView(document: annotationDocument, skinOverride: toolbarSkin, floatingPanel: true))
+        options.contentView = toolbarHost(CaptureAnnotationOptionsView(document: annotationDocument, skinOverride: toolbarSkin,
+            floatingPanel: true, mainToolbarFrame: { [weak self] in self?.panel?.frame }))
         annotationOptionsPanel = options
     }
 

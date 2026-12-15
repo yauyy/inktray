@@ -4,6 +4,10 @@ import SwiftUI
 /// All coordinates are local to the flipped capture view, never screen pixels.
 enum CaptureChromeLayout {
     static let gap: CGFloat = 6
+    static let buttonSpacing: CGFloat = 2
+    static let disclosureWidth: CGFloat = 10
+    static let rowHeight = AppStyle.Size.iconButton + 2 * AppStyle.Space.sm
+    static func gripWidth(_ skin: CaptureSkin) -> CGFloat { skin == .cat ? 34 : 16 }
     static let selectionGap: CGFloat = 10
     static let margin: CGFloat = 8
     static let glassExpansionInset: CGFloat = 4.5
@@ -19,24 +23,25 @@ enum CaptureChromeLayout {
 
     static func toolbarSize(configuration: CaptureToolbarConfiguration, skin: CaptureSkin = .system) -> CGSize {
         let items = configuration.visibleMainItems
-        // Fixed 16 pt drag handle, 32 pt More button, 8 pt horizontal padding.
-        let contentWidth = items.reduce(CGFloat(0)) { $0 + ($1 == .shape ? 42 : 32) }
-        let systemWidth = 16 + contentWidth + 32 + 16 + CGFloat(items.count + 1) * 2
-        switch skin {
-        case .system: return CGSize(width: systemWidth, height: 48)
-        case .cat: return CGSize(width: systemWidth + 18, height: 48)
-        case .glass:
-            return CGSize(width: glassWidth(items: items, cell: 50) + 2 * glassExpansionInset, height: 48)
+        let width: CGFloat
+        if skin == .glass {
+            width = glassWidth(items: items, cell: 50) + 2 * glassExpansionInset
+        } else {
+            let buttons = CGFloat(items.count + 1) // includes More
+            width = gripWidth(skin) + buttons * (AppStyle.Size.iconButton + buttonSpacing)
+                + (items.contains(.shape) ? disclosureWidth : 0) + 2 * AppStyle.Space.sm
         }
+        return CGSize(width: width, height: rowHeight)
     }
 
     static func glassWidth(items: [CaptureMainToolbarItem], cell: CGFloat) -> CGFloat {
         let groups = CaptureToolbarRun.grouped(items).count
         let cells = items.reduce(CGFloat.zero) { total, item in
-            total + (item.isSkinDrawingTool ? cell : 32) + (item == .shape ? 10 : 0)
+            total + (item.isSkinDrawingTool ? cell : AppStyle.Size.iconButton) + (item == .shape ? disclosureWidth : 0)
         }
         // The groups share one background and one pair of outer insets.
-        return 16 + 32 + 16 + cells + CGFloat(items.count + 1) * 2 + CGFloat(groups - 1) * 4
+        let fixed = gripWidth(.glass) + AppStyle.Size.iconButton + 2 * AppStyle.Space.sm
+        return fixed + cells + CGFloat(items.count + 1) * buttonSpacing + CGFloat(groups - 1) * (gap - buttonSpacing)
     }
 
     static func sideSize(configuration: CaptureToolbarConfiguration) -> CGSize {
@@ -49,16 +54,6 @@ enum CaptureChromeLayout {
         let count = max(1, itemCount)
         let contentHeight = CGFloat(count) * sideButtonSize + CGFloat(count - 1) * gap
         return side.minY + (side.height - contentHeight) / 2 + sideButtonSize / 2 + CGFloat(radiusIndex) * (sideButtonSize + gap)
-    }
-
-    static func sideItem(at point: CGPoint, in side: CGRect, items: [CaptureSideToolbarItem]) -> CaptureSideToolbarItem? {
-        let half = sideButtonSize / 2
-        guard side.contains(point) else { return nil }
-        return items.enumerated().first { index, _ in
-            let centerY = radiusButtonCenterY(side: side, radiusIndex: index, itemCount: items.count)
-            return CGRect(x: side.midX - half, y: centerY - half,
-                          width: sideButtonSize, height: sideButtonSize).contains(point)
-        }?.element
     }
 
     static func radius(side: CGRect, bounds: CGRect, radiusIndex: Int = 0, itemCount: Int = sideButtonCount) -> CGRect {
@@ -263,34 +258,6 @@ extension EnvironmentValues {
     }
 }
 
-struct CaptureFloatingToolbar<Controls: View>: View {
-    let skin: CaptureSkin
-    var message: String? = nil
-    var messageWidth: CGFloat? = nil
-    var spacing: CGFloat = 2
-    @ViewBuilder let controls: Controls
-
-    var body: some View {
-        let glass = skin == .glass
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: spacing) { controls }
-                .frame(height: glass ? CaptureChromeLayout.glassTrackHeight : nil)
-                .frame(minHeight: AppStyle.Size.iconButton)
-            if let message {
-                Text(message).font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: messageWidth, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4).padding(.bottom, glass ? 6 : 2)
-            }
-        }
-        .padding(.horizontal, AppStyle.Space.sm).padding(.vertical, glass ? 0 : AppStyle.Space.sm)
-        .modifier(CaptureToolbarSurface(glassCornerRadius: message == nil ? nil : 14))
-        .modifier(CaptureFloatingToolbarInsets())
-        .environment(\.captureToolbarSkin, skin)
-        .fixedSize()
-    }
-}
-
 struct CaptureToolbarSurface: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -371,34 +338,28 @@ struct CaptureGlassPlate<S: InsettableShape>: View {
         }.accessibilityHidden(true)
     }
 
-    private var material: some View {
+    @ViewBuilder private var material: some View {
         let dark = scheme == .dark
-        let accessible = reduceTransparency || contrast == .increased
-        return ZStack {
-            // WindowServer adapts native glass separately for each host. Give every rail
-            // the same translucent body and let its rim refract the scene.
-            shape.fill(CaptureGlassPalette.plateFill(dark: dark, accessible: accessible))
-            if !accessible {
-                Group {
-                    if #available(macOS 26, *) {
-                        Color.clear.glassEffect(.clear, in: shape)
-                    } else {
-                        shape.fill(.thinMaterial)
-                    }
+        if reduceTransparency || contrast == .increased {
+            shape.fill(Color(white: dark ? 0.18 : 0.94))
+                .overlay {
+                    shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.60), .white.opacity(0.07), .black.opacity(0.42)],
+                                                      startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
                 }
-                .mask {
-                    ZStack {
-                        shape.fill(.white.opacity(0.12))
-                        shape.strokeBorder(lineWidth: 1.75).blur(radius: 0.5)
-                    }
+        } else {
+            ZStack {
+                // Let the system sample the background across the whole plate.
+                // Tint above the material so its blur and refraction see the original colours.
+                if #available(macOS 26, *) {
+                    Color.clear.glassEffect(.regular, in: shape).opacity(0.93)
+                } else {
+                    shape.fill(.thinMaterial)
                 }
+                shape.fill(CaptureGlassPalette.plateTint(dark: dark))
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(dark ? 0.33 : 0.52), .clear,
+                                                           .black.opacity(0.08), .clear, .white.opacity(dark ? 0.20 : 0.38)],
+                                                  startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.65)
             }
-            shape.strokeBorder(
-                LinearGradient(colors: [.white.opacity(accessible ? 0.60 : dark ? 0.38 : 0.66),
-                                        .white.opacity(0.07), .black.opacity(accessible ? 0.42 : 0.16)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                lineWidth: accessible ? 1 : 0.75
-            )
         }
     }
 }
@@ -406,6 +367,7 @@ struct CaptureGlassPlate<S: InsettableShape>: View {
 struct CaptureToolbarMenu<Items: View, MenuLabel: View>: View {
     let title: String
     var indicator: Visibility = .hidden
+    var targetWidth: CGFloat?
     @ViewBuilder let items: Items
     @ViewBuilder let label: MenuLabel
 
@@ -415,7 +377,10 @@ struct CaptureToolbarMenu<Items: View, MenuLabel: View>: View {
             .menuIndicator(indicator)
             .fixedSize()
             .tint(Color.primary.opacity(0.75))
+            .frame(width: targetWidth, height: AppStyle.Size.iconButton)
+            .contentShape(Rectangle())
             .modifier(IconHoverBackground())
+            .appControlFocus(radius: AppStyle.Radius.control)
             .help(title)
             .accessibilityLabel(title)
     }
@@ -426,16 +391,16 @@ struct CaptureToolbarOverflowMenu<Items: View>: View {
     @ViewBuilder let items: Items
 
     var body: some View {
-        CaptureToolbarMenu(title: title) { items } label: {
+        CaptureToolbarMenu(title: title, targetWidth: AppStyle.Size.iconButton) { items } label: {
             CaptureToolbarMenuIcon(symbol: "ellipsis")
                 .frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
                 .contentShape(Rectangle())
         }
-        .frame(width: AppStyle.Size.iconButton)
     }
 }
 
 struct CaptureToolbarMenuIcon: View {
+    @Environment(\.useToolbarIconCatalog) private var useCatalog
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.captureToolbarSkin) private var skin
     let symbol: String
@@ -444,7 +409,9 @@ struct CaptureToolbarMenuIcon: View {
     var body: some View {
         // The native borderless menu captures its label as an AppKit image.
         let color = (colorScheme == .dark ? NSColor.white : .black).withAlphaComponent(0.75)
-        if skin == .cat, let art = CaptureToolbarArt.cat(symbol, dark: colorScheme == .dark) {
+        if useCatalog {
+            Image(nsImage: InterfaceIcons.image(symbol: symbol, size: size, color: color))
+        } else if skin == .cat, let art = CaptureToolbarArt.cat(symbol, dark: colorScheme == .dark) {
             Image(nsImage: art).resizable().frame(width: size, height: size)
         } else if skin == .glass {
             Image(systemName: symbol).font(.system(size: size - 1, weight: .medium)).frame(width: size, height: size)
@@ -482,21 +449,22 @@ struct CaptureAnnotationButton: View {
 
     var body: some View {
         if item == .shape {
-            HStack(spacing: -2) {
+            HStack(spacing: 0) {
                 CaptureChromeButton(symbol: document.tool == .ellipse ? "circle" : "rectangle", title: "形状",
-                           selected: showsToolSelection && [.rectangle, .ellipse].contains(document.tool)) {
+                           role: .tool(active: showsToolSelection && [.rectangle, .ellipse].contains(document.tool))) {
                     selectShape(document.tool == .ellipse ? .ellipse : .rectangle)
                 }
-                CaptureToolbarMenu(title: "选择形状") {
+                CaptureToolbarMenu(title: "选择形状", targetWidth: CaptureChromeLayout.disclosureWidth) {
                     Button("矩形") { selectShape(.rectangle) }
                     Button("椭圆") { selectShape(.ellipse) }
                 } label: {
                     CaptureToolbarMenuIcon(symbol: "chevron.down", size: 12)
-                        .frame(width: 12, height: 28).contentShape(Rectangle())
+                        .frame(width: CaptureChromeLayout.disclosureWidth, height: AppStyle.Size.iconButton).contentShape(Rectangle())
                 }
-            }.frame(width: 42)
+            }
         } else {
-            CaptureChromeButton(symbol: item.symbol, title: item.title, selected: showsToolSelection && item.markTool == document.tool) {
+            CaptureChromeButton(symbol: item.symbol, title: item.title,
+                                role: item.markTool.map { .tool(active: showsToolSelection && $0 == document.tool) } ?? .action) {
                 onAnnotationToolSelected()
                 if let tool = item.markTool { document.tool = tool }
                 else if item == .undo { document.undo() }
@@ -513,7 +481,6 @@ struct CaptureAnnotationButton: View {
 
 @MainActor struct CaptureToolbarView: View {
     @ObservedObject var document: ImageDocument
-    let primary: CaptureAction
     let onAction: (CaptureAction) -> Void
     let onCancel: () -> Void
     var onDrag: (CGPoint, Bool) -> Void = { _, _ in }
@@ -538,12 +505,12 @@ struct CaptureAnnotationButton: View {
         let skin = skinOverride ?? inheritedSkin
         Group {
             if skin == .glass { glassBar }
-            else if skin == .cat {
+            else {
                 ViewThatFits(in: .horizontal) {
                     standardBar(skin).fixedSize(horizontal: true, vertical: false)
                     ScrollView(.horizontal) { standardBar(skin) }.scrollIndicators(.hidden)
                 }
-            } else { standardBar(skin) }
+            }
         }
         .modifier(CaptureSkinRoot(toolbar: skinOverride))
         .accessibilityElement(children: .contain)
@@ -551,21 +518,11 @@ struct CaptureAnnotationButton: View {
     }
 
     private func standardBar(_ skin: CaptureSkin) -> some View {
-        HStack(spacing: 2) {
-            if skin == .cat {
-                ZStack(alignment: .top) {
-                    CaptureDragHandle(onDrag: onDrag, onReset: onResetPosition).frame(width: 34, height: 32)
-                    if let cat = CaptureToolbarArt.perched {
-                        Image(nsImage: cat).resizable().scaledToFit().frame(width: 34, height: 15)
-                            .offset(y: -7).allowsHitTesting(false).accessibilityHidden(true)
-                    }
-                }
-            } else { CaptureDragHandle(onDrag: onDrag, onReset: onResetPosition).frame(width: 16, height: 32) }
+        CaptureToolbar(skin: skin, placement: .canvas) {
+            CaptureToolbarGrip(onDrag: onDrag, onReset: onResetPosition)
             ForEach(configuration.visibleMainItems) { regularItem($0) }
             moreMenu
         }
-        .padding(.horizontal, AppStyle.Space.sm).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(CaptureToolbarSurface())
     }
 
     @ViewBuilder private func regularItem(_ item: CaptureMainToolbarItem) -> some View {
@@ -574,7 +531,8 @@ struct CaptureAnnotationButton: View {
                                     onAnnotationToolSelected: onAnnotationToolSelected)
         } else {
             let isActive = item == .colorPicker && presentation.isColorPicking
-            CaptureChromeButton(symbol: item.symbol, title: isActive ? "取消取色" : item.title, selected: isActive) { perform(item) }
+            CaptureChromeButton(symbol: item.symbol, title: isActive ? "取消取色" : item.title,
+                                role: item == .colorPicker ? .toggle(on: isActive) : .action) { perform(item) }
         }
     }
 
@@ -613,37 +571,38 @@ struct CaptureAnnotationButton: View {
             let restingWidth = min(available, useWideCells ? wide : compact)
             let spread = min(inset, restingWidth * 0.02) * lift
             let scale = 1 + 2 * spread / max(1, restingWidth)
-            Group {
-                if available + 0.5 >= compact {
-                    glassRuns(runs, width: useWideCells ? 50 : 39, scale: scale)
-                } else {
-                    ScrollView(.horizontal) {
-                        GeometryReader { strip in
-                            // Expand about the visible plate center, including after horizontal scrolling.
-                            let left = strip.frame(in: .named("capture-glass-viewport")).minX
-                            glassRuns(runs, width: 39, scale: scale)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(height: 48)
-                                .offset(x: left * (scale - 1))
-                        }.frame(width: compact + 2 * spread, height: 48)
+            CaptureToolbar(skin: .glass, placement: .expandingCanvas(lift: lift)) {
+                Group {
+                    if available + 0.5 >= compact {
+                        glassRuns(runs, width: useWideCells ? 50 : 39, scale: scale)
+                    } else {
+                        ScrollView(.horizontal) {
+                            GeometryReader { strip in
+                                // Expand about the visible plate center, including after horizontal scrolling.
+                                let left = strip.frame(in: .named("capture-glass-viewport")).minX
+                                glassRuns(runs, width: 39, scale: scale)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(height: CaptureChromeLayout.rowHeight)
+                                    .offset(x: left * (scale - 1))
+                            }.frame(width: compact + 2 * spread, height: CaptureChromeLayout.rowHeight)
+                        }
+                        .coordinateSpace(name: "capture-glass-viewport")
+                        .scrollIndicators(.hidden)
+                        .clipShape(Capsule())
                     }
-                    .coordinateSpace(name: "capture-glass-viewport")
-                    .scrollIndicators(.hidden)
-                    .clipShape(Capsule())
                 }
+                .frame(width: restingWidth + 2 * spread, height: CaptureChromeLayout.rowHeight)
             }
-            .frame(width: restingWidth + 2 * spread, height: 48)
-            .modifier(CaptureToolbarSurface(glassTrackHeight: CaptureChromeLayout.glassTrackHeight + 1.6 * lift))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }.coordinateSpace(name: "capture-glass-bar")
     }
 
     private func glassRuns(_ runs: [CaptureToolbarRun], width: CGFloat, scale: CGFloat) -> some View {
-        HStack(spacing: 6 * scale) {
+        HStack(spacing: CaptureChromeLayout.gap * scale) {
             ForEach(runs) { run in
-                HStack(spacing: 2 * scale) {
+                HStack(spacing: CaptureChromeLayout.buttonSpacing * scale) {
                     if run.id == runs.first?.id {
-                        CaptureDragHandle(onDrag: onDrag, onReset: onResetPosition).frame(width: 16 * scale, height: 32)
+                        CaptureToolbarGrip(scale: scale, onDrag: onDrag, onReset: onResetPosition)
                     }
                     if run.isDrawing {
                         CaptureGlassToolRow(items: run.items, cellWidth: width, scale: scale, selected: selectedGlassTool,
@@ -716,12 +675,15 @@ struct CaptureAnnotationOptionsView: View {
     @ObservedObject var document: ImageDocument
     var skinOverride: CaptureSkin?
     var floatingPanel = false
+    var mainToolbarFrame: (() -> CGRect?)?
     var glassBackdrop: (() -> CaptureGlassBackdrop?)?
     var body: some View {
-        AnnotationOptions(document: document, captureChrome: true).fixedSize()
+        AnnotationOptions(document: document).fixedSize()
             .modifier(CaptureFloatingToolbarInsets(floating: floatingPanel))
+            .modifier(KeyboardFocusPresentation(navigationOnly: true))
             .coordinateSpace(name: "capture-option-bar")
             .environment(\.captureOptionBackdrop, glassBackdrop)
+            .environment(\.captureOptionMainFrame, mainToolbarFrame)
             .modifier(CaptureSkinRoot(toolbar: skinOverride))
     }
 }
@@ -739,12 +701,12 @@ struct CaptureSideToolbar: View {
         let controls = configuration.visibleSideItems.map(control)
         Group {
             if (skinOverride ?? inheritedSkin) == .glass {
-                CaptureGlassSideRail(controls: controls, hovered: presentation.hoveredSideItem, backdrop: glassBackdrop)
+                CaptureGlassSideRail(controls: controls, backdrop: glassBackdrop)
             } else {
                 VStack(spacing: CaptureChromeLayout.gap) {
                     ForEach(controls) { control in
-                        CaptureChromeButton(symbol: control.id.symbol, title: control.title, selected: control.selected,
-                                            hovered: presentation.hoveredSideItem == control.id, action: control.action)
+                        CaptureChromeButton(symbol: control.id.symbol, title: control.title, role: control.role,
+                                            action: control.action)
                             .disabled(!control.enabled)
                     }
                 }
@@ -753,12 +715,13 @@ struct CaptureSideToolbar: View {
             }
         }
         .modifier(CaptureSkinRoot(toolbar: skinOverride))
+        .modifier(KeyboardFocusPresentation(navigationOnly: true))
     }
 
     private func control(_ item: CaptureSideToolbarItem) -> CaptureSideControl {
         switch item {
         case .radius:
-            CaptureSideControl(id: item, title: item.title, selected: presentation.isRadiusPopoverPresented,
+            CaptureSideControl(id: item, title: item.title, role: .popover(open: presentation.isRadiusPopoverPresented),
                                enabled: !presentation.isRefreshing) {
                 presentation.isRadiusPopoverPresented.toggle()
             }
@@ -766,7 +729,7 @@ struct CaptureSideToolbar: View {
             CaptureSideControl(id: item, title: item.title) { onAction(.ocr) }
         case .translate:
             CaptureSideControl(id: item, title: presentation.translationActionTitle,
-                               selected: presentation.isTranslationOverlayVisible || presentation.isTranslating,
+                               role: .toggle(on: presentation.isTranslationOverlayVisible || presentation.isTranslating),
                                enabled: !presentation.isRefreshing && !presentation.isTranslating) {
                 onAction(.translate)
             }
@@ -781,49 +744,7 @@ struct CaptureSideToolbar: View {
 
 }
 
-@MainActor final class CaptureSideToolbarHost: NSHostingView<CaptureSideToolbar> {
-    private var hoverTracking: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let tracking = NSTrackingArea(rect: bounds, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited], owner: self)
-        addTrackingArea(tracking)
-        hoverTracking = tracking
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        setHoveredItem(NSEvent.pressedMouseButtons == 0 ? item(at: event.locationInWindow) : nil)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        clearHover()
-    }
-
-    func clearHover() { setHoveredItem(nil) }
-
-    func validateHover() {
-        guard let hovered = rootView.presentation.hoveredSideItem else { return }
-        if window.flatMap({ item(at: $0.mouseLocationOutsideOfEventStream) }) != hovered || NSEvent.pressedMouseButtons != 0 {
-            clearHover()
-        }
-    }
-
-    private func item(at windowPoint: CGPoint) -> CaptureSideToolbarItem? {
-        guard !isHiddenOrHasHiddenAncestor else { return nil }
-        let local = convert(windowPoint, from: nil)
-        let point = CGPoint(x: local.x - bounds.minX, y: isFlipped ? local.y - bounds.minY : bounds.maxY - local.y)
-        return CaptureChromeLayout.sideItem(at: point, in: CGRect(origin: .zero, size: bounds.size),
-                                            items: rootView.configuration.visibleSideItems)
-    }
-
-    private func setHoveredItem(_ item: CaptureSideToolbarItem?) {
-        let presentation = rootView.presentation
-        if presentation.hoveredSideItem != item { presentation.hoveredSideItem = item }
-    }
-}
+typealias CaptureSideToolbarHost = NSHostingView<CaptureSideToolbar>
 
 /// Hosted inside the capture window so screen-saver window ordering cannot intercept its input.
 struct CaptureRadiusOptionsView: View {
@@ -839,49 +760,5 @@ struct CaptureRadiusOptionsView: View {
             .modifier(CaptureToolbarSurface())
             .modifier(CaptureSkinRoot(toolbar: skinOverride))
             .onExitCommand { presentation.isRadiusPopoverPresented = false }
-    }
-}
-
-struct CaptureDragHandle: NSViewRepresentable {
-    let onDrag: (CGPoint, Bool) -> Void
-    let onReset: () -> Void
-    func makeNSView(context: Context) -> CaptureDragHandleView {
-        let view = CaptureDragHandleView(); view.onDrag = onDrag; view.onReset = onReset; return view
-    }
-    func updateNSView(_ view: CaptureDragHandleView, context: Context) {
-        view.onDrag = onDrag; view.onReset = onReset
-    }
-}
-
-@MainActor final class CaptureDragHandleView: NSView {
-    var onDrag: (CGPoint, Bool) -> Void = { _, _ in }
-    var onReset: () -> Void = {}
-    private var dragOrigin: CGPoint?
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        setAccessibilityElement(true); setAccessibilityRole(.button)
-        setAccessibilityLabel("拖动工具栏"); toolTip = "拖动调整工具栏位置，双击归位"
-    }
-    required init?(coder: NSCoder) { nil }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: dragOrigin == nil ? .openHand : .closedHand) }
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.secondaryLabelColor.withAlphaComponent(0.5).setFill()
-        for x in [bounds.midX - 2, bounds.midX + 2] {
-            for y in [bounds.midY - 5, bounds.midY, bounds.midY + 5] { NSBezierPath(ovalIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)).fill() }
-        }
-    }
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { onReset(); return }
-        dragOrigin = screenLocation(of: event); onDrag(.zero, true); NSCursor.closedHand.set()
-    }
-    override func mouseDragged(with event: NSEvent) {
-        guard let dragOrigin else { return }
-        let p = screenLocation(of: event)
-        onDrag(CGPoint(x: p.x - dragOrigin.x, y: dragOrigin.y - p.y), false)
-    }
-    override func mouseUp(with event: NSEvent) { dragOrigin = nil; NSCursor.openHand.set() }
-    private func screenLocation(of event: NSEvent) -> CGPoint {
-        window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
     }
 }

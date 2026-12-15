@@ -2,25 +2,42 @@ import AppKit
 import SwiftUI
 import Combine
 
-enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
+enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
 
 @MainActor final class ScrollCaptureSession: ObservableObject {
     enum Phase: Equatable { case ready, starting, capturing, paused, finishing, finished, cancelled }
-    enum Overlay: Equatable { case crop, axis, autoScrollPermission }
+    enum Overlay: Equatable { case axis, autoScrollPermission }
 
     @Published private(set) var phase = Phase.ready
     @Published private(set) var toolbarSkin: CaptureSkin
     @Published private(set) var presentedOverlay: Overlay?
     @Published private(set) var axis: ScrollCaptureAxis
-    @Published private(set) var insets = ScrollCaptureInsets()
     @Published private(set) var automatic = true
     @Published private(set) var isBusy = false
-    @Published private(set) var snapshot: ScrollCaptureSnapshot?
+    @Published private(set) var snapshot: ScrollCaptureSnapshot? {
+        didSet {
+            // The engine's origin moves only when a strip is prepended or removed.
+            let shift = (oldValue?.lowerBound ?? 0) - (snapshot?.lowerBound ?? 0)
+            if shift != 0, snapshot != nil {
+                let delta = axis == .vertical ? CGPoint(x: 0, y: shift) : CGPoint(x: shift, y: 0)
+                annotationDocument.replaceBackground(annotationDocument.image, shiftingMarksBy: delta)
+            }
+            if oldValue?.thumbnail !== snapshot?.thumbnail || shift != 0 { updateAnnotatedPreview() }
+        }
+    }
+    let annotationDocument: ImageDocument
+    @Published private(set) var isAnnotating = false
+    @Published private(set) var isPickingColor = false
+    @Published private(set) var annotationViewport: CGRect?
+    @Published private var annotatedPreview: CGImage?
+    private(set) var annotationSurface: ScrollCaptureAnnotationSurface?
+    private var annotationObservers = Set<AnyCancellable>()
+    var onPickColor: ((NSColor) -> Bool)?
+    var displayedViewport: CGRect { annotationViewport ?? snapshot?.viewportRect ?? .zero }
     @Published private(set) var currentFrameMatched = false
     @Published private(set) var scrollDirection = 1
     @Published private(set) var autoScrolling = false
     @Published private(set) var autoScrollWaitingForPointer = false
-    @Published private(set) var automaticCrop: Bool
     @Published private(set) var showPreview = true
     @Published private(set) var autoScrollPermissionRequired = false
     @Published private(set) var isDraggingSelectionFrame = false
@@ -45,7 +62,12 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     private var extendBannerTask: Task<Void, Never>?
     private var generation = 0
     private var fingerprint: ScrollCaptureFingerprint?
-    private var stableSamples = 0, movingSamples = 0, unchangedSamples = 0, alignmentFailures = 0
+    private var unresolvedFrame: ScrollCaptureFingerprint?
+    private var matchedOrigin: CGPoint?
+    private var wheelPixels: CGFloat = 0
+    var waitingForAlignment: Bool { unresolvedFrame != nil }
+    private var lastSampleWasMoving = false
+    private var unchangedSamples = 0, alignmentFailures = 0
     private var panel: MediaCapturePanel?
     private var border: MediaCapturePanel?
     private var borderView: ScrollCaptureBorderView?
@@ -73,47 +95,51 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     convenience init(region: CaptureMediaRegion, initialImage: CGImage,
                      autoScrollEnvironment: ScrollCaptureAutoScroller.Environment? = nil,
                      capture: @escaping @MainActor () async throws -> CGImage) {
-        self.init(region: region, initialImage: initialImage, defaultAxis: .vertical, automaticCrop: false,
+        self.init(region: region, document: ImageDocument(image: initialImage), defaultAxis: .vertical,
                   targetApplication: nil, autoScrollEnvironment: autoScrollEnvironment,
                   captureRegion: { _ in try await capture() })
     }
 
-    init(region: CaptureMediaRegion, initialImage: CGImage,
+    init(region: CaptureMediaRegion, document: ImageDocument,
          defaultAxis: ScrollCaptureAxis = .vertical,
          toolbarSkin: CaptureSkin = .system,
-         automaticCrop: Bool = false,
          targetApplication: NSRunningApplication? = nil,
          autoScrollEnvironment: ScrollCaptureAutoScroller.Environment? = nil,
          captureRegion: @escaping @MainActor (CaptureMediaRegion) async throws -> CGImage) {
         self.region = region
-        self.initialImage = initialImage
+        self.initialImage = document.image
         self.axis = defaultAxis
         self.toolbarSkin = toolbarSkin
-        self.automaticCrop = automaticCrop
+        self.annotationDocument = document
         self.targetApplication = targetApplication
         self.autoScrollEnvironment = autoScrollEnvironment
         self.captureRegion = captureRegion
         self.autoScroller = ScrollCaptureAutoScroller(region: region, environment: autoScrollEnvironment)
+        annotationDocument.$tool.dropFirst().sink { [weak self] tool in
+            self?.annotationToolChanged(tool)
+        }.store(in: &annotationObservers)
+        annotationDocument.objectWillChange.sink { [weak self] _ in
+            self?.scheduleOverlayLayout(reposition: false)
+        }.store(in: &annotationObservers)
+        annotationDocument.onMutation = { [weak self] in self?.updateAnnotatedPreview() }
+        updateAnnotatedPreview()
     }
 
     func updateToolbarSkin(_ skin: CaptureSkin) {
         guard toolbarSkin != skin else { return }
+        if let hosting { ToolbarHoverTarget.clear(in: hosting) }
         toolbarSkin = skin
         scheduleOverlayLayout(reposition: false)
     }
 
     var isActive: Bool { phase != .finished && phase != .cancelled }
-    var preview: CGImage? { snapshot?.thumbnail ?? (try? insets.crop(initialImage)) }
+    var isCollecting: Bool { phase == .capturing || phase == .paused }
+    var canConfigure: Bool { phase == .ready || isCollecting }
+    var preview: CGImage? { annotatedPreview ?? snapshot?.thumbnail ?? initialImage }
     var compactDimensions: String {
-        if let snapshot { return "\(snapshot.width) × \(snapshot.height)" }
-        if let image = try? insets.crop(initialImage) { return "\(image.width) × \(image.height)" }
-        return "0 × 0"
+        "\(snapshot?.width ?? initialImage.width) × \(snapshot?.height ?? initialImage.height)"
     }
-    var dimensions: String {
-        if let snapshot { return "\(snapshot.width) × \(snapshot.height) px" }
-        if let image = try? insets.crop(initialImage) { return "\(image.width) × \(image.height) px" }
-        return "请调整固定边缘裁切"
-    }
+    var dimensions: String { "\(compactDimensions) px" }
 
     func show() {
         guard isActive else { return }
@@ -135,6 +161,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         controls.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         controls.isOpaque = false; controls.backgroundColor = .clear; controls.hasShadow = false
         controls.isMovableByWindowBackground = false
+        controls.acceptsMouseMovedEvents = true
         let host = NSHostingView(rootView: ScrollCaptureToolbar(session: self))
         host.sizingOptions = [.intrinsicContentSize]
         controls.contentView = host; panel = controls; hosting = host
@@ -167,12 +194,16 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             controls.makeKeyAndOrderFront(nil)
         }
 
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
             guard let self, let panel else { return event }
+            if event.type == .scrollWheel { observeScroll(event); return event }
             return handleControlKeyEvent(event, controlsWindow: panel)
         }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            Task { @MainActor [weak self] in self?.handleGlobalKeyEvent(event) }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
+            Task { @MainActor [weak self] in
+                if event.type == .scrollWheel { self?.observeScroll(event) }
+                else { self?.handleGlobalKeyEvent(event) }
+            }
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
@@ -183,7 +214,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         }
     }
 
-    func focus() { panel?.makeKeyAndOrderFront(nil) }
+    func focus() { (annotationSurface?.panel ?? panel)?.makeKeyAndOrderFront(nil) }
 
     func setOverlay(_ overlay: Overlay, isPresented: Bool) {
         if isPresented {
@@ -195,8 +226,6 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             popoverWindows.removeAll()
         }
     }
-
-    func toggleOverlay(_ overlay: Overlay) { setOverlay(overlay, isPresented: presentedOverlay != overlay) }
 
     func registerPopoverWindow(_ window: NSWindow, for overlay: Overlay) {
         guard presentedOverlay == overlay else { return }
@@ -210,7 +239,8 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         if event.keyCode == 53 {
             guard !event.isARepeat, lastEscapeKeyDownTimestamp != event.timestamp else { return }
             lastEscapeKeyDownTimestamp = event.timestamp
-            if autoScrolling { stopAutoScroll(); status = "自动滚动已停止，仍可手动滚动或完成。"; scheduleOverlayLayout(reposition: false) }
+            if isAnnotating { escapeAnnotation() }
+            else if autoScrolling { stopAutoScroll(); status = "自动滚动已停止，仍可手动滚动或完成。"; scheduleOverlayLayout(reposition: false) }
             else { cancel() }
             return
         }
@@ -228,7 +258,8 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     /// session after the popover binding has already become false.
     func handleControlKeyEvent(_ event: NSEvent, controlsWindow: NSWindow) -> NSEvent? {
         guard isActive, event.type == .keyDown, let sourceWindow = event.window else { return event }
-        let inControls = sourceWindow === controlsWindow
+        let inControls = sourceWindow === controlsWindow || sourceWindow === annotationSurface?.panel
+            || sourceWindow === annotationSurface?.options
         let inPopover = presentedOverlay != nil && popoverWindows.contains { $0.window === sourceWindow }
         guard inControls || inPopover else { return event }
         if event.keyCode == 53 {
@@ -238,12 +269,19 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             guard !event.isARepeat, lastEscapeKeyDownTimestamp != event.timestamp else { return nil }
             lastEscapeKeyDownTimestamp = event.timestamp
             if let presentedOverlay { setOverlay(presentedOverlay, isPresented: false) }
+            else if isAnnotating { escapeAnnotation() }
             else { cancel() }
             return nil
         }
-        guard inControls, !(event.window?.firstResponder is NSTextView) else { return event }
+        // A nonactivating popover can leave the toolbar as the key window.
+        // Keep its capture shortcuts inactive until the overlay is dismissed.
+        guard inControls, presentedOverlay == nil, !(sourceWindow.firstResponder is NSTextView) else { return event }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
         let key = event.charactersIgnoringModifiers?.lowercased()
+        if key == "z", flags == .command || flags == [.command, .shift] {
+            if flags.contains(.shift) { annotationDocument.redo() } else { annotationDocument.undo() }
+            return nil
+        }
         if flags == .command {
             switch key {
             case "c": requestFinish(action: .copy)
@@ -257,16 +295,13 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         switch key {
         case "a": toggleAutoScroll()
         case "l": if phase == .ready { start() } else { pauseOrResume() }
-        case "j": cropBeforeCurrent()
-        case "k": cropAfterCurrent()
-        case "e": requestFinish(action: .edit)
         default: return event
         }
         return nil
     }
 
     func setAxis(_ value: ScrollCaptureAxis) {
-        guard value != axis, ![.starting, .finishing, .finished, .cancelled].contains(phase) else { return }
+        guard value != axis, canConfigure else { return }
         let restart = phase != .ready
         if restart { reset() }
         axis = value; scrollDirection = 1
@@ -279,8 +314,6 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         pendingAutoScroll = false; autoUnchangedSamples = 0; autoScroller.resetInterval()
     }
 
-    func setAutomaticCrop(_ value: Bool) { automaticCrop = value }
-
     func togglePreview() {
         showPreview.toggle()
         scheduleOverlayLayout(reposition: false)
@@ -289,6 +322,11 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     func openAutoScrollSettings() { ScrollCaptureAutoScroller.openAccessibilitySettings() }
 
     func toggleAutoScroll() {
+        guard canConfigure else { return }
+        if presentedOverlay == .autoScrollPermission {
+            setOverlay(.autoScrollPermission, isPresented: false)
+            return
+        }
         if autoScrolling {
             stopAutoScroll()
             status = "自动滚动已停止，仍可手动滚动拼接。"
@@ -311,8 +349,13 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             return
         }
         autoScrollPermissionRequired = false
-        setOverlay(.autoScrollPermission, isPresented: false)
+        if phase == .ready { start() }
+        else if phase == .paused { pauseOrResume() }
+        // A stale display can prevent resume. Preserve the error and the off state.
+        guard phase == .capturing || phase == .starting else { return }
         autoScrolling = true
+        unresolvedFrame = nil
+        wheelPixels = 0
         hitScrollBoundary = false
         mismatchWarning = nil
         error = nil
@@ -320,14 +363,8 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         pendingAutoScroll = false
         autoScroller.resetInterval()
         autoScrollWaitingForPointer = !pointerInsideActiveRegion()
-        if phase == .ready { start() }
-        else if phase == .paused { pauseOrResume() }
         status = autoScrollWaitingForPointer ? "将鼠标移入框选范围后自动滚动；移出时等待。" : "正在自动滚动并拼接，按 A 或点按钮停止。"
         scheduleOverlayLayout(reposition: false)
-    }
-
-    func setInset(_ key: WritableKeyPath<ScrollCaptureInsets, Int>, value: Int) {
-        if phase == .ready { insets[keyPath: key] = max(0, value); scheduleOverlayLayout(reposition: false) }
     }
 
     func setAutomatic(_ value: Bool) {
@@ -355,13 +392,14 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                 if !autoScroller.hasTarget {
                     autoScroller = ScrollCaptureAutoScroller(region: region, environment: autoScrollEnvironment)
                 }
-                let engine = try ScrollCaptureEngine(axis: axis, insets: insets)
+                let engine = try ScrollCaptureEngine(axis: axis)
                 self.engine = engine
                 let first = try await engine.begin(image)
                 let signature = try await engine.fingerprint(image)
                 try validate(token)
                 snapshot = first; currentFrameMatched = true; fingerprint = signature
-                stableSamples = 0; movingSamples = 0; unchangedSamples = 0
+                matchedOrigin = region.rect.origin
+                unchangedSamples = 0
                 phase = .capturing; isBusy = false
                 status = automatic ? "请在框内滚动或按 A 自动滚动，画面会自动拼接。" : "手动模式：滚动并停稳后，点击采集下一段。"
                 scheduleOverlayLayout(reposition: false)
@@ -394,7 +432,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             guard region.geometryIsCurrent else {
                 error = "显示器或缩放已变化，请完成保存后重新框选。"; scheduleOverlayLayout(reposition: false); return
             }
-            invalidateSampling(); fingerprint = nil; stableSamples = 0; movingSamples = 0
+            invalidateSampling(); closeAnnotation(); fingerprint = nil
             error = nil; mismatchWarning = nil; hitScrollBoundary = false; phase = .capturing
             status = automatic ? "继续后会重新核对画面与已有内容。" : "手动模式：滚动并停稳后，点击采集下一段。"
             scheduleOverlayLayout(reposition: false)
@@ -403,7 +441,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     }
 
     func captureNext() {
-        guard phase == .capturing || phase == .paused, !isBusy, let engine else { return }
+        guard isCollecting, !isAnnotating, !isBusy, let engine else { return }
         let wasPaused = phase == .paused
         invalidateSampling(); let token = generation
         isBusy = true; error = nil; mismatchWarning = nil
@@ -420,10 +458,10 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                     throw ScrollCaptureError.message("画面还在滚动或动画中，请停稳后再试。")
                 }
                 try validate(token)
-                let step = try await engine.accept(image)
+                let step = try await register(image, in: region, engine: engine, token: token)
                 let current = await engine.snapshot()
                 try validate(token)
-                snapshot = current; currentFrameMatched = true; fingerprint = signature; stableSamples = 1; movingSamples = 0
+                snapshot = current; currentFrameMatched = true; fingerprint = signature
                 report(step)
                 scheduleOverlayLayout(reposition: false)
                 if wasPaused { phase = .paused; status += " 当前仍暂停。" }
@@ -435,66 +473,125 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         }
     }
 
-    func undo() {
-        guard (phase == .capturing || phase == .paused), snapshot?.canUndo == true, let engine else { return }
-        stopAutoScroll(); invalidateSampling(); let token = generation
-        phase = .paused; isBusy = true; error = nil; mismatchWarning = nil
+    // MARK: - In-place annotation
+
+    private func annotationToolChanged(_ tool: MarkTool) {
+        guard isCollecting else { return }
+        if isPickingColor { setPickingColor(false) }
+        if tool != .text { annotationDocument.commitPendingText?() }
+        beginAnnotation()
+    }
+
+    private func beginAnnotation() {
+        guard isCollecting, !isAnnotating, !isDraggingSelectionFrame, let engine else { return }
+        stopAutoScroll()
+        invalidateSampling()
+        let token = generation
+        phase = .paused
+        isAnnotating = true
+        isBusy = true
+        error = nil
+        mismatchWarning = nil
+        scheduleOverlayLayout(reposition: false)
         operationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { if token == generation { isBusy = false } }
             do {
-                let current = try await engine.undo()
-                try validateLifecycle(token)
-                snapshot = current; currentFrameMatched = false; fingerprint = nil
-                status = "已撤销上一段；调整页面位置后继续，避免立即采回相同内容。"
+                let frame = try await engine.annotationFrame()
+                try validate(token)
+                snapshot = frame.snapshot
+                annotationDocument.replaceBackground(frame.image, shiftingMarksBy: .zero)
+                let surface = ScrollCaptureAnnotationSurface(document: annotationDocument,
+                    region: region, axis: axis, viewport: frame.snapshot.viewportRect, skin: toolbarSkin,
+                    toolbarFrame: { [weak self] in self?.panel?.frame })
+                annotationSurface = surface
+                annotationViewport = surface.visiblePixels
+                surface.onViewportChange = { [weak self] in self?.annotationViewport = $0 }
+                if let panel { surface.show(below: panel) }
+                if isPickingColor { setPickingColor(true) }
+                isBusy = false
                 scheduleOverlayLayout(reposition: false)
             } catch {
-                if token == generation { self.error = localized(error); scheduleOverlayLayout(reposition: false) }
+                guard token == generation, isActive else { return }
+                pauseWithError(localized(error))
             }
         }
     }
 
-    func cropBeforeCurrent() { cropCurrent(before: true) }
-    func cropAfterCurrent() { cropCurrent(before: false) }
+    func toggleColorPicker() {
+        guard isCollecting, !isDraggingSelectionFrame else { return }
+        if isPickingColor { setPickingColor(false); return }
+        // The tool observer opens the same canvas used by drawing tools.
+        annotationDocument.tool = .select
+        setPickingColor(true)
+    }
 
-    private func cropCurrent(before: Bool) {
-        guard [.capturing, .paused].contains(phase), !isBusy, let engine else { return }
-        stopAutoScroll(); invalidateSampling(); let token = generation
-        phase = .paused; isBusy = true; error = nil; mismatchWarning = nil
-        status = "正在核对当前画面并裁剪…"
-        scheduleOverlayLayout(reposition: false)
-        operationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { if token == generation { isBusy = false } }
-            do {
-                // Match the live viewport at the click, rather than cropping at
-                // a stale preview position from before the most recent scroll.
-                try validate(token)
-                let first = try await captureRegion(region), signature = try await engine.fingerprint(first)
-                try await Task.sleep(for: .milliseconds(200))
-                try validate(token)
-                let image = try await captureRegion(region)
-                let latestSignature = try await engine.fingerprint(image)
-                guard latestSignature.isStable(comparedTo: signature) else {
-                    throw ScrollCaptureError.message("画面仍在滚动，请停稳后再裁剪。")
-                }
-                _ = try await engine.accept(image)
-                let result = try await (before ? engine.cropBeforeCurrent() : engine.cropAfterCurrent())
-                try validateLifecycle(token)
-                snapshot = result; currentFrameMatched = true; fingerprint = latestSignature
-                status = before ? "已裁掉当前画面之前的内容，当前暂停。" : "已裁掉当前画面之后的内容，当前暂停。"
-                scheduleOverlayLayout(reposition: false)
-            } catch {
-                guard token == generation, isActive else { return }
-                currentFrameMatched = false; self.error = localized(error)
-                status = "裁剪未完成，已有内容仍保留。"
-                scheduleOverlayLayout(reposition: false)
-            }
+    private func setPickingColor(_ enabled: Bool) {
+        isPickingColor = enabled
+        guard let canvas = annotationSurface?.canvas else { return }
+        canvas.pickColor = enabled ? { [weak self] point in self?.sampleColor(at: point) } : nil
+        canvas.window?.invalidateCursorRects(for: canvas)
+    }
+
+    private func sampleColor(at point: CGPoint) {
+        let doc = annotationDocument
+        guard let image = doc.marks.isEmpty ? doc.image : doc.flattened(),
+              let color = CapturePixelSampler(image: image).color(atPixelX: Int(point.x), y: Int(point.y)),
+              onPickColor?(color) == true else {
+            error = "取色失败，请重新点击长图。"
+            return
         }
+        error = nil
+        setPickingColor(false)
+    }
+
+    private func escapeAnnotation() {
+        if isPickingColor { setPickingColor(false); return }
+        if annotationSurface?.canvas.cancelPendingAnnotation() == true { return }
+        invalidateSampling()
+        closeAnnotation()
+        status = "已暂停，标注已保留。"
+        scheduleOverlayLayout(reposition: false)
+    }
+
+    private func closeAnnotation() {
+        guard isAnnotating else { return }
+        annotationDocument.commitPendingText?()
+        annotationDocument.endLiveAdjustment()
+        setPickingColor(false)
+        annotationSurface?.close()
+        annotationSurface = nil
+        annotationViewport = nil
+        annotationDocument.tool = .select
+        isAnnotating = false
+        // Drop the full-resolution composite and every history reference to it
+        // while collecting. Mark coordinates stay in stitched image pixels.
+        annotationDocument.replaceBackground(initialImage, shiftingMarksBy: .zero)
+    }
+
+    private func updateAnnotatedPreview() {
+        let marks = annotationDocument.marks
+        guard !marks.isEmpty else {
+            if annotatedPreview != nil { annotatedPreview = nil }
+            return
+        }
+        let thumbnail = snapshot?.thumbnail ?? initialImage
+        let size = CGSize(width: snapshot?.width ?? initialImage.width, height: snapshot?.height ?? initialImage.height)
+        annotatedPreview = ImageRenderer.render(image: thumbnail, marks: marks, coordinateSize: size)
+    }
+
+    private func outputImage(_ image: CGImage) throws -> CGImage {
+        let marks = annotationDocument.marks
+        if marks.isEmpty { return image }
+        guard let output = ImageRenderer.render(image: image, marks: marks) else {
+            throw ScrollCaptureError.message("无法合成长截图标注，请重试。")
+        }
+        return output
     }
 
     func requestFinish(action: ScrollCaptureCompletionAction = .preview) {
         guard phase == .capturing || phase == .paused, let engine else { return }
+        let pausedImage = annotationSurface == nil ? nil : annotationDocument.image
+        closeAnnotation()
         completionAction = action
         stopAutoScroll(); invalidateSampling(); let token = generation
         phase = .finishing; isBusy = true; error = nil; mismatchWarning = nil; status = "正在生成长图…"
@@ -502,8 +599,16 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         operationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let image = try await engine.finish()
+                let base: CGImage
+                if let pausedImage { base = pausedImage }
+                else {
+                    let frame = try await engine.annotationFrame()
+                    try validateLifecycle(token)
+                    snapshot = frame.snapshot
+                    base = frame.image
+                }
                 try validateLifecycle(token)
+                let image = try outputImage(base)
                 phase = .finished; isBusy = false; closeControls()
                 onFinish?(image)
                 await engine.cancel(); self.engine = nil
@@ -521,10 +626,13 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         stopAutoScroll(); invalidateSampling()
         let old = engine; engine = nil
         Task { await old?.cancel() }
-        snapshot = nil; currentFrameMatched = false; error = nil; mismatchWarning = nil
-        hitScrollBoundary = false; dragExtendCompleted = false
-        fingerprint = nil; stableSamples = 0; movingSamples = 0; unchangedSamples = 0
-        phase = .ready; status = "已重新开始，可调整方向及固定边缘裁切。"
+        closeAnnotation()
+        snapshot = nil
+        annotationDocument.resetAnnotations(on: initialImage)
+        currentFrameMatched = false; error = nil; mismatchWarning = nil
+        hitScrollBoundary = false
+        fingerprint = nil; unchangedSamples = 0
+        phase = .ready; status = "已重新开始，可调整方向。"
         scheduleOverlayLayout(reposition: false)
     }
 
@@ -538,7 +646,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     // MARK: - Selection Frame Dragging (Prototype 3)
 
     func dragSelectionFrame(_ delta: CGPoint, beginning: Bool) {
-        guard isActive, phase == .ready || phase == .capturing || phase == .paused else { return }
+        guard canConfigure, !isAnnotating else { return }
         if beginning {
             stopAutoScroll()
             frameDragStartRect = region.rect
@@ -547,9 +655,8 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             lastDragSampleTime = 0
             dragAppendedPixels = false
             pendingFinalDragSample = false
-            dragExtendCompleted = false
+            clearExtendBanner()
             isDraggingSelectionFrame = true
-            extendBannerTask?.cancel(); extendBannerTask = nil
             scheduleOverlayLayout(reposition: false)
             return
         }
@@ -628,7 +735,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                 let image = try await captureRegion(capturedRegion)
                 let signature = try await engine.fingerprint(image)
                 try validate(token)
-                let step = try await engine.accept(image)
+                let step = try await register(image, in: capturedRegion, engine: engine, token: token)
                 let current = await engine.snapshot()
                 try validate(token)
                 snapshot = current; fingerprint = signature; currentFrameMatched = true
@@ -657,14 +764,20 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         }
     }
 
+    private func clearExtendBanner() {
+        extendBannerTask?.cancel()
+        extendBannerTask = nil
+        if dragExtendCompleted { dragExtendCompleted = false }
+    }
+
     private func markDragExtendCompleted() {
         dragExtendCompleted = true
         status = "长图补全了"
         extendBannerTask?.cancel()
-        let token = generation
         extendBannerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1800))
-            guard let self, token == generation, isActive else { return }
+            do { try await Task.sleep(for: .milliseconds(1800)) } catch { return }
+            guard let self, !Task.isCancelled, isActive else { return }
+            self.extendBannerTask = nil
             self.dragExtendCompleted = false
             self.scheduleOverlayLayout(reposition: false)
         }
@@ -672,13 +785,42 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
 
     // MARK: - Sampling & Auto-Scroll
 
+    private func observeScroll(_ event: NSEvent) {
+        guard !autoScrolling, !isDraggingSelectionFrame, phase == .capturing,
+              region.rect.contains(NSEvent.mouseLocation) else { return }
+        let delta = axis == .vertical ? event.scrollingDeltaY : event.scrollingDeltaX
+        guard delta.isFinite, delta != 0 else { return }
+        unresolvedFrame = nil
+        // Trackpads report points. A line-based mouse supplies only direction.
+        if event.hasPreciseScrollingDeltas { wheelPixels -= delta * region.scale }
+        else { wheelPixels = delta < 0 ? 1 : -1 }
+    }
+
+    private func register(_ image: CGImage, in captured: CaptureMediaRegion, engine: ScrollCaptureEngine,
+                          token: Int) async throws -> ScrollCaptureStep {
+        let origin = captured.rect.origin
+        let previous = matchedOrigin ?? origin
+        let frameDelta = axis == .vertical ? previous.y - origin.y : origin.x - previous.x
+        let observed = wheelPixels
+        let wheel = pendingAutoScroll ? CGFloat(autoScroller.lastPostedDisplacement) * captured.scale : observed
+        let delta = (frameDelta * captured.scale + wheel).rounded()
+        let span = axis == .vertical ? captured.pixelSize.height : captured.pixelSize.width
+        let estimate = delta == 0 ? nil : Int(max(-span, min(span, delta)))
+        let step = try await engine.accept(image, estimatedMovement: estimate)
+        try validate(token)
+        matchedOrigin = origin
+        wheelPixels -= observed
+        unresolvedFrame = nil
+        return step
+    }
+
     private func startAutomaticSampling() {
         guard automatic, phase == .capturing, automaticTask == nil else { return }
         let token = generation
         automaticTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while token == generation, phase == .capturing, automatic, !Task.isCancelled {
-                let delayMs = isDraggingSelectionFrame ? 95 : (movingSamples > 0 ? 95 : 135)
+                let delayMs = isDraggingSelectionFrame || lastSampleWasMoving ? 95 : 135
                 do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { break }
                 guard token == generation, phase == .capturing, !Task.isCancelled else { break }
                 if !isDraggingSelectionFrame {
@@ -701,29 +843,31 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                 }
             }
         }
+        // A drag can move the selection while the old capture is in flight.
+        // Derive the movement estimate from the region that supplied the pixels.
+        let capturedRegion = region
+        var speculative = false
         do {
             try validate(token)
-            let image = try await captureRegion(region)
+            let image = try await captureRegion(capturedRegion)
             let signature = try await engine.fingerprint(image)
             try validate(token)
             let stable = fingerprint.map { signature.isStable(comparedTo: $0) } ?? false
             fingerprint = signature
-            stableSamples = stable ? stableSamples + 1 : 0
-            movingSamples = stable ? 0 : movingSamples + 1
-
+            // Re-evaluating the same unresolved pixels on every timer tick
+            // cannot add evidence. A changed frame is always tried immediately.
+            if unresolvedFrame?.pixels == signature.pixels { return }
+            lastSampleWasMoving = !stable
             if !stable {
-                // During manual scrolling, attempt intermediate speculative stitching
-                // so fast continuous scrolling does not skip past the overlap window.
-                if !autoScrolling, movingSamples >= 1 {
-                    await attemptSpeculativeMidScroll(image: image, signature: signature, engine: engine, token: token)
-                } else {
-                    status = "等待画面停稳…"
-                }
-                return
+                alignmentFailures = 0
+                if autoScrolling { status = "等待画面停稳…"; return }
+                // Intermediate manual frames can bridge fast scrolls. Ignore
+                // transient alignment failures until the content settles.
+                speculative = true
             }
 
             let previous = snapshot
-            let step = try await engine.accept(image)
+            let step = try await register(image, in: capturedRegion, engine: engine, token: token)
             let current = await engine.snapshot()
             try validate(token)
             let changedState = snapshot?.width != current.width || snapshot?.height != current.height ||
@@ -734,9 +878,20 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             if !autoScrolling, let previous, current.position != previous.position,
                let direction = current.movementDirection { scrollDirection = direction }
             if changedState { scheduleOverlayLayout(reposition: false) }
-            advanceAutoScroll(after: step)
+            if !speculative { advanceAutoScroll(after: step) }
         } catch let failure as ScrollCaptureError where failure.isAlignmentFailure {
             guard token == generation, isActive else { return }
+            if speculative { status = "画面滚动中…"; return }
+            if case .ambiguous = failure {
+                unresolvedFrame = fingerprint
+                currentFrameMatched = false
+                alignmentFailures = 0
+                status = failure.localizedDescription
+                mismatchWarning = nil
+                if autoScrolling { stopAutoScroll() }
+                scheduleOverlayLayout(reposition: false)
+                return
+            }
             // Keep sampling so scrolling back into overlap recovers automatically.
             // A single ambiguous frame mid-scroll is normal; only warn when it persists.
             alignmentFailures += 1
@@ -748,33 +903,12 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                 return
             }
             let changed = wasMatched || mismatchWarning != failure.localizedDescription
-            mismatchWarning = failure.localizedDescription
-            status = failure.localizedDescription
+            if changed {
+                mismatchWarning = failure.localizedDescription
+                status = failure.localizedDescription
+            }
             if autoScrolling { stopAutoScroll() }
             if changed { scheduleOverlayLayout(reposition: false) }
-        } catch {
-            guard token == generation, isActive else { return }
-            pauseWithError(localized(error))
-        }
-    }
-
-    private func attemptSpeculativeMidScroll(image: CGImage, signature: ScrollCaptureFingerprint,
-                                             engine: ScrollCaptureEngine, token: Int) async {
-        do {
-            let previous = snapshot
-            let step = try await engine.accept(image)
-            let current = await engine.snapshot()
-            try validate(token)
-            snapshot = current; currentFrameMatched = true; error = nil; mismatchWarning = nil
-            if case .appended = step { hitScrollBoundary = false }
-            report(step)
-            if let previous, current.position != previous.position, let direction = current.movementDirection {
-                scrollDirection = direction
-            }
-            scheduleOverlayLayout(reposition: false)
-        } catch let failure as ScrollCaptureError where failure.isAlignmentFailure {
-            guard token == generation, isActive else { return }
-            status = "画面滚动中…"
         } catch {
             guard token == generation, isActive else { return }
             pauseWithError(localized(error))
@@ -787,16 +921,9 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         autoScroller.resetInterval()
     }
 
-    private func activeAutoScrollRect() -> CGRect {
-        CGRect(x: region.rect.minX + CGFloat(insets.left) / region.scale,
-               y: region.rect.minY + CGFloat(insets.bottom) / region.scale,
-               width: region.rect.width - CGFloat(insets.left + insets.right) / region.scale,
-               height: region.rect.height - CGFloat(insets.top + insets.bottom) / region.scale)
-    }
-
     private func pointerInsideActiveRegion() -> Bool {
         let point = autoScrollEnvironment?.pointer() ?? NSEvent.mouseLocation
-        return activeAutoScrollRect().contains(point)
+        return region.rect.contains(point)
     }
 
     private func advanceAutoScroll(after step: ScrollCaptureStep) {
@@ -812,7 +939,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
                 return
             }
         }
-        let active = activeAutoScrollRect()
+        let active = region.rect
         switch autoScroller.step(axis: axis, direction: scrollDirection, activeRect: active) {
         case .scrolled:
             autoScrollWaitingForPointer = false
@@ -844,7 +971,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
             status = "已拼接 \(pixels) px 新内容，可继续滚动。"
         case .relocated:
             unchangedSamples = 0
-            status = automaticCrop ? "往回滚，已自动对齐当前位置。" : "已回到采集过的区域，没有重复追加。"
+            status = "已回到采集过的区域，没有重复追加。"
         case .unchanged:
             unchangedSamples += 1
             status = unchangedSamples >= 3 ? "尚未检测到新内容，可继续滚动或完成；这不代表已到页面末尾。" : "等待滚动后的稳定画面…"
@@ -867,6 +994,7 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     }
 
     private func pauseWithError(_ text: String) {
+        closeAnnotation()
         stopAutoScroll(); invalidateSampling(); currentFrameMatched = false
         phase = engine == nil ? .ready : .paused; error = text; mismatchWarning = nil
         status = engine == nil ? "请取消后重新框选。" : "已暂停，当前可信结果仍可完成保存。"
@@ -875,10 +1003,14 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
 
     private func invalidateSampling() {
         generation += 1
+        clearExtendBanner()
+        lastSampleWasMoving = false
         automaticTask?.cancel(); automaticTask = nil
         operationTask?.cancel(); operationTask = nil
         pendingFinalDragSample = false
         alignmentFailures = 0
+        unresolvedFrame = nil
+        wheelPixels = 0
         isBusy = false
     }
 
@@ -904,22 +1036,18 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
         panel.setContentSize(size)
         let screen = (region.screen ?? NSScreen.main)?.visibleFrame ?? region.screenFrame
         let area = screen.insetBy(dx: CaptureChromeLayout.margin, dy: CaptureChromeLayout.margin)
-        // The panel includes clear space around the glass. Anchor and clamp the visible plate.
-        let dx = toolbarSkin == .glass ? CaptureChromeLayout.glassExpansionInset : 0
-        let dy = toolbarSkin == .glass ? CaptureChromeLayout.glassVerticalInset : 0
-        let panelArea = area.insetBy(dx: -dx, dy: -dy)
-        let gap = CaptureChromeLayout.selectionGap
-        var origin = manualOrigin ?? panel.frame.origin
-        if reposition || manualOrigin == nil {
-            origin.x = region.rect.maxX - panel.frame.width + dx
-            origin.y = region.rect.minY - gap - panel.frame.height + dy
-            if origin.y < panelArea.minY { origin.y = region.rect.maxY + gap - dy }
+        let offset = manualOrigin.map { origin in
+            let visible = RecordingToolbarLayout.visibleToolbar(CGRect(origin: origin, size: size), skin: toolbarSkin)
+            return CGPoint(x: visible.minX - region.rect.minX, y: visible.minY - region.rect.minY)
         }
-        origin.x = min(max(panelArea.minX, origin.x), max(panelArea.minX, panelArea.maxX - panel.frame.width))
-        origin.y = min(max(panelArea.minY, origin.y), max(panelArea.minY, panelArea.maxY - panel.frame.height))
-        panel.setFrameOrigin(origin)
-        let previewFrame = positionPreview(in: area, avoiding: panel.frame)
+        let frames = RecordingToolbarLayout.frames(anchor: region.rect, bounds: screen,
+            mainSize: size, optionsSize: annotationSurface?.optionsSize(skin: toolbarSkin),
+            toolbarOffset: reposition ? nil : offset, skin: toolbarSkin, scale: region.scale)
+        if panel.frame != frames.main { panel.setFrame(frames.main, display: true) }
+        annotationSurface?.positionOptions(frames.options)
         var avoidRects = [panel.frame]
+        if let options = frames.options { avoidRects.append(options) }
+        let previewFrame = positionPreview(in: area, avoiding: panel.frame.union(frames.options ?? .null))
         if let previewFrame { avoidRects.append(previewFrame) }
         positionStatusPill(in: area, avoiding: avoidRects, toolbar: panel.frame)
     }
@@ -943,9 +1071,15 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     func dragToolbar(_ delta: CGPoint, beginning: Bool) {
         guard let panel else { return }
         if beginning { dragOrigin = panel.frame.origin }
-        manualOrigin = CGPoint(x: dragOrigin.x + delta.x, y: dragOrigin.y + delta.y)
+        // CaptureDragHandle reports downward motion as positive, unlike screen coordinates.
+        manualOrigin = CGPoint(x: dragOrigin.x + delta.x, y: dragOrigin.y - delta.y)
         resizeControls(reposition: false)
         manualOrigin = panel.frame.origin
+    }
+
+    func resetToolbarPosition() {
+        manualOrigin = nil
+        resizeControls(reposition: true)
     }
 
     @discardableResult
@@ -1044,8 +1178,8 @@ enum ScrollCaptureCompletionAction { case preview, edit, pin, save, copy, ocr }
     }
 
     private func closeControls() {
+        closeAnnotation()
         presentedOverlay = nil; popoverWindows.removeAll()
-        extendBannerTask?.cancel(); extendBannerTask = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
         if let globalKeyMonitor { NSEvent.removeMonitor(globalKeyMonitor) }; globalKeyMonitor = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }; screenObserver = nil

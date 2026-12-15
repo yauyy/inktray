@@ -12,9 +12,8 @@ struct RecordingToolbarView: View {
 
     var body: some View {
         let message = controller.notice ?? session.error ?? validationMessage
-        CaptureFloatingToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 378) {
-            CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
-                .frame(width: 16, height: 32)
+        CaptureToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 378) {
+            CaptureToolbarGrip(onDrag: controller.dragToolbar, onReset: controller.resetToolbarPosition)
             switch session.state {
             case .ready, .failed: preparation
             case .recording, .paused: recording
@@ -50,9 +49,9 @@ struct RecordingToolbarView: View {
                 Text("3 秒").tag(3)
                 Text("5 秒").tag(5)
             }
-            Divider().frame(height: 18).padding(.horizontal, 2)
+            CaptureToolbarDivider()
             recordingOptions
-            action("录制", label: "开始录制", symbol: "record.circle", emphasized: true) { controller.start() }
+            action("录制", label: "开始录制", symbol: "record.circle") { controller.start() }
                 .disabled(!controller.canStart)
             closeButton("关闭录制工具")
         }
@@ -61,14 +60,8 @@ struct RecordingToolbarView: View {
     private var recording: some View {
         Group {
             if let document = controller.annotationDocument {
-                if controller.toolbarSkin == .system {
-                    ForEach(CaptureMainToolbarItem.annotationItems) { item in
-                        CaptureAnnotationButton(document: document, item: item)
-                    }
-                } else {
-                    MarkTools(document: document, includeCrop: false)
-                }
-                Divider().frame(height: 18).padding(.horizontal, 4)
+                MarkTools(document: document, includeCrop: false)
+                CaptureToolbarDivider()
             }
             HStack(spacing: 6) {
                 recordingIndicator
@@ -87,7 +80,7 @@ struct RecordingToolbarView: View {
             if session.options.microphone {
                 audioIndicator("mic", title: "麦克风", active: session.microphoneActive)
             }
-            Divider().frame(height: 18).padding(.horizontal, 2)
+            CaptureToolbarDivider()
             if session.state == .paused {
                 action("继续", label: "继续录制", symbol: "play.fill") { controller.pauseOrResume() }
                     .disabled(controller.isWorking)
@@ -95,7 +88,7 @@ struct RecordingToolbarView: View {
                 action("暂停", label: "暂停录制", symbol: "pause.fill") { controller.pauseOrResume() }
                     .disabled(controller.isWorking)
             }
-            action("结束", label: "结束录制并预览", symbol: "stop.fill", emphasized: true) { controller.requestStop() }
+            action("结束", label: "结束录制并预览", symbol: "stop.fill") { controller.requestStop() }
                 .disabled(controller.isWorking)
         }
     }
@@ -169,16 +162,8 @@ struct RecordingToolbarView: View {
         CaptureChromeButton(symbol: "xmark", title: label) { controller.closeSafely() }
     }
 
-    private func action(_ title: String, label: String, symbol: String, emphasized: Bool = false,
-                        perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            HStack(spacing: AppStyle.Space.xs) {
-                CaptureSkinGlyph(symbol: symbol, selected: emphasized)
-                Text(title)
-            }
-            .padding(.horizontal, AppStyle.Space.sm).frame(height: AppStyle.Size.iconButton).contentShape(Rectangle())
-        }
-        .captureToolbarButton(selected: emphasized).help(label).accessibilityLabel(label)
+    private func action(_ title: String, label: String, symbol: String, perform: @escaping () -> Void) -> some View {
+        CaptureChromeButton(symbol: symbol, title: label, text: title, action: perform)
     }
 
     private func timeString(_ duration: TimeInterval) -> String {

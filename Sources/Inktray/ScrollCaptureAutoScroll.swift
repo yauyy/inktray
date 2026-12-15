@@ -37,6 +37,7 @@ import ApplicationServices
     private let environment: Environment
     private let target: Target?
     private var lastPostedAt: TimeInterval?
+    private(set) var lastPostedDisplacement = 0
     private static let minimumInterval: TimeInterval = 0.4
 
     init(region: CaptureMediaRegion, environment: Environment? = nil) {
@@ -73,10 +74,11 @@ import ApplicationServices
                                    horizontalPixels: axis == .horizontal ? delta : 0)
         guard environment.post(command) else { return .failed }
         lastPostedAt = now
+        lastPostedDisplacement = -Int(delta)
         return .scrolled
     }
 
-    func resetInterval() { lastPostedAt = nil }
+    func resetInterval() { lastPostedAt = nil; lastPostedDisplacement = 0 }
 
     /// Called only by the explicit settings button. Register the request so
     /// this app appears in the OS list; the user still grants access manually.

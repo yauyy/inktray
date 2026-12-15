@@ -144,6 +144,13 @@ import SwiftUI
                 if toolbar == .glass && mode == "light" {
                     try await CaptureGlassMotionChecks.run(view: view, coordinator: coordinator, directory: directory)
                     evidence += ["glass-tool-motion.gif", "glass-click.gif", "glass-adjacent-click.gif", "glass-motion-frames.json", "glass-selection.json"]
+                    evidence += ["glass-scrub.gif", "glass-scrub-white.png", "glass-scrub-color.png", "glass-scrub-black.png"]
+                    for item in ["select", "shape", "text", "dark-text"] {
+                        evidence += ["glass-\(item)-held.png", "glass-\(item)-rest.png"]
+                    }
+                    if FileManager.default.fileExists(atPath: directory.appendingPathComponent("glass-text-drag.png").path) {
+                        evidence.append("glass-text-drag.png")
+                    }
                 }
                 // Selection handles only appear with the selection tool. Restore the annotation
                 // tool after taking each visual sample so subsequent live-switch checks still apply.
@@ -269,6 +276,118 @@ import SwiftUI
         }
         try require(variants.values.allSatisfy { $0.count == CaptureSkin.toolbarChoices.count },
                     "图片编辑、长截图或录制窗口打开后没有随操作栏设置切换。")
+        recording.closeForApplicationTermination()
+        evidence += try await verifyScrollInput(scroll, window: scrollBar, directory: directory, captureScreen: captureScreen)
+        return evidence
+    }
+
+    /// Send events through the app's normal dispatch path, without moving the
+    /// user's pointer or posting input to any other process.
+    private static func verifyScrollInput(_ session: ScrollCaptureSession, window: NSWindow,
+                                          directory: URL, captureScreen: Bool) async throws -> [String] {
+        guard let root = window.contentView else { throw failure("缺少长截图操作栏。") }
+        session.updateToolbarSkin(.glass)
+        session.setAutomatic(false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.makeKeyAndOrderFront(nil)
+        try await settle()
+        var evidence: [String] = []
+        @discardableResult func snapshot(_ name: String) async throws -> CGImage {
+            let file = "scroll-input-" + name + ".png"
+            let image = try await pixels(of: window, screenCapture: captureScreen)
+            try png(image).write(to: directory.appendingPathComponent(file))
+            evidence.append(file)
+            return image
+        }
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint, count: Int = 1) throws {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: count, pressure: type == .leftMouseDown ? 1 : 0) else {
+                throw failure("无法构造长截图操作栏鼠标事件。")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        func key(_ code: UInt16, _ text: String) async throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else {
+                throw failure("无法构造长截图操作栏键盘事件。")
+            }
+            NSApp.postEvent(event, atStart: false)
+            try await settle()
+        }
+        guard let axis = element("长截图方向，纵向", in: root),
+              AXUIElementSetAttributeValue(axis, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+            throw failure("无法聚焦长截图方向。")
+        }
+        try await settle()
+        try await snapshot("initial")
+        try await key(124, "\u{F703}")
+        try require(session.axis == .horizontal, "右方向键没有切换到横向。")
+        try await snapshot("keyboard")
+        try await key(123, "\u{F702}")
+        try require(session.axis == .vertical, "左方向键没有切换回纵向。")
+
+        var pending = [root]
+        var handle: CaptureDragHandleView?
+        while let view = pending.popLast() {
+            if let grip = view as? CaptureDragHandleView { handle = grip; break }
+            pending.append(contentsOf: view.subviews)
+        }
+        guard let handle else { throw failure("长截图没有共用拖柄。") }
+        let grip = handle.convert(CGPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: nil)
+        let origin = window.frame.origin
+        try mouse(.leftMouseDown, grip)
+        try mouse(.leftMouseDragged, CGPoint(x: grip.x + 22, y: grip.y - 17))
+        try mouse(.leftMouseUp, grip)
+        try await settle()
+        try require(abs(window.frame.minX - origin.x - 22) <= 1 && abs(window.frame.minY - origin.y + 17) <= 1,
+                    "拖柄移动方向或距离错误。")
+        try mouse(.leftMouseDown, grip, count: 2)
+        try mouse(.leftMouseUp, grip, count: 2)
+        try await settle()
+        try require(window.frame.origin == origin, "双击长截图拖柄无法归位。")
+        let range = try controlCenter("scroll-selection-range", in: root, window: window)
+        let initialPreview = session.showPreview
+        for expected in [!initialPreview, initialPreview] {
+            try mouse(.leftMouseDown, range)
+            try mouse(.leftMouseUp, range)
+            try await settle()
+            try require(session.showPreview == expected, "单击长截图尺寸没有切换拼接预览。")
+        }
+        for step in [CGFloat(12), -12] {
+            let before = session.region.rect
+            try mouse(.leftMouseDown, range)
+            try mouse(.leftMouseDragged, CGPoint(x: range.x + step, y: range.y - step))
+            try mouse(.leftMouseUp, range)
+            try await settle()
+            try require(session.region.rect == before.offsetBy(dx: step, dy: -step) &&
+                        !session.isDraggingSelectionFrame && session.showPreview == initialPreview,
+                        "拖动长截图尺寸未正确移动选区，或误切换了预览。")
+        }
+        try await key(37, "l")
+        for _ in 0..<20 where session.phase == .starting { try await settle() }
+        try require(session.phase == .capturing, "长截图没有进入采集状态。")
+        let copy = try controlCenter("复制长截图并关闭 (⌘C)", in: root, window: window)
+        let side = AppStyle.Size.iconButton
+        let button = CGRect(x: copy.x - side / 2, y: copy.y - side / 2, width: side, height: side)
+        func copyBackground(_ name: String) async throws -> [Double] {
+            let image = try await snapshot(name)
+            return try glassSurfaceRGB(image, frame: button, bounds: root.bounds)
+        }
+        let idle = try await copyBackground("collecting")
+        try mouse(.mouseMoved, copy, count: 0)
+        try await settle()
+        let hovered = try await copyBackground("copy-hover")
+        try require(rgbDistance(idle, hovered) >= 6, "长截图复制按钮未响应鼠标移入。")
+        try mouse(.mouseMoved, CGPoint(x: button.maxX + CaptureChromeLayout.buttonSpacing / 2, y: copy.y), count: 0)
+        try await settle()
+        let gap = try await copyBackground("gap")
+        try require(rgbDistance(idle, gap) <= 3, "长截图按钮间隙残留悬停。")
+        try await key(37, "l")
+        try require(session.phase == .paused, "长截图未响应暂停快捷键。")
+        try await press("继续长截图 (L)", in: root)
+        try require(session.phase == .capturing, "长截图未响应继续按钮。")
         return evidence
     }
 
@@ -357,7 +476,7 @@ import SwiftUI
                                         width: plate.width, height: plate.width)
                     let selected = try cropped(visible, to: sample, in: b)
                     try await press("截图圆角", in: side)
-                    side.clearHover()
+                    ToolbarHoverTarget.clear(in: side)
                     try require(!view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有取消选中。")
                     // Accessibility activation also animates. Take the resting
                     // reference after the deselection lens has finished fading.
@@ -377,6 +496,7 @@ import SwiftUI
                     try png(cropped(held, to: side.frame, in: b)).write(to: directory.appendingPathComponent(appearance + "-side-pressed.png"))
                     let iconAtRest = sideAccentWidth(selected, sampleWidth: sample.width)
                     let iconWhileHeld = sideAccentWidth(try cropped(held, to: sample, in: b), sampleWidth: sample.width)
+                    try require(iconAtRest > 0 && iconWhileHeld > 0, "未能识别侧栏静止或按住的图标。")
                     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                         try require(iconWhileHeld >= iconAtRest + 2, "长按时侧栏玻璃没有放大图标。")
                     }
@@ -384,7 +504,7 @@ import SwiftUI
                     try require(view.presentation.isRadiusPopoverPresented, "侧边栏圆角按钮没有重新选中。")
                     if actualWindow {
                         try await press("截图圆角", in: side)
-                        side.clearHover()
+                        ToolbarHoverTarget.clear(in: side)
                         try require(!view.presentation.isRadiusPopoverPresented, "快速点击前圆角面板未关闭。")
                         cases[appearance + "-side-click"] = try await verifySideClickMotion(
                             in: view, window: window, sample: sample, restingWidth: resting["widthPt"] ?? CaptureChromeLayout.sideButtonSize,
@@ -495,12 +615,18 @@ import SwiftUI
         return result
     }
 
+    // Use the same blue-ink detector for stills and motion. A display's
+    // color profile can reduce the green/red difference even on solid ink.
+    private static func isSideAccent(_ pixel: NSColor) -> Bool {
+        pixel.blueComponent - pixel.redComponent >= 0.33 && pixel.greenComponent - pixel.redComponent >= 0.11
+    }
+
     private static func sideAccentWidth(_ image: CGImage, sampleWidth: CGFloat) -> CGFloat {
         let bitmap = NSBitmapImageRep(cgImage: image)
         let columns = (0..<bitmap.pixelsWide).filter { x in
             (0..<bitmap.pixelsHigh).contains { y in
                 guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
-                return c.blueComponent - c.redComponent >= 0.48 && c.greenComponent - c.redComponent >= 0.16
+                return isSideAccent(c)
             }
         }
         guard let first = columns.first, let last = columns.last else { return 0 }
@@ -536,9 +662,7 @@ import SwiftUI
             var bluePixels = 0
             for row in rowSpan {
                 for col in columnSpan {
-                    if let pixel = rgb.colorAt(x: col, y: row)?.usingColorSpace(.sRGB),
-                       pixel.blueComponent - pixel.redComponent >= 0.33,
-                       pixel.greenComponent - pixel.redComponent >= 0.11 {
+                    if let pixel = rgb.colorAt(x: col, y: row)?.usingColorSpace(.sRGB), isSideAccent(pixel) {
                         bluePixels += 1
                     }
                 }
@@ -757,6 +881,21 @@ import SwiftUI
                     "\(context) 期望操作栏 \(toolbar.rawValue)，实际 \(settings.captureToolbarSkin.rawValue)。")
     }
 
+    static func controlCenter(_ name: String, in root: NSView, window: NSWindow) throws -> CGPoint {
+        guard let element = element(name, in: root),
+              let screenTop = NSScreen.screens.first?.frame.maxY else { throw failure("未找到操作栏控件「\(name)」。") }
+        var rawPosition: CFTypeRef?, rawSize: CFTypeRef?, origin = CGPoint.zero, size = CGSize.zero
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &rawPosition) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &rawSize) == .success,
+              let p = rawPosition, let s = rawSize, CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue, .cgPoint, &origin), AXValueGetValue(s as! AXValue, .cgSize, &size), size.width > 0 else {
+            throw failure("无法读取「\(name)」的实际命中范围。")
+        }
+        let location = window.convertPoint(fromScreen: CGPoint(x: origin.x + size.width / 2, y: screenTop - origin.y - size.height / 2))
+        guard root.bounds.contains(root.convert(location, from: nil)) else { throw failure("「\(name)」命中范围超出操作栏。") }
+        return location
+    }
+
     static func element(_ label: String, in root: NSView) -> AXUIElement? {
         guard let window = root.window else { return nil }
         func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -965,7 +1104,10 @@ extension CaptureSkinChecks {
         func open(_ label: String) async throws -> NSWindow {
             try await input.click("glass-choice-" + label)
             for _ in 0..<25 {
-                if let popup = window.childWindows?.first(where: { $0.title == label && $0.isVisible }) { return popup }
+                if let popup = window.childWindows?.first(where: { $0.title == label && $0.isVisible }) {
+                    try require(!popup.frame.intersects(screenRect(main.frame)), "截图下拉菜单遮住了主操作栏。")
+                    return popup
+                }
                 try await Task.sleep(for: .milliseconds(20))
             }
             throw failure("点击「\(label)」没有展示对应的下拉选项。")

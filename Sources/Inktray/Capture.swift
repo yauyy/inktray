@@ -367,11 +367,20 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         selectedView?.commitTextEditing()
         guard active, let view = selectedView, view.isImageReady, let rect = CaptureGeometry.pixelRect(view.selection,viewSize:view.bounds.size,imageSize:view.document.size), rect.width >= 2,rect.height >= 2 else { return }
-        // Every destination uses exactly the composited preview, including
-        // blur/mosaic on the crop edge. The editor imports this merged image
-        // as its baseline, as stated by the corresponding menu action.
-        guard let flattened = view.croppedImage() else { return }
-        let result = ImageDocument(image: flattened)
+        let result: ImageDocument
+        if action == .scrollCapture {
+            // Live capture replaces the initial pixels. Preserve annotations as
+            // editable layers in region coordinates, including existing masks.
+            guard let base = view.image.cropping(to: rect) else { return }
+            result = ImageDocument(image: base)
+            let offset = CGPoint(x: -rect.minX, y: -rect.minY)
+            for mark in view.document.marks where ImageRenderer.paintedBounds(mark).intersects(rect) {
+                result.append(mark.translated(by: offset))
+            }
+        } else {
+            guard let flattened = view.croppedImage() else { return }
+            result = ImageDocument(image: flattened)
+        }
         if action == .copy && !settings.copyClosesCapture {
             if let image = result.flattened() { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([NSImage(cgImage:image,size:result.size)]); view.feedback = "已复制，可继续标注"; view.needsDisplay = true }; return
         }
@@ -465,19 +474,19 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             complete(primaryAction); return
         }
         guard view.isImageReady, view.selection.width >= 2, view.selection.height >= 2 else {
-            sideToolbar?.clearHover()
+            if let chromeOwner { ToolbarHoverTarget.clear(in: chromeOwner) }
             toolbar?.isHidden = true; optionsBar?.isHidden = true; sideToolbar?.isHidden = true; radiusPanel?.isHidden = true
             return
         }
         if chromeOwner !== view || changedScreen {
-            sideToolbar?.clearHover()
+            if let chromeOwner { ToolbarHoverTarget.clear(in: chromeOwner) }
             toolbar?.removeFromSuperview(); optionsBar?.removeFromSuperview(); sideToolbar?.removeFromSuperview(); radiusPanel?.removeFromSuperview()
             toolbar = nil; optionsBar = nil; sideToolbar = nil; radiusPanel = nil; radiusPanelObservation = nil
             chromeOwner = view
             manualToolbarOrigin = nil
             let configuration = settings.captureToolbar.normalized
             if settings.captureMainToolbar {
-                let host = NSHostingView(rootView: CaptureToolbarView(document: view.document, primary: primaryAction,
+                let host = NSHostingView(rootView: CaptureToolbarView(document: view.document,
                     onAction: { [weak self] in self?.complete($0) }, onCancel: { [weak self] in self?.cancel() },
                     onDrag: { [weak self] delta, beginning in self?.dragToolbar(delta, beginning: beginning) },
                     onResetPosition: { [weak self] in self?.manualToolbarOrigin = nil; self?.layoutChrome() },
@@ -501,6 +510,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                     }))
                 host.sizingOptions = []; host.identifier = NSUserInterfaceItemIdentifier("capture-toolbar"); view.addSubview(host); toolbar = host
                 let options = NSHostingView(rootView: CaptureAnnotationOptionsView(document: view.document, skinOverride: settings.captureToolbarSkin,
+                    mainToolbarFrame: { [weak self] in
+                        guard let bar = self?.toolbar, let window = bar.window, !bar.isHidden else { return nil }
+                        return window.convertToScreen(bar.convert(bar.bounds, to: nil))
+                    },
                     glassBackdrop: { [weak self, weak view] in
                         guard let view, let host = self?.optionsBar else { return nil }
                         return CaptureGlassBackdrop(image: view.image, canvasSize: view.bounds.size, toolbarOrigin: host.frame.origin)
@@ -550,14 +563,14 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         sideToolbar?.frame = frames.side
         sideToolbar?.isHidden = false
-        if view.isDraggingSelection { sideToolbar?.clearHover() }
-        else { sideToolbar?.validateHover() }
+        if view.isDraggingSelection { ToolbarHoverTarget.clear(in: view) }
         radiusPanel?.isHidden = !view.presentation.isRadiusPopoverPresented
         radiusPanel?.frame = frames.radius
         view.window?.invalidateCursorRects(for: view)
     }
     func updateToolbarSkin(_ skin: CaptureSkin) {
         guard active, skin != settings.captureToolbarSkin else { return }
+        if let chromeOwner { ToolbarHoverTarget.clear(in: chromeOwner) }
         settings.captureToolbarSkin = skin
         for view in views { view.updateToolbarSkin(skin) }
         toolbar?.updateToolbarSkin(skin)
@@ -882,7 +895,12 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         // With the selection tool, edges and handles show the matching resize cursor.
         if !presentation.isColorPicking, !selection.isEmpty, document.tool == .select {
             for index in [1, 3, 5, 7] { if let strip = edgeHitRect(index) { addCursorRect(strip, cursor: resizeCursor(forHandle: index)) } }
-            for index in 0..<8 where handleRects[index] != nil || index % 2 == 0 { addCursorRect(handleHitRect(index), cursor: resizeCursor(forHandle: index)) }
+            for (index, box) in handleRects.enumerated() {
+                guard let box else { continue }
+                for region in handleHitRects(index, at: CGPoint(x: box.midX, y: box.midY)) {
+                    addCursorRect(region, cursor: resizeCursor(forHandle: index))
+                }
+            }
         }
         if !presentation.isColorPicking, let rect = shapeHandlesRect {
             for region in ShapeResizeGeometry.cursorRegions(in: rect) { addCursorRect(region.rect, cursor: region.handle.cursor) }
@@ -892,27 +910,48 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
     }
     private var handles: [CGPoint] { [CGPoint(x:selection.minX,y:selection.minY),CGPoint(x:selection.midX,y:selection.minY),CGPoint(x:selection.maxX,y:selection.minY),CGPoint(x:selection.maxX,y:selection.midY),CGPoint(x:selection.maxX,y:selection.maxY),CGPoint(x:selection.midX,y:selection.maxY),CGPoint(x:selection.minX,y:selection.maxY),CGPoint(x:selection.minX,y:selection.midY)] }
-    /// Side of the square handles, shrunk for small selections.
-    private var handleSide: CGFloat { min(8, max(5, min(selection.width, selection.height) / 4)) }
-    /// Eight square handles: corners and edge midpoints, in the order of
-    /// `handles`. Midpoint handles are omitted (nil) when the edge is too
-    /// short to show them apart from the corners.
+    /// Square side or glass stroke length, shrunk for small selections.
+    private var handleSide: CGFloat {
+        let maximum: CGFloat = settings.captureToolbarSkin == .glass ? 10 : 8
+        return min(maximum, max(5, min(selection.width, selection.height) / 4))
+    }
+    private func showsHandle(_ index: Int) -> Bool {
+        guard !index.isMultiple(of: 2) else { return true }
+        // The rounded outlines at the ends of glass strokes need extra clearance.
+        let minimumEdge = handleSide * 3 + (settings.captureToolbarSkin == .glass ? 9 : 6)
+        return (index == 1 || index == 5 ? selection.width : selection.height) >= minimumEdge
+    }
+    /// Midpoints are omitted when the edge is too short to separate them from the corners.
     var handleRects: [CGRect?] {
-        let side = handleSide, minimumEdge = side * 3 + 6
+        let side = handleSide
         return handles.enumerated().map { index, center in
-            if index == 1 || index == 5, selection.width < minimumEdge { return nil }
-            if index == 3 || index == 7, selection.height < minimumEdge { return nil }
+            guard showsHandle(index) else { return nil }
             return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
         }
     }
-    /// Pointer area that grabs each handle: larger than the square itself.
-    private func handleHitRect(_ index: Int) -> CGRect {
-        let center = handles[index], reach = max(7, handleSide / 2 + 4)
-        return CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
+    private var handleReach: CGFloat { max(7, handleSide / 2 + 4) }
+    private var cornerReach: CGFloat {
+        settings.captureToolbarSkin == .glass ? max(handleReach, handleSide + 2.5) : handleReach
+    }
+    private func handleHitRects(_ index: Int, at center: CGPoint) -> [CGRect] {
+        guard showsHandle(index) else { return [] }
+        let reach = handleReach
+        let box = CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
+        guard settings.captureToolbarSkin == .glass else { return [box] }
+        if !index.isMultiple(of: 2) {
+            guard let edge = edgeHitRect(index, band: reach) else { return [] }
+            return [box.intersection(edge)]
+        }
+        // Cover both rounded tips of the L without taking more of the movable interior.
+        let length = cornerReach
+        let x = index == 0 || index == 6 ? center.x : center.x - length
+        let y = index == 0 || index == 2 ? center.y : center.y - length
+        return [box, CGRect(x: x, y: center.y - 4, width: length, height: 8),
+                CGRect(x: center.x - 4, y: y, width: 8, height: length)]
     }
     /// Thin strips along each edge (between the corners) that resize that edge.
-    private func edgeHitRect(_ index: Int) -> CGRect? {
-        let r = selection, band: CGFloat = 4, corner = max(7, handleSide / 2 + 4)
+    private func edgeHitRect(_ index: Int, band: CGFloat = 4) -> CGRect? {
+        let r = selection, corner = cornerReach
         switch index {
         case 1: return r.width > corner * 2 ? CGRect(x: r.minX + corner, y: r.minY - band, width: r.width - corner * 2, height: band * 2) : nil
         case 5: return r.width > corner * 2 ? CGRect(x: r.minX + corner, y: r.maxY - band, width: r.width - corner * 2, height: band * 2) : nil
@@ -924,7 +963,9 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     func resizeHandle(at point: CGPoint) -> Int? {
         guard !selection.isEmpty else { return nil }
         let anchors = handles
-        let hit = (0..<8).filter { handleHitRect($0).contains(point) }.min {
+        let hit = anchors.indices.filter { index in
+            handleHitRects(index, at: anchors[index]).contains { $0.contains(point) }
+        }.min {
             hypot(anchors[$0].x - point.x, anchors[$0].y - point.y) < hypot(anchors[$1].x - point.x, anchors[$1].y - point.y)
         }
         return hit ?? [1, 3, 5, 7].first { edgeHitRect($0)?.contains(point) == true }
@@ -975,11 +1016,12 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
+        let stroke = max(2, size / 4)
         NSColor.black.withAlphaComponent(0.57).setStroke()
-        path.lineWidth = 3.7
+        path.lineWidth = stroke + 1.7
         path.stroke()
         selectionColor.setStroke()
-        path.lineWidth = 2
+        path.lineWidth = stroke
         path.stroke()
     }
     private func drawSelectionHandles() {

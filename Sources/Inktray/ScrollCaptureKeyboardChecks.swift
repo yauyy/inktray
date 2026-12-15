@@ -7,13 +7,14 @@ import AppKit
         let page = try image(width: 160, height: 420)
         var scenarios: [[String: String]] = []
         for paused in [false, true] {
-            for overlay in [ScrollCaptureSession.Overlay.crop, .autoScrollPermission] {
+            for overlay in [ScrollCaptureSession.Overlay.autoScrollPermission] {
                 let fixture = try await Fixture(page: page, paused: paused)
                 defer { fixture.close() }
                 let before = try retainedPixels(fixture.session)
                 let phase = fixture.session.phase
                 fixture.session.setOverlay(overlay, isPresented: true)
                 fixture.session.registerPopoverWindow(fixture.popover, for: overlay)
+                try checkOverlayShortcutIsolation(fixture, overlay: overlay)
 
                 let first = try escape(.keyDown, window: fixture.popover)
                 try require(fixture.session.handleControlKeyEvent(first, controlsWindow: fixture.controls) == nil,
@@ -57,24 +58,25 @@ import AppKit
         }
 
         // Keeping a thumbnail is insufficient: the original stitched pixels
-        // must still be exportable after dismissing the crop popover.
+        // must still be exportable after dismissing the permission popover.
         let export = try await Fixture(page: page, paused: true)
         defer { export.close() }
-        export.session.setOverlay(.crop, isPresented: true)
-        export.session.registerPopoverWindow(export.popover, for: .crop)
+        export.session.setOverlay(.autoScrollPermission, isPresented: true)
+        export.session.registerPopoverWindow(export.popover, for: .autoScrollPermission)
         _ = export.session.handleControlKeyEvent(try escape(.keyDown, window: export.popover), controlsWindow: export.controls)
         export.session.requestFinish()
-        try await wait("export after dismissing crop") { export.session.phase == .finished && export.result != nil }
+        try await wait("export after dismissing the permission popover") { export.session.phase == .finished && export.result != nil }
         let expected = page.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 280))!
         try require(export.cancelled == 0 && export.finished == 1 && export.result?.width == expected.width &&
                     export.result?.height == expected.height && pixels(export.result!) == pixels(expected),
-                    "Dismissed crop popover damaged the completed stitched output")
+                    "Dismissed permission popover damaged the completed stitched output")
 
         for overlay in [ScrollCaptureSession.Overlay.axis] {
             let confirmation = try await Fixture(page: page, paused: true)
             defer { confirmation.close() }
             let before = try retainedPixels(confirmation.session)
             confirmation.session.setOverlay(overlay, isPresented: true)
+            try checkOverlayShortcutIsolation(confirmation, overlay: overlay)
             _ = confirmation.session.handleControlKeyEvent(try escape(.keyDown, window: confirmation.controls),
                                                           controlsWindow: confirmation.controls)
             try require(confirmation.session.presentedOverlay == nil && confirmation.session.phase == .paused &&
@@ -85,13 +87,13 @@ import AppKit
 
         let isolated = try await Fixture(page: page, paused: true)
         defer { isolated.close() }
-        isolated.session.setOverlay(.crop, isPresented: true)
-        isolated.session.registerPopoverWindow(isolated.popover, for: .crop)
+        isolated.session.setOverlay(.autoScrollPermission, isPresented: true)
+        isolated.session.registerPopoverWindow(isolated.popover, for: .autoScrollPermission)
         let foreign = hiddenWindow()
         defer { foreign.close() }
         let foreignEscape = try escape(.keyDown, window: foreign)
         let foreignResult = isolated.session.handleControlKeyEvent(foreignEscape, controlsWindow: isolated.controls)
-        try require(foreignResult === foreignEscape && isolated.session.presentedOverlay == .crop &&
+        try require(foreignResult === foreignEscape && isolated.session.presentedOverlay == .autoScrollPermission &&
                     isolated.session.phase == .paused && isolated.cancelled == 0,
                     "An unrelated window's Esc was consumed by the capture session")
 
@@ -103,24 +105,36 @@ import AppKit
                     "A popover key leaked into the toolbar's capture shortcuts")
 
         // Pressing 'a' in controls toggles auto-scroll (and opens permission overlay when missing permission).
-        isolated.session.setOverlay(.crop, isPresented: false)
+        isolated.session.setOverlay(.autoScrollPermission, isPresented: false)
+        for (letter, code) in [("j", UInt16(38)), ("k", UInt16(40)), ("e", UInt16(14))] {
+            let event = try key(.keyDown, window: isolated.controls, characters: letter, keyCode: code)
+            try require(isolated.session.handleControlKeyEvent(event, controlsWindow: isolated.controls) === event &&
+                        isolated.session.phase == .paused && !isolated.session.isBusy, "A removed toolbar action still consumed a key")
+        }
         let autoKey = try key(.keyDown, window: isolated.controls, characters: "a", keyCode: 0)
         let autoKeyResult = isolated.session.handleControlKeyEvent(autoKey, controlsWindow: isolated.controls)
         try require(autoKeyResult == nil && isolated.session.autoScrollPermissionRequired &&
                     isolated.session.presentedOverlay == .autoScrollPermission,
                     "Pressing A in controls did not invoke auto-scroll permission handling")
+        isolated.session.toggleAutoScroll()
+        try require(isolated.session.presentedOverlay == nil && !isolated.session.autoScrolling &&
+                    isolated.session.phase == .paused,
+                    "Clicking the permission anchor again did not dismiss it without starting capture")
+        isolated.session.toggleAutoScroll()
+        try require(isolated.session.presentedOverlay == .autoScrollPermission,
+                    "The permission anchor could not reopen the dismissed popover")
         _ = isolated.session.handleControlKeyEvent(try escape(.keyDown, window: isolated.controls), controlsWindow: isolated.controls)
         try require(isolated.session.presentedOverlay == nil && isolated.cancelled == 0,
                     "Esc after A-key permission popover cancelled instead of dismissing")
-        isolated.session.setOverlay(.crop, isPresented: true)
-        isolated.session.registerPopoverWindow(isolated.popover, for: .crop)
+        isolated.session.setOverlay(.autoScrollPermission, isPresented: true)
+        isolated.session.registerPopoverWindow(isolated.popover, for: .autoScrollPermission)
 
         let marked = MarkedTextView(frame: CGRect(x: 0, y: 0, width: 80, height: 24))
         isolated.popover.contentView = marked
         try require(isolated.popover.makeFirstResponder(marked), "Cannot install generated IME responder")
         let compositionEscape = try escape(.keyDown, window: isolated.popover)
         let compositionResult = isolated.session.handleControlKeyEvent(compositionEscape, controlsWindow: isolated.controls)
-        try require(compositionResult === compositionEscape && isolated.session.presentedOverlay == .crop &&
+        try require(compositionResult === compositionEscape && isolated.session.presentedOverlay == .autoScrollPermission &&
                     isolated.session.phase == .paused && isolated.cancelled == 0,
                     "Esc cancelled a capture or popover while an IME composition owned the key")
         marked.compositionActive = false
@@ -132,17 +146,32 @@ import AppKit
         // Dismissal callbacks for an old popover must not close a newly opened
         // one. This is a lifecycle issue rather than an event-timing delay.
         isolated.session.setOverlay(.autoScrollPermission, isPresented: true)
-        isolated.session.setOverlay(.crop, isPresented: false)
+        isolated.session.setOverlay(.axis, isPresented: false)
         try require(isolated.session.presentedOverlay == .autoScrollPermission,
-                    "An old crop binding dismissed the replacement permission popover")
+                    "An old axis binding dismissed the replacement permission popover")
 
         return ["popoverEscapeScenarios": scenarios,
                 "sameKeyAndHoldDoNotCancel": "passed", "nextIndependentEscCancelsOnce": "passed",
                 "lostKeyUpDoesNotDisableNextEscape": "passed",
                 "dismissedPopoverPreservesExportPixels": "passed", "confirmationEscPriority": "passed",
                 "foreignWindowPassThrough": "passed", "popoverKeysDoNotTriggerToolbarShortcuts": "passed",
+                "overlayBlocksToolbarShortcuts": "passed", "permissionAnchorTogglesPopover": "passed",
                 "imeCompositionOwnsEscape": "passed", "staleDismissalDoesNotCloseReplacement": "passed",
                 "source": "generated pixels, hidden owned windows and in-memory NSEvents only; no shown UI, sendEvent, posted input, desktop capture or permission requests"]
+    }
+
+    private static func checkOverlayShortcutIsolation(_ fixture: Fixture, overlay: ScrollCaptureSession.Overlay) throws {
+        let phase = fixture.session.phase
+        // The toolbar may still receive keys while a child window or a confirmation is on screen.
+        for event in [
+            try key(.keyDown, window: fixture.controls, characters: "l", keyCode: 37),
+            try key(.keyDown, window: fixture.controls, characters: "a", keyCode: 0),
+            try key(.keyDown, window: fixture.controls, characters: "c", keyCode: 8, modifiers: .command)
+        ] {
+            let result = fixture.session.handleControlKeyEvent(event, controlsWindow: fixture.controls)
+            try require(result === event && fixture.session.presentedOverlay == overlay && fixture.session.phase == phase,
+                        "A toolbar shortcut bypassed the \(overlay) overlay")
+        }
     }
 
     @MainActor private final class Fixture {
@@ -225,8 +254,9 @@ import AppKit
     }
 
     private static func key(_ type: NSEvent.EventType, window: NSWindow, characters: String,
-                            keyCode: UInt16, repeated: Bool = false, timestamp: TimeInterval? = nil) throws -> NSEvent {
-        guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                            keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [], repeated: Bool = false,
+                            timestamp: TimeInterval? = nil) throws -> NSEvent {
+        guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,
                                           timestamp: timestamp ?? ProcessInfo.processInfo.systemUptime,
                                           windowNumber: window.windowNumber, context: nil,
                                           characters: characters, charactersIgnoringModifiers: characters,

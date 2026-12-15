@@ -65,6 +65,13 @@ private struct GlassMotion {
     var lift: CaptureGlassLift
     var plate: CaptureGlassLift
     var earliestLanding: TimeInterval
+    var stretch: CGFloat = 0
+
+    // The lens rounds out again even if the pointer stops without releasing.
+    func stretch(at time: TimeInterval) -> CGFloat {
+        let t = min(1, max(0, (time - slide.began - 0.025) / 0.15))
+        return stretch * (1 - t * t * (3 - 2 * t))
+    }
 
     var lastFrame: TimeInterval {
         max(slide.began + slide.duration + GlassSlide.settle, lift.lastFrame)
@@ -75,7 +82,7 @@ private struct GlassMotion {
 struct GlassMotionReader<Content: View>: View {
     let request: GlassLensRequest
     let stepExtent: CGFloat
-    @ViewBuilder var content: (CGFloat?, CGFloat, CGFloat) -> Content
+    @ViewBuilder var content: (CGFloat?, CGFloat, CGFloat, CGFloat) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduced
     @GlassState private var motion: GlassMotion?
     @GlassState private var animating = false
@@ -86,7 +93,8 @@ struct GlassMotionReader<Content: View>: View {
             let time = now
             let x = request.scrub ?? (reduced ? nil : motion?.slide.position(at: time).x) ?? request.target
             content(x, reduced ? 0 : motion?.lift.value(at: time) ?? 0,
-                    reduced ? 0 : motion?.plate.value(at: time) ?? 0)
+                    reduced ? 0 : motion?.plate.value(at: time) ?? 0,
+                    reduced ? 0 : motion?.stretch(at: time) ?? 0)
         }
         .preference(key: CaptureGlassLiftPreference.self, value: motion.map { [$0.plate] } ?? [])
         .onChange(of: request, initial: true) { old, next in retarget(from: old, to: next) }
@@ -125,7 +133,17 @@ struct GlassMotionReader<Content: View>: View {
             if !next.held { plate.releasePlate(at: time) }
             nextMotion = GlassMotion(slide: slide, lift: lift, plate: plate, earliestLanding: holdUntil)
         } else if var active = motion {
-            if active.slide.target != target || old.scrub != nil { active.slide = slide }
+            if active.slide.target != target || old.scrub != nil {
+                let previous = active.stretch(at: time)
+                if next.scrub != nil {
+                    let dt = max(1 / 120.0, time - active.slide.began)
+                    let speed = min(1, steps / dt / 10)
+                    active.stretch = previous + (speed - previous) * (1 - exp(-dt / 0.045))
+                } else {
+                    active.stretch = previous
+                }
+                active.slide = slide
+            }
             if old.held && !next.held {
                 // Scrubbing presents the pointer position directly. Release carries that actual
                 // position into the last snap, even if a slow drag outlasted the press animation.
@@ -168,57 +186,89 @@ struct CaptureGlassLens {
                height: resting.height * (1 + 0.32 * lift))
     }
 
+    // Refraction bends the scene, but zooming an entire icon about the centre of
+    // the lens would push it through the edge when dragging between two tools.
+    static func glyphScale(offset: CGFloat, radius: CGFloat, zoom: CGFloat) -> CGFloat {
+        let t = min(1, max(0, (radius - abs(offset)) / 10))
+        return 1 + (zoom - 1) * t * t * (3 - 2 * t)
+    }
+
     func draw(in context: GraphicsContext, rect lens: CGRect, lift: CGFloat,
               drawContent: (GraphicsContext, CGFloat) -> Void = { _, _ in }) {
         let hull = shape.path(in: lens)
         let fog = CaptureGlassPalette.restingFill(dark: dark, increasedContrast: increasedContrast)
-        let solid = reduceTransparency || increasedContrast
-        context.fill(hull, with: .color(fog.opacity(solid ? 1 : 1 - lift)))
-        if lift <= 0.001 || solid {
-            var inside = context
-            inside.clip(to: hull)
+        var inside = context
+        inside.clip(to: hull)
+        if lift <= 0.001 || reduceTransparency || increasedContrast {
+            context.fill(hull, with: .color(fog))
             drawContent(inside, 1 + 0.22 * lift)
             return
         }
 
-        // Each ring samples a different part of the same captured desktop and glyph layer.
-        // Stronger refraction near the curved rim makes a crossing symbol bend at the edge.
-        let sample = backdrop?()
-        let photo = sample.map { context.resolve(Image(decorative: $0.image, scale: 1)) }
-        let bevel = lift * lens.height / 44
-        let bands = [(outer: 0.0, inner: 1.2 * bevel, zoom: 1.56),
-                     (outer: 1.2 * bevel, inner: 3.3 * bevel, zoom: 1.36),
-                     (outer: 3.3 * bevel, inner: 0, zoom: 1.22)]
-        for band in bands {
-            var shell = shape.path(in: lens.insetBy(dx: band.outer, dy: band.outer))
-            if band.inner > 0 { shell.addPath(shape.path(in: lens.insetBy(dx: band.inner, dy: band.inner))) }
-            var glass = context
-            glass.clip(to: shell, style: FillStyle(eoFill: true))
-            let zoom = 1 + (band.zoom - 1) * lift
-            if let sample, let photo {
-                let anchor = CGPoint(x: sample.toolbarOrigin.x + rowOrigin.x + lens.midX,
-                                     y: sample.toolbarOrigin.y + rowOrigin.y + lens.midY)
-                let dest = CGRect(x: lens.midX - anchor.x * zoom, y: lens.midY - anchor.y * zoom,
-                                  width: sample.canvasSize.width * zoom, height: sample.canvasSize.height * zoom)
-                var scene = glass
-                scene.opacity = (band.inner == 0 ? 0.53 : 0.72) * lift
-                scene.draw(photo, in: dest)
+        // A contact shadow belongs outside the lens. Clipping the centre also
+        // keeps its tint independent of the strength of the shadow.
+        var shadow = context
+        shadow.clip(to: hull, options: .inverse)
+        shadow.opacity *= lift
+        let scale = lens.height / 44
+        shadow.addFilter(.shadow(color: .black.opacity(dark ? 0.48 : 0.28),
+                                 radius: 3 * scale, y: 2.1 * scale, options: .shadowOnly))
+        shadow.fill(hull, with: .color(.white))
+
+        let center = CGPoint(x: lens.midX, y: lens.midY)
+        let top = CGPoint(x: center.x, y: lens.minY)
+        let bottom = CGPoint(x: center.x, y: lens.maxY)
+        if let sample = backdrop?() {
+            let photo = context.resolve(Image(decorative: sample.image, scale: 1))
+            let anchor = CGPoint(x: sample.toolbarOrigin.x + rowOrigin.x + center.x,
+                                 y: sample.toolbarOrigin.y + rowOrigin.y + center.y)
+            func sampleRect(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+                CGRect(x: center.x - anchor.x * x, y: center.y - anchor.y * y,
+                       width: sample.canvasSize.width * x, height: sample.canvasSize.height * y)
             }
-            let tint = (dark ? Color.black : .white).opacity((dark ? 0.22 : 0.26) * lift)
-            glass.fill(hull, with: .color(tint))
-            drawContent(glass, zoom)
+            var refraction = inside
+            refraction.addFilter(.saturation(1.55))
+            var scene = refraction
+            scene.opacity *= (dark ? 0.22 : 0.32) * lift
+            let zoom = 1 + 0.12 * lift
+            scene.draw(photo, in: sampleRect(zoom, zoom))
+            // The curved edge pulls in the scene just outside the toolbar.
+            // Feather its inner boundary to avoid a second outline.
+            var edge = refraction
+            edge.opacity *= (dark ? 0.46 : 0.70) * lift
+            edge.clipToLayer { mask in
+                mask.addFilter(.blur(radius: 1.1 * scale))
+                let curve = Gradient(colors: [.white, .white.opacity(0.34), .white])
+                mask.stroke(hull, with: .linearGradient(curve, startPoint: top, endPoint: bottom),
+                            lineWidth: 9 * scale * lift)
+            }
+            edge.draw(photo, in: sampleRect(1 - 0.18 * lift, 1 - 0.36 * lift))
         }
 
-        // A dark lower reflection and a narrow highlight give clear glass a visible edge
-        // on both white windows and detailed photographs, while leaving its center clear.
-        let edge = shape.path(in: lens.insetBy(dx: 0.55, dy: 0.55))
-        let rim = Gradient(colors: [.white.opacity(0.90), .white.opacity(0.14), .black.opacity(0.25),
-                                    .white.opacity(0.78), .black.opacity(0.16), .white.opacity(0.90)])
+        // Always retain the selection above the refracted scene. Without this
+        // layer a white window or a dark canvas can erase a fully raised lens.
+        context.fill(hull, with: .color(fog.opacity(1 - (dark ? 0.17 : 0.60) * lift)))
         var light = context
-        light.opacity = lift
-        light.stroke(edge, with: .conicGradient(rim, center: CGPoint(x: lens.midX, y: lens.midY), angle: .degrees(-55)), lineWidth: 1.1)
-        let inner = shape.path(in: lens.insetBy(dx: 2.4 * bevel, dy: 2.4 * bevel))
-        light.stroke(inner, with: .linearGradient(Gradient(colors: [.white.opacity(0.40), .clear, .black.opacity(0.13)]),
-                                                  startPoint: lens.origin, endPoint: CGPoint(x: lens.midX, y: lens.maxY)), lineWidth: 0.8)
+        light.opacity *= lift
+        let wash = Gradient(colors: dark
+            ? [.white.opacity(0.10), .black.opacity(0.10), .white.opacity(0.02)]
+            : [.white.opacity(0.23), .white.opacity(0.12), .white.opacity(0.20)])
+        light.fill(hull, with: .linearGradient(wash, startPoint: top, endPoint: bottom))
+        var shade = inside
+        shade.addFilter(.shadow(color: .black.opacity(0.19 * lift), radius: 2.8 * scale,
+                                y: 2.5 * scale, options: .shadowOnly))
+        var outside = Path(lens.insetBy(dx: -14 * scale, dy: -14 * scale))
+        outside.addPath(hull)
+        shade.fill(outside, with: .color(.white), style: FillStyle(eoFill: true))
+        drawContent(inside, 1 + 0.22 * lift)
+
+        // A pair of short reflections on opposite shoulders fades to clear
+        // instead of tracing the entire outline with a bright stroke.
+        let width: CGFloat = 0.75
+        let edge = shape.path(in: lens.insetBy(dx: width / 2, dy: width / 2))
+        let glint = Color.white.opacity(dark ? 0.44 : 0.60)
+        let rim = Gradient(colors: [glint, .cyan.opacity(0.12), .black.opacity(0.23), .clear, glint.opacity(0.8),
+                                    .orange.opacity(0.12), .black.opacity(0.21), .clear, glint])
+        light.stroke(edge, with: .conicGradient(rim, center: center, angle: .degrees(-144)), lineWidth: width)
     }
 }

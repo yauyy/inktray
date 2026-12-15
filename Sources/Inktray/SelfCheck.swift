@@ -92,7 +92,7 @@ import Carbon
             render(NSHostingView(rootView:PreferencesView(model:model)),size:CGSize(width:920,height:680),to:directory.appendingPathComponent("capture-settings.png"))
             render(NSHostingView(rootView:EditorView(model:model,document:doc)),size:CGSize(width:1120,height:730),to:directory.appendingPathComponent("editor.png"))
             doc.tool = .rectangle
-            render(NSHostingView(rootView:CaptureToolbarView(document:doc,primary:.edit,onAction:{ _ in },onCancel:{})),size:CaptureChromeLayout.toolbarSize,to:directory.appendingPathComponent("capture-toolbar.png"))
+            render(NSHostingView(rootView:CaptureToolbarView(document:doc,onAction:{ _ in },onCancel:{})),size:CaptureChromeLayout.toolbarSize,to:directory.appendingPathComponent("capture-toolbar.png"))
             // Every options row must fit inside the width the layout reserves for it.
             let optionsDoc = ImageDocument(image:original)
             for tool in MarkTool.allCases where tool != .select && tool != .crop {
@@ -105,7 +105,7 @@ import Carbon
                 } }
             }
             // The reserved toolbar width must match its content: no blank side margins.
-            let naturalToolbar = NSHostingView(rootView:CaptureToolbarView(document:doc,primary:.edit,onAction:{ _ in },onCancel:{}).fixedSize()).fittingSize
+            let naturalToolbar = NSHostingView(rootView:CaptureToolbarView(document:doc,onAction:{ _ in },onCancel:{}).fixedSize()).fittingSize
             guard naturalToolbar.width <= CaptureChromeLayout.toolbarSize.width + 0.5, CaptureChromeLayout.toolbarSize.width - naturalToolbar.width <= 2 else {
                 throw NSError(domain:"self-check",code:9,userInfo:[NSLocalizedDescriptionKey:"Toolbar width \(CaptureChromeLayout.toolbarSize.width) does not match its content \(naturalToolbar.width)"])
             }
@@ -129,6 +129,9 @@ import Carbon
                 render(selection,size:CGSize(width:620,height:420),to:directory.appendingPathComponent("capture-selection-handles.png"))
                 selection.selection = CGRect(x:260,y:170,width:70,height:46)
                 render(selection,size:CGSize(width:620,height:420),to:directory.appendingPathComponent("capture-small-selection-handles.png"))
+                selection.updateToolbarSkin(.glass)
+                selection.selection = CGRect(x: 35, y: 28, width: 340, height: 150)
+                render(selection, size: CGSize(width: 410, height: 206), to: directory.appendingPathComponent("capture-glass-handles.png"))
             }
             model.settingsSection = .pin
             render(NSHostingView(rootView:PreferencesView(model:model)),size:CGSize(width:920,height:680),to:directory.appendingPathComponent("pin-settings.png"))

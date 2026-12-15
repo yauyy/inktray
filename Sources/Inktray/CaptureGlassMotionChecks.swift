@@ -24,6 +24,8 @@ import UniformTypeIdentifiers
         let obscure = try position(.obscure, in: host, window: window)
         let arrow = try position(.arrow, in: host, window: window)
         let shape = try position(.shape, in: host, window: window)
+        let select = try position(.select, in: host, window: window)
+        let text = try position(.text, in: host, window: window)
         let toolbar = view.convert(host.bounds, from: host)
         // Keep both end caps and every action visible, including the rail's outward motion.
         let crop = toolbar.insetBy(dx: -8, dy: -4).intersection(view.bounds).integral
@@ -45,6 +47,9 @@ import UniformTypeIdentifiers
             }
         }
         var shapeSelected: CGImage?, obscureSelected: CGImage?
+        var stills: [String: CGImage] = [:]
+        let movieEnd: TimeInterval
+        let scrubRange: ClosedRange<TimeInterval>
         var events: [String: TimeInterval] = [:]
         var restingPen: (TimeInterval, CGImage)?
         func mark(_ name: String) { events[name] = CMClockGetTime(CMClockGetHostTimeClock()).seconds }
@@ -91,16 +96,38 @@ import UniformTypeIdentifiers
             try await expect(.arrow, in: view)
             try await Task.sleep(for: .milliseconds(650))
             mark("end")
-            try await tap(shape, in: window)
-            try await expect(.rectangle, in: view)
-            try await Task.sleep(for: .milliseconds(750))
-            shapeSelected = frames.latest()
+            // Keep the extra stills outside the measured trace. Sample the raised lens
+            // before mouse-up, then let it settle before moving to the next control.
+            func hold(_ item: CaptureMainToolbarItem, at point: CGPoint, tool: MarkTool, prefix: String = "") async throws {
+                try send(.leftMouseDown, at: point, to: window)
+                try await Task.sleep(for: .milliseconds(460))
+                let held = frames.latest()
+                try send(.leftMouseUp, at: point, to: window)
+                try await expect(tool, in: view)
+                try await Task.sleep(for: .milliseconds(365))
+                guard let held, let rest = frames.latest() else { throw failure("缺少「\(item.title)」的按住或静止帧。") }
+                stills[prefix + item.rawValue + "-held"] = held
+                stills[prefix + item.rawValue + "-rest"] = rest
+            }
+            try await hold(.shape, at: shape, tool: .rectangle)
+            shapeSelected = stills["shape-rest"]
+            try await hold(.select, at: select, tool: .select)
+            try await hold(.text, at: text, tool: .text)
+            movieEnd = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+            let originalAppearance = window.appearance
+            defer { window.appearance = originalAppearance }
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await hold(.text, at: text, tool: .text, prefix: "dark-")
+            scrubRange = try await recordScrub(view: view, window: window, frames: frames, crop: crop, text: text,
+                                               arrow: arrow, obscure: obscure, directory: directory)
         } catch {
             localSampler?.cancel(); try? await film?.stopCapture()
             throw error
         }
         localSampler?.cancel(); try await film?.stopCapture()
-        try frames.save(to: directory.appendingPathComponent("glass-tool-motion.gif"))
+        for (name, image) in stills { try savePNG(image, name: name, directory: directory) }
+        try frames.save(to: directory.appendingPathComponent("glass-tool-motion.gif"), range: 0...movieEnd)
+        try frames.save(to: directory.appendingPathComponent("glass-scrub.gif"), range: scrubRange)
         guard let shapeSelected, let obscureSelected, let start = events["tapDown"], let hold = events["holdDown"] else { throw failure("缺少静止参照帧或点击时间。") }
         let penCenter = view.convert(pen, from: nil)
         let farX = view.convert(obscure, from: nil).x
@@ -112,7 +139,8 @@ import UniformTypeIdentifiers
         if let restingPen { evidence.insert(restingPen, at: 0) }
         try checkMotion(frames: evidence, shapeSelected: shapeSelected, obscureSelected: obscureSelected,
                         crop: crop, pen: penCenter, far: farX,
-                        arrow: view.convert(arrow, from: nil).x, events: events, directory: directory)
+                        arrow: view.convert(arrow, from: nil).x, text: view.convert(text, from: nil).x,
+                        events: events, directory: directory)
         guard let focus = CaptureSkinChecks.element("capture-glass-tool-pen", in: host),
               AXUIElementSetAttributeValue(focus, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
             throw failure("无法让实际画笔工具取得键盘焦点。")
@@ -134,6 +162,121 @@ import UniformTypeIdentifiers
         try await tap(shape, in: window)
         try await expect(.rectangle, in: view)
         view.focusForKeyboard()
+    }
+
+    // Park the lens between two glyphs on featureless backgrounds. A photo alone
+    // can hide a missing shadow, or a zoom that pushes both symbols out of view.
+    private static func recordScrub(view: SelectionView, window: NSWindow, frames: GlassEvidenceFrames, crop: CGRect,
+                                    text: CGPoint, arrow: CGPoint, obscure: CGPoint, directory: URL) async throws -> ClosedRange<TimeInterval> {
+        let original = view.image
+        defer { view.replaceBackground(original); view.onChange?() }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGContext(data: nil, width: original.width, height: original.height, bitsPerComponent: 8,
+                                 bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw failure("无法绘制玻璃拖动测试背景。")
+        }
+        let size = view.bounds.size
+        cg.scaleBy(x: CGFloat(original.width) / size.width, y: CGFloat(original.height) / size.height)
+        let y = size.height - view.convert(text, from: nil).y
+        let midpoint = CGPoint(x: (arrow.x + text.x) / 2, y: text.y)
+        func move(from start: CGPoint, to end: CGPoint, steps: Int) async throws {
+            for index in 1...steps {
+                let x = start.x + (end.x - start.x) * CGFloat(index) / CGFloat(steps)
+                try send(.leftMouseDragged, at: CGPoint(x: x, y: text.y), to: window)
+                try await Task.sleep(for: .milliseconds(17))
+            }
+        }
+        let workspace = NSWorkspace.shared
+        let checkLift = !workspace.accessibilityDisplayShouldReduceMotion && !workspace.accessibilityDisplayShouldReduceTransparency
+            && !workspace.accessibilityDisplayShouldIncreaseContrast
+        var start: TimeInterval?
+        for scene in ["white", "color", "black"] {
+            window.appearance = NSAppearance(named: scene == "black" ? .darkAqua : .aqua)
+            cg.setFillColor(CGColor(gray: scene == "black" ? 0.06 : 1, alpha: 1))
+            cg.fill(view.bounds)
+            if scene == "color" {
+                cg.setFillColor(CGColor(srgbRed: 0.28, green: 0.72, blue: 1, alpha: 1))
+                cg.fill(CGRect(x: 0, y: y + 20, width: size.width, height: size.height))
+                cg.setFillColor(CGColor(srgbRed: 0.53, green: 0.97, blue: 1, alpha: 1))
+                cg.fill(CGRect(x: 0, y: y - 6, width: size.width, height: 26))
+                cg.setFillColor(CGColor(srgbRed: 1, green: 0.55, blue: 0.16, alpha: 1))
+                cg.fill(CGRect(x: 0, y: 0, width: size.width, height: y - 20))
+            }
+            guard let image = cg.makeImage(), view.replaceBackground(image) else { throw failure("无法切换拖动测试背景。") }
+            view.onChange?()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(350))
+            if start == nil { start = CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+            try await Task.sleep(for: .milliseconds(160))
+            try send(.leftMouseDown, at: text, to: window)
+            try await Task.sleep(for: .milliseconds(280))
+            try await move(from: text, to: midpoint, steps: 10)
+            try await Task.sleep(for: .milliseconds(300))
+            guard let image = frames.latest() else { throw failure("缺少跨图标拖动帧。") }
+            try savePNG(image, name: "scrub-" + scene, directory: directory)
+            if checkLift {
+                try checkMidpoint(image, crop: crop, center: view.convert(midpoint, from: nil),
+                                  pitch: abs(text.x - arrow.x), scene: scene)
+            }
+            try await move(from: midpoint, to: arrow, steps: 8)
+            try await move(from: arrow, to: obscure, steps: 16)
+            try await move(from: obscure, to: text, steps: 18)
+            try send(.leftMouseUp, at: text, to: window)
+            try await expect(.text, in: view)
+            try await Task.sleep(for: .milliseconds(390))
+        }
+        guard let start else { throw failure("未开始录制拖动。") }
+        return start...CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    }
+
+    private static func checkMidpoint(_ image: CGImage, crop: CGRect, center: CGPoint, pitch: CGFloat, scene: String) throws {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let scale = CGFloat(image.width) / crop.width
+        func color(_ dx: CGFloat, _ dy: CGFloat = 0) throws -> NSColor {
+            let x = Int((center.x - crop.minX + dx) * scale)
+            let y = Int((center.y - crop.minY + dy) * scale)
+            guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { throw failure("无法读取玻璃滑片像素。") }
+            return pixel
+        }
+        if scene == "color" {
+            // Sample between icons, outside the raised lens. The blue band should
+            // still be distinguishable from the white band through the plate.
+            if #available(macOS 26, *) {
+                let upper = try color(-pitch, -11), lower = try color(-pitch, 13)
+                let blue = upper.blueComponent - upper.redComponent
+                guard blue > 0.10, blue - (lower.blueComponent - lower.redComponent) > 0.12 else {
+                    throw failure("玻璃底板遮住了测试图的蓝白分区。")
+                }
+            }
+            return
+        }
+        for direction: CGFloat in [-1, 1] {
+            let offset = direction * pitch / 2
+            var lit = 0
+            for dx in -10...10 {
+                for dy in -10...10 {
+                    let pixel = try color(offset + CGFloat(dx), CGFloat(dy))
+                    if pixel.blueComponent - pixel.redComponent > 0.25 { lit += 1 }
+                }
+            }
+            guard lit >= 40 else { throw failure("拖到两个工具之间时，\(scene) 背景有图标被裁掉或未点亮。") }
+            // Compare the unoccupied centre and both shoulders with the plate,
+            // excluding the icons so blue ink alone cannot satisfy this check.
+            let plate = try color(direction * pitch).brightnessComponent
+            var contrast = abs(try color(0).brightnessComponent - plate)
+            for step in 0...14 {
+                let x = direction * (pitch * 0.72 + CGFloat(step) * 0.5)
+                contrast = max(contrast, abs(try color(x).brightnessComponent - plate))
+            }
+            guard contrast >= 0.04 else { throw failure("拖动中玻璃滑片在 \(scene) 背景上与底栏融为一体。") }
+        }
+    }
+
+    private static func savePNG(_ image: CGImage, name: String, directory: URL) throws {
+        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw failure("无法编码玻璃操作栏 PNG。")
+        }
+        try data.write(to: directory.appendingPathComponent("glass-\(name).png"))
     }
 
     private struct LensFrame: Codable {
@@ -173,9 +316,9 @@ import UniformTypeIdentifiers
     }
 
     /// Each half uses a real still with the lens parked on the opposite side.
-    /// This keeps the shape lens and blue disclosure out of the pen's reference region.
+    /// This keeps the shape lens out of the pen's reference region.
     private static func checkMotion(frames: [(TimeInterval, CGImage)], shapeSelected: CGImage, obscureSelected: CGImage,
-                                    crop: CGRect, pen: CGPoint, far: CGFloat, arrow: CGFloat,
+                                    crop: CGRect, pen: CGPoint, far: CGFloat, arrow: CGFloat, text: CGFloat,
                                     events: [String: TimeInterval], directory: URL) throws {
         let scale = CGFloat(shapeSelected.width) / crop.width
         let margin = min(46, abs(far - pen.x) / 4)
@@ -255,7 +398,15 @@ import UniformTypeIdentifiers
             return LensFrame(timeMs: (time - start) * 1000, x: x, width: CGFloat(columns.count) / scale + capCorrection,
                              height: height)
         }
-        let samples = try frames.compactMap { try outline($0.1, at: $0.0) }
+        let measured = try frames.compactMap { time, frame in
+            try outline(frame, at: time).map { ($0, frame) }
+        }
+        let samples = measured.map(\.0)
+        if let begin = milliseconds["dragStart"], let end = milliseconds["dragUp"],
+           let nearest = measured.filter({ (begin..<end).contains($0.0.timeMs) })
+               .min(by: { abs($0.0.x - text) < abs($1.0.x - text) }) {
+            try savePNG(nearest.1, name: "text-drag", directory: directory)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         struct Trace: Encodable { let eventsMs: [String: Double]; let frames: [LensFrame] }
@@ -367,18 +518,7 @@ import UniformTypeIdentifiers
 
     static func position(_ item: CaptureMainToolbarItem, in root: NSView, window: NSWindow) throws -> CGPoint {
         let name = item.isSkinDrawingTool ? "capture-glass-tool-" + item.rawValue : item.title
-        guard let element = CaptureSkinChecks.element(name, in: root),
-              let screenTop = NSScreen.screens.first?.frame.maxY else { throw failure("未找到真实玻璃工具「\(item.title)」。") }
-        var rawPosition: CFTypeRef?, rawSize: CFTypeRef?, origin = CGPoint.zero, size = CGSize.zero
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &rawPosition) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &rawSize) == .success,
-              let p = rawPosition, let s = rawSize, CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
-              AXValueGetValue(p as! AXValue, .cgPoint, &origin), AXValueGetValue(s as! AXValue, .cgSize, &size), size.width > 0 else {
-            throw failure("无法读取「\(item.title)」的实际命中范围。")
-        }
-        let location = window.convertPoint(fromScreen: CGPoint(x: origin.x + size.width / 2, y: screenTop - origin.y - size.height / 2))
-        guard root.bounds.contains(root.convert(location, from: nil)) else { throw failure("「\(item.title)」命中范围超出操作栏。") }
-        return location
+        return try CaptureSkinChecks.controlCenter(name, in: root, window: window)
     }
 
     private static func send(_ type: NSEvent.EventType, at point: CGPoint, to window: NSWindow) throws {
@@ -421,6 +561,8 @@ final class GlassEvidenceFrames: NSObject, SCStreamOutput, @unchecked Sendable {
         config.showsCursor = false
         config.capturesAudio = false
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        self.crop = crop
+        self.bounds = bounds
         if let parent = window.parent {
             // A desktopIndependentWindow stream of an attached child can return its entire
             // parent scaled to the child's size. Crop the actual display composite instead.
@@ -437,13 +579,21 @@ final class GlassEvidenceFrames: NSObject, SCStreamOutput, @unchecked Sendable {
             config.ignoreGlobalClipDisplay = false
             config.width = Int((frame.width * screen.backingScaleFactor).rounded())
             config.height = Int((frame.height * screen.backingScaleFactor).rounded())
+        } else if let screen = window.screen, window.frame == screen.frame, bounds == window.contentView?.bounds,
+                  let display = available.displays.first(where: { $0.displayID == ScreenCaptureService.screenID(screen) }) {
+            // A full Retina screen can exceed the stream's native output size.
+            // Capture just the owned toolbar at display resolution, before any resampling.
+            filter = SCContentFilter(display: display, including: [own])
+            config.sourceRect = crop
+            config.width = Int((crop.width * screen.backingScaleFactor).rounded())
+            config.height = Int((crop.height * screen.backingScaleFactor).rounded())
+            self.bounds = CGRect(origin: .zero, size: crop.size)
+            self.crop = self.bounds
         } else {
             filter = SCContentFilter(desktopIndependentWindow: own)
             config.width = Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded())
             config.height = Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded())
         }
-        self.crop = crop
-        self.bounds = bounds
         let capture = SCStream(filter: filter, configuration: config, delegate: nil)
         try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await capture.startCapture()

@@ -48,8 +48,8 @@ struct ScrollCapturePreview: View {
         guard let snapshot = session.snapshot, snapshot.width > 0, snapshot.height > 0 else { return .zero }
         if session.axis == .vertical, full.height > visible.height {
             let sy = full.height / CGFloat(snapshot.height)
-            let vpMinY = snapshot.viewportRect.minY * sy
-            let vpMaxY = snapshot.viewportRect.maxY * sy
+            let vpMinY = session.displayedViewport.minY * sy
+            let vpMaxY = session.displayedViewport.maxY * sy
             let maxScrollY = full.height - visible.height
             let targetY = session.scrollDirection < 0
                 ? (vpMinY - 14)
@@ -57,8 +57,8 @@ struct ScrollCapturePreview: View {
             return CGPoint(x: 0, y: min(max(0, targetY), maxScrollY))
         } else if session.axis == .horizontal, full.width > visible.width {
             let sx = full.width / CGFloat(snapshot.width)
-            let vpMinX = snapshot.viewportRect.minX * sx
-            let vpMaxX = snapshot.viewportRect.maxX * sx
+            let vpMinX = session.displayedViewport.minX * sx
+            let vpMaxX = session.displayedViewport.maxX * sx
             let maxScrollX = full.width - visible.width
             let targetX = session.scrollDirection < 0
                 ? (vpMinX - 14)
@@ -132,14 +132,14 @@ struct ScrollCapturePreview: View {
     }
 
     private func highlightedViewportRect(fullSize: CGSize, visibleSize: CGSize, scrollOffset: CGPoint) -> CGRect? {
-        guard session.currentFrameMatched, let snapshot = session.snapshot,
-              snapshot.width > 0, snapshot.height > 0, !snapshot.viewportRect.isEmpty else { return nil }
+        guard session.isAnnotating || session.currentFrameMatched, let snapshot = session.snapshot,
+              snapshot.width > 0, snapshot.height > 0, !session.displayedViewport.isEmpty else { return nil }
         let sx = fullSize.width / CGFloat(snapshot.width)
         let sy = fullSize.height / CGFloat(snapshot.height)
-        let rawRect = CGRect(x: snapshot.viewportRect.minX * sx - scrollOffset.x,
-                             y: snapshot.viewportRect.minY * sy - scrollOffset.y,
-                             width: max(6, snapshot.viewportRect.width * sx),
-                             height: max(6, snapshot.viewportRect.height * sy))
+        let rawRect = CGRect(x: session.displayedViewport.minX * sx - scrollOffset.x,
+                             y: session.displayedViewport.minY * sy - scrollOffset.y,
+                             width: max(6, session.displayedViewport.width * sx),
+                             height: max(6, session.displayedViewport.height * sy))
         let bounds = CGRect(origin: .zero, size: visibleSize)
         let clipped = rawRect.intersection(bounds)
         guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return nil }
@@ -182,12 +182,23 @@ struct ScrollCaptureStatusPill: View {
         case .starting:
             return Descriptor(leading: .spinner, text: "正在准备实时画面…", hint: nil, background: dark)
         case .paused:
+            if session.isAnnotating {
+                if session.isBusy {
+                    return Descriptor(leading: .spinner, text: "正在准备长图…", hint: nil, background: dark)
+                }
+                let prompt = session.annotationDocument.tool == .select ? "拖动或滚动查看长图" : "标注中 · 滚动查看长图"
+                return Descriptor(leading: .dot(AppStyle.accent),
+                    text: session.isPickingColor ? "点击长图复制颜色" : prompt, hint: "按 L 继续拼接", background: dark)
+            }
             return Descriptor(leading: .dot(.orange), text: "已暂停", hint: "按 L 继续", background: dark)
         case .finishing:
             return Descriptor(leading: .spinner, text: "正在生成长图…", hint: nil, background: dark)
         case .finished, .cancelled:
             return Descriptor(leading: .dot(.secondary), text: "已结束", hint: nil, background: dark)
         case .capturing:
+            if session.waitingForAlignment {
+                return Descriptor(leading: .dot(.orange), text: "等待画面对齐", hint: "已保留上一次拼接结果", background: dark)
+            }
             if session.autoScrolling {
                 if session.autoScrollWaitingForPointer {
                     return Descriptor(leading: .dot(.orange), text: "将鼠标移入选区自动滚动", hint: nil, background: dark)

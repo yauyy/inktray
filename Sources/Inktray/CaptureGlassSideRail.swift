@@ -3,7 +3,8 @@ import SwiftUI
 struct CaptureSideControl: Identifiable {
     let id: CaptureSideToolbarItem
     let title: String
-    var selected = false
+    var role: CaptureButtonRole = .action
+    var selected: Bool { role.isSelected }
     var enabled = true
     let action: () -> Void
 }
@@ -11,7 +12,7 @@ struct CaptureSideControl: Identifiable {
 /// Side actions share one travelling lens, while switches can remain selected independently.
 struct CaptureGlassSideRail: View {
     let controls: [CaptureSideControl]
-    let hovered: CaptureSideToolbarItem?
+    @GlassState private var hovered: CaptureSideToolbarItem?
     let backdrop: (() -> CaptureGlassBackdrop?)?
     @GlassState private var target: CaptureSideToolbarItem?
     @GlassState private var origin: CaptureSideToolbarItem?
@@ -39,7 +40,12 @@ struct CaptureGlassSideRail: View {
                     if down { begin(control.id) }
                     else if pressed == control.id { pressed = nil }
                 })
+                .onToolbarHover { inside in
+                    if inside { hovered = control.id }
+                    else if hovered == control.id { hovered = nil }
+                }
                 .interactivePointer()
+                .appControlFocus(radius: diameter / 2)
                 .disabled(!control.enabled)
                 .help(control.title)
                 .accessibilityLabel(control.title)
@@ -68,7 +74,7 @@ struct CaptureGlassSideRail: View {
         let dark = scheme == .dark
         let glass = CaptureGlassLens(dark: dark, increasedContrast: contrast == .increased, reduceTransparency: opaque,
                                      backdrop: backdrop, shape: .circle)
-        return GlassMotionReader(request: request, stepExtent: step) { position, lift, plateLift in
+        return GlassMotionReader(request: request, stepExtent: step) { position, lift, plateLift, _ in
             let spread = min(CaptureChromeLayout.glassSideInset.height, rail.height * 0.02) * plateLift
             let scale = 1 + 2 * spread / max(1, rail.height)
             ZStack {
@@ -108,8 +114,9 @@ struct CaptureGlassSideRail: View {
                                   let glyph = context.resolveSymbol(id: Glyph(item: control.id, lit: true)) else { continue }
                             var ink = clipped
                             ink.opacity = control.enabled || control.selected ? 1 : 0.35
-                            ink.translateBy(x: rail.midX, y: lens.midY + (y - lens.midY) * zoom)
-                            ink.scaleBy(x: zoom, y: zoom)
+                            let factor = CaptureGlassLens.glyphScale(offset: y - lens.midY, radius: lens.height / 2, zoom: zoom)
+                            ink.translateBy(x: rail.midX, y: y)
+                            ink.scaleBy(x: factor, y: factor)
                             ink.draw(glyph, at: .zero)
                         }
                     }

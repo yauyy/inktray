@@ -73,7 +73,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
         .background(ToolbarEditorArea(reference: area))
         .overlay(alignment: .topLeading) { dragFeedback.allowsHitTesting(false).accessibilityHidden(true) }
         .onPreferenceChange(ToolbarEditorFrames<Item>.self) { frames = $0 }
-        .onDisappear { drag = nil }
+        .onDisappear { drag = nil; hoveredItem = nil }
+        .onChange(of: configuration) { _, _ in hoveredItem = nil }
         .padding(.bottom, 16)
     }
 
@@ -166,7 +167,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             )
             .accessibilityHidden(true)
         }
-        .onHover { hovering in
+        .onToolbarHover { hovering in
             if hovering { hoveredItem = item }
             else if hoveredItem == item { hoveredItem = nil }
         }

@@ -116,9 +116,8 @@ struct RecordingPreviewToolbar: View {
 
     var body: some View {
         let message = controller.notice ?? artifact.warning
-        CaptureFloatingToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 283) {
-            CaptureDragHandle(onDrag: { controller.dragToolbar($0, beginning: $1) }, onReset: controller.resetToolbarPosition)
-                .frame(width: 16, height: 32)
+        CaptureToolbar(skin: controller.toolbarSkin, message: message, messageWidth: 283) {
+            CaptureToolbarGrip(onDrag: controller.dragToolbar, onReset: controller.resetToolbarPosition)
             CaptureChromeButton(symbol: playback.isPlaying ? "pause.fill" : "play.fill",
                        title: playback.isPlaying ? "暂停播放" : "播放录制") { playback.toggle() }
             if artifact.format == .mp4 {
@@ -129,7 +128,7 @@ struct RecordingPreviewToolbar: View {
                 Text("GIF").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
                     .padding(.horizontal, 5)
             }
-            Divider().frame(height: 18).padding(.horizontal, 4)
+            CaptureToolbarDivider()
             CaptureChromeButton(symbol: "pin", title: "贴到屏幕") {
                 controller.pinPreview()
             }

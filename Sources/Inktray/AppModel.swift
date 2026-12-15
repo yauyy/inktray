@@ -211,29 +211,36 @@ enum ScreenshotOCRDestination {
             if action == .scrollCapture {
                 let session = ScrollCaptureSession(
                     region: region,
-                    initialImage: image.image,
+                    document: image,
                     defaultAxis: settings.scrollCaptureAxis,
                     toolbarSkin: settings.captureToolbarSkin,
-                    automaticCrop: false,
                     targetApplication: targetApp,
                     captureRegion: { currentRegion in try await ScreenCaptureService.capture(region: currentRegion) }
                 )
+                let document = session.annotationDocument
+                document.applyAnnotationDefaults(settings.annotationDefaults)
+                document.onAnnotationDefaultsChange = { [weak self, weak document] in
+                    if let document { self?.rememberAnnotationDefaults(document.annotationDefaults) }
+                }
+                session.onPickColor = { [weak self] color in
+                    guard let self, let value = self.settings.colorValueFormat.string(for: color) else { return false }
+                    return self.copyText(value)
+                }
                 scrollSession = session
                 session.onCancel = { [weak self, weak session] in
                     guard let self, let session, self.scrollSession === session else { return }
+                    self.flushAnnotationDefaults()
                     self.scrollSession = nil; self.mediaActive = self.recordingController != nil
                 }
                 session.onFinish = { [weak self, weak session] result in
                     guard let self, let session, self.scrollSession === session else { return }
+                    self.flushAnnotationDefaults()
                     self.scrollSession = nil; self.mediaActive = self.recordingController != nil
                     let finalRegion = session.region
                     switch session.completionAction {
                     case .preview, .pin: self.presentLongCaptureResult(result, region: finalRegion)
-                    case .edit:
-                        self.setDocument(ImageDocument(image: result), navigate: false); self.page = .image; self.showWindow?()
                     case .copy: self.copyImage(ImageDocument(image: result))
                     case .save: self.presentLongCaptureResult(result, region: finalRegion)?.saveImage()
-                    case .ocr: self.recognizeScreenshot(ImageDocument(image: result))
                     }
                 }
                 session.show(); session.start()

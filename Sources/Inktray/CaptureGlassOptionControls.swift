@@ -29,7 +29,7 @@ struct CaptureGlassOptionTrack: View {
             return cellExtent / 2 + CGFloat(index) * step
         }
         let request = GlassLensRequest(target: target, held: pressed != nil, scrub: nil, generation: 0)
-        GlassMotionReader(request: request, stepExtent: step) { position, lift, _ in
+        GlassMotionReader(request: request, stepExtent: step) { position, lift, _, _ in
             if let position, target != nil {
                 CaptureGlassOptionDrawing(restingSize: lensSize, axis: axis, position: position, lift: lift)
             }
@@ -41,12 +41,17 @@ struct CaptureGlassOptionFace: View {
     let selected: Bool
     let pressed: Bool
     var hovered = false
+    var field: Color?
 
     var body: some View {
         let request = GlassLensRequest(target: 0, held: pressed, scrub: nil, generation: 0)
-        GlassMotionReader(request: request, stepExtent: 1) { _, lift, _ in
+        GlassMotionReader(request: request, stepExtent: 1) { _, lift, _, _ in
             CaptureGlassOptionDrawing(lift: lift)
                 .opacity(selected || pressed ? 1 : max(lift, hovered ? 0.48 : 0))
+                .background {
+                    // Fade the resting field out as the lens rises over it.
+                    if let field { Capsule().fill(field.opacity(1 - lift)) }
+                }
         }
     }
 }
@@ -90,7 +95,7 @@ private struct CaptureGlassOptionDrawing: View {
 
 struct CaptureGlassOptionButtonStyle: ButtonStyle {
     var selected = false
-    var externalHover: Bool?
+    var field: Color?
     @Environment(\.isEnabled) private var enabled
     @Environment(\.captureToolbarControls) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -103,10 +108,10 @@ struct CaptureGlassOptionButtonStyle: ButtonStyle {
             .animation(reduced ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
             .background {
                 CaptureGlassOptionFace(selected: selected, pressed: configuration.isPressed,
-                                      hovered: enabled && (externalHover ?? hovered))
+                                      hovered: enabled && hovered, field: field)
             }
             .contentShape(Rectangle())
-            .onHover { if externalHover == nil { hovered = $0 } }
+            .onToolbarHover { hovered = $0 }
             .opacity(enabled ? 1 : 0.35)
     }
 }

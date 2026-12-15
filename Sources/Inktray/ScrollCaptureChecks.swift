@@ -21,10 +21,11 @@ enum ScrollCaptureChecks {
         let verticalOutput = try await vertical.finish()
         try identical(verticalOutput, verticalPage, "Vertical stitching contains lost, repeated or reordered rows")
         try write(verticalOutput, to: directory.appendingPathComponent("scroll-vertical.png"))
-        let undone = try await vertical.undo()
-        try require(undone.height == 590 && undone.canUndo, "Undo did not remove only the last new strip")
-        let afterUndo = try await vertical.finish()
-        try identical(afterUndo, crop(verticalPage, x: 0, y: 0, width: 320, height: 590), "Undo damaged earlier pixel content")
+        let relocated = try await vertical.accept(crop(verticalPage, x: 0, y: 180, width: 320, height: 240))
+        let viewport = await vertical.snapshot()
+        try require(relocated == .relocated && viewport.viewportRect == CGRect(x: 0, y: 180, width: 320, height: 240) &&
+                    viewport.movementDirection == -1, "Preview failed to follow reverse movement")
+        try identical(try await vertical.finish(), verticalOutput, "Rewinding damaged earlier pixels")
         await vertical.cancel()
 
         let horizontalPage = try fixture(width: 820, height: 260, seed: 7381)
@@ -36,64 +37,6 @@ enum ScrollCaptureChecks {
         try write(horizontalOutput, to: directory.appendingPathComponent("scroll-horizontal.png"))
         await horizontal.cancel()
 
-        let trimmedVertical = try ScrollCaptureEngine(axis: .vertical)
-        _ = try await trimmedVertical.begin(crop(verticalPage, x: 0, y: 0, width: 320, height: 240))
-        for y in [100, 220, 350, 480, 180] { _ = try await trimmedVertical.accept(crop(verticalPage, x: 0, y: y, width: 320, height: 240)) }
-        let relocatedViewport = await trimmedVertical.snapshot()
-        try require(relocatedViewport.viewportRect == CGRect(x: 0, y: 180, width: 320, height: 240) && relocatedViewport.movementDirection == -1,
-                    "Preview viewport or reverse direction does not match the last registered frame")
-        let withoutTop = try await trimmedVertical.cropBeforeCurrent()
-        try require(withoutTop.height == 540 && withoutTop.viewportRect.minY == 0 && withoutTop.lowerBound == 180 && !withoutTop.canUndo,
-                    "Crop-before did not trim at the current viewport or retained invalid growth undo")
-        _ = try await trimmedVertical.accept(crop(verticalPage, x: 0, y: 300, width: 320, height: 240))
-        let withoutBottom = try await trimmedVertical.cropAfterCurrent()
-        try require(withoutBottom.height == 360 && withoutBottom.upperBound == 540 && withoutBottom.viewportRect.minY == 120 && withoutBottom.movementDirection == 1,
-                    "Crop-after used a stale viewport or dropped the current frame")
-        try identical(try await trimmedVertical.finish(), crop(verticalPage, x: 0, y: 180, width: 320, height: 360), "Vertical edge trimming damaged retained pixel rows")
-        _ = try await trimmedVertical.cropBeforeCurrent()
-        _ = try await trimmedVertical.accept(crop(verticalPage, x: 0, y: 220, width: 320, height: 240))
-        try identical(try await trimmedVertical.finish(), crop(verticalPage, x: 0, y: 220, width: 320, height: 320), "Cropping prevented trusted reverse growth from the retained range")
-        await trimmedVertical.cancel()
-        do { _ = try await trimmedVertical.cropAfterCurrent(); throw failure("A cancelled session accepted a crop command") }
-        catch { try require(error is CancellationError, "Cancelled crop did not reject late work") }
-
-        let trimmedHorizontal = try ScrollCaptureEngine(axis: .horizontal)
-        _ = try await trimmedHorizontal.begin(crop(horizontalPage, x: 0, y: 0, width: 320, height: 260))
-        for x in [140, 280, 430, 500, 140] { _ = try await trimmedHorizontal.accept(crop(horizontalPage, x: x, y: 0, width: 320, height: 260)) }
-        _ = try await trimmedHorizontal.cropBeforeCurrent()
-        _ = try await trimmedHorizontal.accept(crop(horizontalPage, x: 280, y: 0, width: 320, height: 260))
-        let croppedHorizontal = try await trimmedHorizontal.cropAfterCurrent()
-        try require(croppedHorizontal.viewportRect == CGRect(x: 140, y: 0, width: 320, height: 260) && croppedHorizontal.width == 460,
-                    "Horizontal viewport coordinates or edge crop orientation changed")
-        try identical(try await trimmedHorizontal.finish(), crop(horizontalPage, x: 140, y: 0, width: 460, height: 260), "Horizontal edge trimming damaged retained pixel columns")
-        await trimmedHorizontal.cancel()
-
-        // Stage-space exhaustion must preserve the original result and remove
-        // only a crop's new temporary strip, never the existing trusted files.
-        let budgetRoot = directory.appendingPathComponent("crop-budget", isDirectory: true)
-        let firstBudgetFrame = crop(verticalPage, x: 0, y: 0, width: 320, height: 240)
-        let nextBudgetFrame = crop(verticalPage, x: 0, y: 100, width: 320, height: 240)
-        let budgetStrip = crop(nextBudgetFrame, x: 0, y: 140, width: 320, height: 100)
-        var cropBudget = ScrollCaptureLimits()
-        cropBudget.maxDiskBytes = try pngByteCount(firstBudgetFrame) + pngByteCount(budgetStrip) + 16
-        let cropFailure = try ScrollCaptureEngine(axis: .vertical, limits: cropBudget, directory: budgetRoot)
-        _ = try await cropFailure.begin(firstBudgetFrame)
-        _ = try await cropFailure.accept(nextBudgetFrame)
-        _ = try await cropFailure.accept(crop(verticalPage, x: 0, y: 50, width: 320, height: 240))
-        let beforeCropFailure = await cropFailure.snapshot()
-        let owned = try FileManager.default.contentsOfDirectory(at: budgetRoot, includingPropertiesForKeys: nil).first!
-        let previousFiles = Set(try FileManager.default.contentsOfDirectory(atPath: owned.path))
-        var cropRejected = false
-        do { _ = try await cropFailure.cropBeforeCurrent() } catch { cropRejected = error.localizedDescription.contains("空间上限") }
-        try require(cropRejected, "Crop staging exceeded the disk budget without a useful failure")
-        let failedSnapshot = await cropFailure.snapshot()
-        try require(failedSnapshot.width == beforeCropFailure.width && failedSnapshot.height == beforeCropFailure.height &&
-                    failedSnapshot.position == beforeCropFailure.position && failedSnapshot.canUndo == beforeCropFailure.canUndo &&
-                    Set(try FileManager.default.contentsOfDirectory(atPath: owned.path)) == previousFiles,
-                    "A failed crop changed trusted state or left a staged strip")
-        try identical(try await cropFailure.finish(), crop(verticalPage, x: 0, y: 0, width: 320, height: 340), "A failed crop damaged the trusted result")
-        await cropFailure.cancel()
-
         // Starting by scrolling upward is valid. Once that direction is chosen,
         // moving back through covered content is allowed without adding it again.
         let upward = try ScrollCaptureEngine(axis: .vertical)
@@ -103,11 +46,10 @@ enum ScrollCaptureChecks {
         let upwardOutput = try await upward.finish()
         try identical(upwardOutput, crop(verticalPage, x: 0, y: 220, width: 320, height: 500), "Initial reverse direction did not preserve pixel order")
         _ = try await upward.accept(crop(verticalPage, x: 0, y: 350, width: 320, height: 240))
-        let negativePosition = try await upward.cropBeforeCurrent()
-        try require(negativePosition.lowerBound == -130 && negativePosition.viewportRect.minY == 0,
-                    "Cropping a negative world position produced a negative preview coordinate")
-        _ = try await upward.cropAfterCurrent()
-        try identical(try await upward.finish(), crop(verticalPage, x: 0, y: 350, width: 320, height: 240), "Negative world-position trimming damaged retained rows")
+        let negativePosition = await upward.snapshot()
+        try require(negativePosition.lowerBound == -260 && negativePosition.viewportRect.minY == 130,
+                    "The viewport did not follow negative world coordinates")
+        try identical(try await upward.finish(), upwardOutput, "Reverse navigation changed retained rows")
         await upward.cancel()
 
         let guarded = try ScrollCaptureEngine(axis: .vertical)
@@ -141,14 +83,8 @@ enum ScrollCaptureChecks {
         catch { try require(error.localizedDescription.contains("重叠") || error.localizedDescription.contains("纹理"), "Unexpected off-axis error: \(error.localizedDescription)") }
         await wrongAxis.cancel()
 
-        let fixedEdges = try ScrollCaptureEngine(axis: .vertical, insets: ScrollCaptureInsets(top: 16, bottom: 12, left: 0, right: 0))
         let body1 = crop(verticalPage, x: 0, y: 0, width: 320, height: 220)
         let body2 = crop(verticalPage, x: 0, y: 100, width: 320, height: 220)
-        _ = try await fixedEdges.begin(withFixedEdges(body1, top: 16, bottom: 12))
-        _ = try await fixedEdges.accept(withFixedEdges(body2, top: 16, bottom: 12))
-        try identical(try await fixedEdges.finish(), crop(verticalPage, x: 0, y: 0, width: 320, height: 320), "User-excluded fixed header/footer entered the output")
-        await fixedEdges.cancel()
-
         var limits = ScrollCaptureLimits(); limits.maxEdge = 300
         let limited = try ScrollCaptureEngine(axis: .vertical, limits: limits)
         _ = try await limited.begin(crop(verticalPage, x: 0, y: 0, width: 200, height: 240))
@@ -171,6 +107,8 @@ enum ScrollCaptureChecks {
         _ = try await sticky.begin(frame0)
         let stickyStep = try await sticky.accept(frame1)
         try require(stickyStep == .appended(pixels: 80), "Sticky header + moving scrollbar broke scroll alignment: \(stickyStep)")
+        try require(try await sticky.accept(frame1, estimatedMovement: 80) == .unchanged,
+                    "An idle viewport with a sticky header unexpectedly moved")
         await sticky.cancel()
 
         // Dark-mode low-contrast text/lines must still extract features and stitch cleanly.
@@ -182,9 +120,7 @@ enum ScrollCaptureChecks {
         try identical(try await dark.finish(), crop(darkPage, x: 0, y: 0, width: 320, height: 480), "Dark mode stitching lost exact pixels")
         await dark.cancel()
 
-        // Both a sticky header and a sticky footer/scrollbar across multiple frames
-        // must replace interior chrome seams with clean scrolled pixels and remain
-        // losslessly undoable.
+        // Fixed headers and footers must appear only at the outer edges.
         let chromeEngine = try ScrollCaptureEngine(axis: .vertical)
         let chromeFrame0 = try overlayFixedHeaderAndScrollbar(crop(verticalPage, x: 0, y: 0, width: 320, height: 240),
                                                               headerHeight: 30, thumbY: 40, footerHeight: 28)
@@ -197,6 +133,8 @@ enum ScrollCaptureChecks {
         try require(chromeStep1 == .appended(pixels: 90), "Sticky header + footer first step failed: \(chromeStep1)")
         let afterChrome1 = try await chromeEngine.finish()
         try require(afterChrome1.height == 330, "Unexpected height after chrome seam replacement: \(afterChrome1.height)")
+        try require(try await chromeEngine.accept(chromeFrame0) == .relocated,
+                    "Rewinding a fixed-header list duplicated a segment")
         let chromeStep2 = try await chromeEngine.accept(chromeFrame2)
         try require(chromeStep2 == .appended(pixels: 90), "Sticky header + footer second step failed: \(chromeStep2)")
         let chromeMerged = try await chromeEngine.finish()
@@ -204,10 +142,51 @@ enum ScrollCaptureChecks {
         try identical(crop(chromeMerged, x: 0, y: 30, width: 308, height: 420 - 30 - 28),
                       crop(verticalPage, x: 0, y: 30, width: 308, height: 420 - 30 - 28),
                       "Sticky footer pixels leaked into the stitched interior seam")
-        let chromeUndone = try await chromeEngine.undo()
-        try require(chromeUndone.height == 330, "Undo after chrome seam trim did not restore previous height")
-        try identical(try await chromeEngine.finish(), afterChrome1, "Undo after chrome seam trim altered earlier pixels")
         await chromeEngine.cancel()
+
+        let prepend = try ScrollCaptureEngine(axis: .vertical)
+        _ = try await prepend.begin(chromeFrame2)
+        for frame in [chromeFrame1, chromeFrame2, chromeFrame0] { _ = try await prepend.accept(frame) }
+        try identical(crop(try await prepend.finish(), x: 0, y: 30, width: 308, height: 420 - 30 - 28),
+                      crop(verticalPage, x: 0, y: 30, width: 308, height: 420 - 30 - 28),
+                      "Sticky header pixels leaked into a prepended seam")
+        await prepend.cancel()
+
+        // Small corner artifacts do not span the row like a fixed footer.
+        // They must stay at the very end, even with very small scroll steps.
+        let corners = try ScrollCaptureEngine(axis: .vertical)
+        func roundedFrame(_ y: Int) throws -> CGImage {
+            var data = try pixels(crop(verticalPage, x: 0, y: y, width: 320, height: 240))
+            for row in 224..<240 {
+                let start = row * 320 * 4
+                data.resetBytes(in: start..<(start + (row - 223) * 4))
+            }
+            return try image(data: data, width: 320, height: 240)
+        }
+        _ = try await corners.begin(roundedFrame(0))
+        for offset in [5, 13, 50, 140, 90, 220] { _ = try await corners.accept(roundedFrame(offset)) }
+        try identical(crop(try await corners.finish(), x: 0, y: 0, width: 320, height: 444),
+                      crop(verticalPage, x: 0, y: 0, width: 320, height: 444),
+                      "Rounded window corners repeated inside the assembled content")
+        await corners.cancel()
+
+        // A failed write at a fixed edge must preserve both the original
+        // pixels and the temporary files of the last complete frame.
+        let budgetRoot = directory.appendingPathComponent("seam-budget", isDirectory: true)
+        var budget = ScrollCaptureLimits()
+        budget.maxDiskBytes = try pngByteCount(chromeFrame0) + 1024
+        let constrained = try ScrollCaptureEngine(axis: .vertical, limits: budget, directory: budgetRoot)
+        _ = try await constrained.begin(chromeFrame0)
+        let owned = try FileManager.default.contentsOfDirectory(at: budgetRoot, includingPropertiesForKeys: nil).first!
+        let previousFiles = Set(try FileManager.default.contentsOfDirectory(atPath: owned.path))
+        do { _ = try await constrained.accept(chromeFrame1); throw failure("A strip exceeded the disk budget") }
+        catch { try require(error.localizedDescription.contains("空间上限"), "Unexpected disk budget error") }
+        let retained = await constrained.snapshot()
+        try require(retained.position == 0 && retained.segmentCount == 1 &&
+                    Set(try FileManager.default.contentsOfDirectory(atPath: owned.path)) == previousFiles,
+                    "A failed write changed trusted state or left a staged strip")
+        try identical(try await constrained.finish(), chromeFrame0, "A failed write damaged the fixed edge")
+        await constrained.cancel()
 
         // Fast large-step scrolls (up to ~85% of the viewport height, leaving only 36px overlap)
         // must still find the overlap reliably without false "no overlap" errors.
@@ -229,13 +208,16 @@ enum ScrollCaptureChecks {
         try identical(try await repeating.finish(), crop(periodic, x: 0, y: 0, width: 320, height: 320),
                       "Repeated content stitched with lost or duplicated rows")
         await repeating.cancel()
+        try await checkSimilarRows()
 
         return ["verticalExactPixels": "passed", "horizontalExactPixels": "passed", "initialReverseDirection": "passed",
-                "viewportPositionAndMovementDirection": "passed", "verticalAndHorizontalViewportCrop": "passed",
-                "cropAllowsReverseRegrowth": "passed", "negativePositionCrop": "passed", "failedCropPreservesTrustedPixelsAndFiles": "passed",
-                "rollbackAndRepeatedFrames": "passed", "undoPreservesEarlierPixels": "passed", "fixedEdgesExcluded": "passed",
-                "stickyHeaderAndScrollbarTolerated": "passed", "stickyFooterSeamReplacedAndUndoable": "passed",
+                "viewportPositionAndMovementDirection": "passed", "negativeViewportPosition": "passed",
+                "rollbackAndRepeatedFrames": "passed", "failedAppendPreservesTrustedPixelsAndFiles": "passed",
+                "stickyHeaderAndScrollbarTolerated": "passed", "stickyEdgesAfterRewind": "passed in both directions",
+                "windowCornersExcludedAtSeams": "passed",
                 "fastLargeStepOverlapMatched": "passed", "repeatedContentResolvedByContinuity": "passed",
+                "similarNumberedRows": "passed: both axes, fine steps, whole rows, large steps and exact output",
+                "ambiguousMovement": "passed: no blind append, wheel tie break, rewind and idle",
                 "darkModeLowContrastExactPixels": "passed",
                 "noOverlapAndOffAxisRejected": "passed", "unrelatedDynamicSceneRejected": "passed", "reverseBeyondStartRejected": "passed", "pixelLimitsPreserveTrustedResult": "passed",
                 "cancelRejectsLateOutput": "passed", "stableFrames": "passed", "source": "generated page fragments; no desktop capture or input automation"]
@@ -315,7 +297,71 @@ enum ScrollCaptureChecks {
         }
         return try image(data: data, width: width, height: height)
     }
-    private static func periodicFixture(width: Int, height: Int, period: Int, seed: UInt64) throws -> CGImage {
+    private static func checkSimilarRows() async throws {
+        for axis in ScrollCaptureAxis.allCases {
+            let vertical = axis == .vertical
+            let page = try listFixture(axis: axis, length: 2_000, numbered: true)
+            func part(_ offset: Int, length: Int = 600) -> CGImage {
+                crop(page, x: vertical ? 0 : offset, y: vertical ? offset : 0,
+                     width: vertical ? page.width : length, height: vertical ? length : page.height)
+            }
+            let engine = try ScrollCaptureEngine(axis: axis)
+            _ = try await engine.begin(part(0))
+            var offset = 0
+            for delta in [1, 5, 12, 20, 24, 28, 30, 35, 45, 72, 91, 108, 119, 120, 145, 205, 300] {
+                offset += delta
+                let step = try await engine.accept(part(offset))
+                try require(step == .appended(pixels: delta), "Numbered \(axis) rows misaligned at \(offset), step \(step)")
+            }
+            try identical(try await engine.finish(), part(0, length: 600 + offset),
+                          "Repeated \(axis) rows lost or duplicated content")
+            await engine.cancel()
+        }
+
+        let list = try listFixture(axis: .vertical, length: 840, numbered: false)
+        let engine = try ScrollCaptureEngine(axis: .vertical)
+        let base = crop(list, x: 0, y: 0, width: 960, height: 600)
+        let halfRow = crop(list, x: 0, y: 30, width: 960, height: 600)
+        _ = try await engine.begin(base)
+        do {
+            _ = try await engine.accept(halfRow)
+            throw failure("Equally likely offsets were silently stitched without motion evidence")
+        } catch ScrollCaptureError.ambiguous {}
+        try identical(try await engine.finish(), base, "Ambiguous content changed the stitched image")
+        try require(try await engine.accept(halfRow, estimatedMovement: 30) == .appended(pixels: 30),
+                    "A half-row wheel movement did not resolve equal matches")
+        try require(try await engine.accept(halfRow, estimatedMovement: 30) == .unchanged,
+                    "A wheel estimate grew an unchanged viewport")
+        try require(try await engine.accept(base, estimatedMovement: -30) == .relocated,
+                    "Returning through identical rows added more content")
+        await engine.cancel()
+    }
+
+    // Each 60-pixel row has the same layout. Only a small 16 x 11 marker
+    // differs, so a trimmed comparison or sparse point sampling loses it.
+    private static func listFixture(axis: ScrollCaptureAxis, length: Int, numbered: Bool) throws -> CGImage {
+        let vertical = axis == .vertical
+        let width = vertical ? 960 : length, height = vertical ? length : 960
+        var data = Data(repeating: 255, count: width * height * 4)
+        data.withUnsafeMutableBytes { storage in
+            let bytes = storage.bindMemory(to: UInt8.self)
+            for row in 0..<length {
+                let y = row % 60, identifier = row / 60 + 1
+                for x in 0..<960 {
+                    let label = (13...29).contains(y) && (50..<840).contains(x) && x % 70 < 48 && x % 9 < 5
+                    let marker = numbered && (13...23).contains(y) && (860..<876).contains(x)
+                        && identifier & (1 << ((x - 860) / 2)) != 0
+                    guard y == 0 || label || marker else { continue }
+                    let index = (vertical ? row * width + x : x * width + row) * 4
+                    let gray: UInt8 = marker ? 25 : label ? 67 : 224
+                    for channel in 0..<3 { bytes[index + channel] = gray }
+                }
+            }
+        }
+        return try image(data: data, width: width, height: height)
+    }
+
+    static func periodicFixture(width: Int, height: Int, period: Int, seed: UInt64) throws -> CGImage {
         var data = Data(count: width * height * 4)
         data.withUnsafeMutableBytes { storage in
             let target = storage.bindMemory(to: UInt8.self)
@@ -339,13 +385,6 @@ enum ScrollCaptureChecks {
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { throw failure("Cannot create a fixture image") }
         return image
     }
-    private static func withFixedEdges(_ body: CGImage, top: Int, bottom: Int) throws -> CGImage {
-        let bodyData = try pixels(body)
-        var data = Data(repeating: 244, count: body.width * (body.height + top + bottom) * 4)
-        for row in 0..<(body.height + top + bottom) { for x in 0..<body.width { data[(row * body.width + x) * 4 + 3] = 255 } }
-        data.replaceSubrange((top * body.width * 4)..<((top + body.height) * body.width * 4), with: bodyData)
-        return try image(data: data, width: body.width, height: body.height + top + bottom)
-    }
     private static func crop(_ image: CGImage, x: Int, y: Int, width: Int, height: Int) -> CGImage { image.cropping(to: CGRect(x: x, y: y, width: width, height: height))! }
     private static func pixels(_ image: CGImage) throws -> Data {
         guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
@@ -353,7 +392,7 @@ enum ScrollCaptureChecks {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return Data(bytes: context.data!, count: image.width * image.height * 4)
     }
-    private static func identical(_ actual: CGImage, _ expected: CGImage, _ message: String) throws {
+    static func identical(_ actual: CGImage, _ expected: CGImage, _ message: String) throws {
         try require(actual.width == expected.width && actual.height == expected.height && (try pixels(actual)) == (try pixels(expected)), message)
     }
     private static func write(_ image: CGImage, to url: URL) throws {
@@ -363,9 +402,9 @@ enum ScrollCaptureChecks {
     }
     private static func pngByteCount(_ image: CGImage) throws -> Int64 {
         let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { throw failure("Cannot encode crop budget fixture") }
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { throw failure("Cannot encode disk budget fixture") }
         CGImageDestinationAddImage(destination, image, nil)
-        try require(CGImageDestinationFinalize(destination), "Cannot encode crop budget fixture")
+        try require(CGImageDestinationFinalize(destination), "Cannot encode disk budget fixture")
         return Int64(data.length)
     }
     private static func require(_ value: Bool, _ message: String) throws { if !value { throw failure(message) } }

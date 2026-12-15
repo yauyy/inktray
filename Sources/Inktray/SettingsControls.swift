@@ -53,7 +53,7 @@ struct SettingsTabs<Value: Hashable>: View {
     var body: some View {
         let segmentWidth = fittedSegmentWidth
         let radius: CGFloat = compact ? (controls.skin == .glass ? 14 : 6) : AppStyle.Radius.control - 3
-        let height = compact ? 28 : AppStyle.Size.control - 6
+        let height = compact ? AppStyle.Size.iconButton - 4 : AppStyle.Size.control - 6
         HStack(spacing: compact ? 2 : 0) {
             ForEach(Array(options.enumerated()), id: \.element.value) { index, option in
                 let selected = selection == option.value
@@ -79,7 +79,7 @@ struct SettingsTabs<Value: Hashable>: View {
                 .interactivePointer()
                 .focusable(interactions: .edit)
                 .focused($focusedValue, equals: option.value)
-                .focusEffectDisabled(!compact)
+                .focusEffectDisabled()
                 .onKeyPress(keys: [.space, .return]) { _ in
                     guard enabled else { return .ignored }
                     selection = option.value
@@ -99,7 +99,7 @@ struct SettingsTabs<Value: Hashable>: View {
             }
         }
         .background { if !compact { selectionSlide } }
-        .padding(3)
+        .padding(compact ? 2 : 3)
         .background {
             if compact {
                 RoundedRectangle(cornerRadius: radius + 2)

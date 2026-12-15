@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Generated selection surfaces only; no desktop capture or global input.
 @MainActor enum CaptureMediaChecks {
@@ -59,7 +60,21 @@ import AppKit
             normalView.mouseUp(with: try event(.leftMouseUp, at: end, in: normalView))
         } else { throw failure("Missing normal capture surface") }
         try require(normalCompletions == 0 && normal.currentSelectionView != nil, "Normal screenshot selection started a live mode")
+        guard let view = normal.currentSelectionView,
+              let host = view.subviews.compactMap({ $0 as? NSHostingView<CaptureToolbarView> }).first else {
+            throw failure("Normal screenshot toolbar unavailable")
+        }
+        let mask = ImageMark(tool: .mosaic, points: [CGPoint(x: 100, y: 120), CGPoint(x: 180, y: 190)],
+                             color: .black, width: 10, obscureStyle: .solid)
+        view.document.append(mask)
+        var transferred: ImageDocument?
+        normal.onFinish = { document, action, _ in if action == .scrollCapture { transferred = document } }
+        host.rootView.onAction(.scrollCapture)
+        let expected = mask.translated(by: CGPoint(x: -start.x, y: -start.y))
+        try require(transferred?.marks.first?.id == mask.id && transferred?.marks.first?.points == expected.points
+                    && transferred?.canUndo == true, "Switching to scroll capture lost the mask or its region offset")
         return ["negativeOriginAndRetinaROI": "passed", "longResultPinAspectRatio": "passed", "mediaHandoffAfterRelease": "passed",
+                "existingAnnotationHandoff": "passed",
                 "latePixelsHandoffOnce": "passed", "staleCallbacksIgnored": "passed", "normalSelectionRetained": "passed",
                 "source": "generated pixels and local view events; not real capture or multi-display testing"]
     }

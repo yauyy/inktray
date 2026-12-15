@@ -152,14 +152,42 @@ import InktrayCore
         plainView.mouseUp(with: try event(.leftMouseUp, at: CGPoint(x: 259, y: 340), in: plainView))
         try require(plainView.selection == CGRect(x: 260, y: 200, width: 500, height: 300), "Dragging the left edge did not resize only horizontally: \(plainView.selection)")
         plainView.selection = CGRect(x: 300, y: 200, width: 20, height: 260)
-        try require(plainView.handleRects[1] == nil && plainView.handleRects[5] == nil && plainView.handleRects[3] != nil,
-                    "A narrow selection still crowds midpoint squares between its corners")
+        for skin in CaptureSkin.toolbarChoices {
+            plain.updateToolbarSkin(skin)
+            try require(plainView.handleRects[1] == nil && plainView.handleRects[5] == nil && plainView.handleRects[3] != nil,
+                        "\(skin.rawValue) still crowds midpoint handles between the corners")
+            try require(plainView.resizeHandle(at: CGPoint(x: 310, y: 206)) == nil &&
+                        plainView.resizeHandle(at: CGPoint(x: 310, y: 202)) == 1,
+                        "\(skin.rawValue) hidden midpoint blocked movement or disabled the edge")
+        }
+        plain.updateToolbarSkin(.glass)
+        plainView.selection = CGRect(x: 300, y: 200, width: 400, height: 260)
+        let glassTips = [CGPoint(x: 311, y: 200), CGPoint(x: 500, y: 192), CGPoint(x: 700, y: 211),
+                         CGPoint(x: 708, y: 330), CGPoint(x: 689, y: 460), CGPoint(x: 500, y: 468),
+                         CGPoint(x: 300, y: 449), CGPoint(x: 292, y: 330)]
+        try require(plainView.handleRects.allSatisfy { $0?.width == 10 } &&
+                    glassTips.enumerated().allSatisfy { plainView.resizeHandle(at: $0.element) == $0.offset } &&
+                    plainView.resizeHandle(at: CGPoint(x: 311, y: 211)) == nil,
+                    "Glass handles must cover their tips while leaving the interior movable")
+        try click(plainView, at: glassTips[0], jitter: CGPoint(x: -20, y: -10))
+        try require(plainView.selection == CGRect(x: 280, y: 190, width: 420, height: 270),
+                    "Dragging a glass corner tip lost the pointer offset")
+        plainView.selection = CGRect(x: 300, y: 200, width: 40, height: 40)
+        try require(plainView.resizeHandle(at: CGPoint(x: 311, y: 200)) == 0 &&
+                    plainView.resizeHandle(at: CGPoint(x: 314, y: 200)) == 1 &&
+                    plainView.resizeHandle(at: CGPoint(x: 340, y: 229)) == 4,
+                    "A glass midpoint took over a nearby corner tip")
+        plainView.selection = CGRect(x: 0, y: 0, width: 20, height: 90)
+        try require(plainView.handleRects[0]?.width == 5 && plainView.handleRects[1] == nil &&
+                    plainView.resizeHandle(at: CGPoint(x: 6, y: 0)) == 0 && plainView.resizeHandle(at: CGPoint(x: 0, y: 45)) == 7,
+                    "Glass handles overlap on a narrow selection at the screen edge")
         let decoded = try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8))
         try require(decoded.captureSelectionColor == "#2F80E7", "Selection color default is missing")
 
         return [
             "sideToolbarSwitchedOff": "passed",
             "squareHandlesHitAreasAndEdgeResize": "passed",
+            "glassHandleTipsAndEdgeResize": "passed",
             "conversionOrderAndClipping": "passed",
             "hoverFrontmostAndFallthrough": "passed",
             "clickSelectsWindowWithinSlop": "passed",
