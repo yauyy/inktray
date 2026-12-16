@@ -233,6 +233,7 @@ import AppKit
         try await verifyOCRFilePaths(model: targetModel, client: client)
         try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
         try await verifyPositionedScreenshotTranslation(model: targetModel, client: client, config: inferenceConfig)
+        try await verifyIncrementalBatches(client: client, config: inferenceConfig)
 
         return ["requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
                 "localOnlyAndRedirectPolicy": "passed", "independentOCRAndTranslationCatalogs": "passed", "failureRetainsCatalogAndSelection": "passed",
@@ -245,6 +246,7 @@ import AppKit
                 "screenshotOCRRespectsOriginAndPreservesClipboardOnFailure": "passed",
                 "systemOCRPixelFixtureRoutesToClipboardAndTranslation": "passed",
                 "matchedLocalOCRBoundsAndSerialBatchRecovery": "passed",
+                "boundedScreenshotBatchesPreserveProgressOnFailure": "passed",
                 "fieldNamesTranslateWithoutChangingSourceOrEmbeddedCode": "passed",
                 "automaticTargetManualOverrideAndOCR": "passed",
                 "translationHistoryRecordsCompletedResultsAndRestoresOffline": "passed",
@@ -660,6 +662,34 @@ import AppKit
             try require(try await batch.value == expected && CatalogFixtureProtocol.count == index + 1 + count - alreadyTranslated,
                         "异常批次重试没有保留全部译文位置")
         }
+    }
+
+    private static func verifyIncrementalBatches(client: EngineClient, config: EngineConfig) async throws {
+        let paragraph = String(repeating: "Review the document. ", count: 52)
+        let inputs = (1...4).map { "Page \($0). " + paragraph }
+        let first = CatalogFixtureProtocol.count
+        var progress: [String] = []
+        let batch = Task {
+            try await client.translateBlocks(inputs, source: "en", target: "zh-Hans", config: config,
+                                             credential: "", localOnly: true) { progress = $0 }
+        }
+        defer { batch.cancel() }
+        for offset in 0...1 {
+            let index = first + offset
+            try await wait { CatalogFixtureProtocol.count > index }
+            let content = try chatMessage(at: index, role: "user")
+            let payload = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String]
+            try require(payload == Array(inputs[(offset * 2)..<(offset * 2 + 2)]), "长截图未按原文顺序分为两个小批次")
+            if offset == 0 {
+                CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"[\"第一段\",\"第二段\"]"},"finish_reason":"stop"}]}"#)
+            } else {
+                try require(progress == ["第一段", "第二段", "", ""], "第二批完成前未能先显示第一批译文")
+                CatalogFixtureProtocol.fail(at: index, code: .timedOut)
+            }
+        }
+        let failure = await failureMessage(batch)
+        try require(failure.contains("超时") && progress == ["第一段", "第二段", "", ""] &&
+                    CatalogFixtureProtocol.count == first + 2, "后续批次失败后丢失了已完成的段落，或重复请求")
     }
 
     private static func respondWithText(_ text: String, at index: Int) {

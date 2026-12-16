@@ -153,6 +153,7 @@ import AppKit
         inPlaceCapture.translateInPlace()
         try require(view.presentation.isTranslationOverlayVisible && model.translationHistory == acceptedHistory,
                     "Toggling the overlay changed translation history")
+        try verifyParagraphs(inPlaceCapture, view: view)
         inPlaceCapture.cancel()
 
         let (canceledCapture, canceledView) = try prepareInPlace()
@@ -180,12 +181,65 @@ import AppKit
                 "failuresUseIndependentCallback":"passed", "lateCanceledFailureIgnored":"passed",
                 "inPlaceCaptureTranslationStaysInOverlay":"passed",
                 "inPlaceTranslationHistoryRecordsDisplayedResultOnly":"passed",
+                "partialOverlayRetryHoverClickAndMenu":"passed: generated pixels and local events",
                 "capturePreservesVisibleAndHiddenWindows":"passed: generated overlay, no screen pixels requested",
                 "copyAndPinPreserveDocumentTranslationAndWindowState":"passed: controlled completion callbacks; clipboard restored",
                 "copyAndPinUseCapturedSnapshot":"passed",
                 "saveCompletion":"not executed: native save modal",
                 "physicalEscape":"not executed by controlled callback checks"]
     }
+    private static func verifyParagraphs(_ capture: CaptureCoordinator, view: SelectionView) throws {
+        guard let window = view.window else { throw failure("找不到段落测试窗口") }
+        view.clearTranslationOverlay()
+        view.selection = CGRect(x: 80, y: 80, width: 320, height: 220)
+        view.onChange?()
+        let blocks = [RecognizedTextBlock(normalizedRect: CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.22), text: "First"),
+                      RecognizedTextBlock(normalizedRect: CGRect(x: 0.15, y: 0.60, width: 0.7, height: 0.22), text: "Second")]
+        var recorded: [String] = []
+        var copied: [String] = []
+        var requests: [[Int]] = []
+        capture.onTranslationDisplayed = { recorded.append($0.translatedText) }
+        capture.onCopyTranslation = { copied.append($0); return true }
+        capture.onTranslateInPlace = { [weak capture] image in
+            let partial = CaptureTranslationOverlay.make(image: image, blocks: blocks, translatedBlocks: ["第一段", ""])
+            capture?.showTranslationProgress(partial)
+            throw failure("模拟第二批中断")
+        }
+        capture.onRetranslate = { overlay, indices in
+            requests.append(indices)
+            return overlay.updating(indices, translations: [indices == [1] ? "第二段" : "首段"])
+        }
+        capture.translateInPlace()
+        try waitUntil { !view.presentation.isTranslating }
+        try require(view.presentation.hasPendingTranslation && view.presentation.isTranslationOverlayVisible &&
+                    !view.presentation.hasTranslationOverlay && recorded.isEmpty && view.translationOverlay?.pendingIndices == [1],
+                    "中断时应保留结果和原文，不能把部分译文写入记录")
+        capture.translateInPlace()
+        try waitUntil { !view.presentation.isTranslating }
+        try require(requests == [[1]] && recorded == ["第一段\n第二段"], "继续翻译重新请求了已完成段落或丢失段落顺序")
+
+        let point = CGPoint(x: view.selection.midX, y: view.selection.minY + view.selection.height * 0.26)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else { throw failure("无法创建段落事件") }
+            return event
+        }
+        view.mouseMoved(with: try event(.mouseMoved))
+        try require(view.translationHint?.index == 0 && view.translationHint?.hitTest(point) == nil,
+                    "悬停未显示第一段原文或提示挡住画布")
+        view.mouseDown(with: try event(.leftMouseDown))
+        view.mouseUp(with: try event(.leftMouseUp))
+        try require(copied == ["第一段"] && view.translationOverlay != nil, "点击没有只复制一段，或关闭了原位翻译")
+        guard let menu = view.menu(for: try event(.rightMouseDown)),
+              let item = menu.item(withTitle: "重新翻译此段"), let action = item.action,
+              NSApp.sendAction(action, to: item.target, from: item) else { throw failure("找不到单段重译操作") }
+        try waitUntil { !view.presentation.isTranslating }
+        try require(requests == [[1], [0]] && recorded.last == "首段\n第二段", "单段重译改变了相邻段落")
+        _ = view.toggleTranslationOverlayVisibility()
+        try require(view.translationHit(at: point) == nil && view.translationHint == nil, "切换回原文后仍有译文交互")
+    }
+
     private static func fixture(width:Int,height:Int) throws -> CGImage {
         guard let context = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,
                                       space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else {

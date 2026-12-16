@@ -246,13 +246,17 @@ struct AnnotationDefaults: Equatable {
     init(image: CGImage) { self.image = image }
     private func snapshot() { endLiveAdjustment(); undoStates.append((image, marks)); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
     private func changed() { revision += 1; onMutation?() }
-    func append(_ mark: ImageMark) { snapshot(); marks.append(mark); changed() }
+    func append(_ mark: ImageMark) { append(contentsOf: [mark]) }
+    func append(contentsOf additions: [ImageMark]) {
+        guard !additions.isEmpty else { return }
+        snapshot(); marks.append(contentsOf: additions); changed()
+    }
     func replace(_ mark: ImageMark) { guard let index = marks.firstIndex(where: { $0.id == mark.id }) else { return }; snapshot(); marks[index] = mark; changed() }
     func remove(id: UUID) { guard marks.contains(where: { $0.id == id }) else { return }; snapshot(); marks.removeAll { $0.id == id }; changed() }
     func undo() { commitPendingText?(); endLiveAdjustment(); guard let state = undoStates.popLast() else { return }; redoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
     func redo() { commitPendingText?(); endLiveAdjustment(); guard let state = redoStates.popLast() else { return }; undoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
     func crop(_ rect: CGRect) {
-        guard let flat = flattened(), let cropped = flat.cropping(to: rect.integral.intersection(CGRect(origin: .zero, size: size))), cropped.width >= 2, cropped.height >= 2 else { return }
+        guard let cropped = flattened(in: rect), cropped.width >= 2, cropped.height >= 2 else { return }
         snapshot(); image = cropped; marks.removeAll(); changed()
     }
     @discardableResult func refreshBackground(_ replacement: CGImage) -> Bool {
@@ -279,10 +283,36 @@ struct AnnotationDefaults: Equatable {
         marks.removeAll()
         changed()
     }
-    func flattened() -> CGImage? { ImageRenderer.render(image: image, marks: marks) }
+    func flattened() -> CGImage? { marks.isEmpty ? image : ImageRenderer.render(image: image, marks: marks) }
+    func flattened(in rect: CGRect) -> CGImage? {
+        ImageRenderer.renderSlice(image: image, marks: marks, rect: rect)
+    }
 }
 
 @MainActor enum ImageRenderer {
+    // Walk back through compositing order. A mask needs the complete underlying
+    // patch, including intersecting earlier masks, to preserve blur and cell alignment.
+    static func renderSlice(image: CGImage, marks: [ImageMark], rect: CGRect) -> CGImage? {
+        let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let target = rect.integral.intersection(full)
+        guard !target.isEmpty else { return nil }
+        guard !marks.isEmpty else { return image.cropping(to: target) }
+        var area = target
+        var visible: [ImageMark] = []
+        for mark in marks.reversed() {
+            let extent = ImageRenderer.paintedBounds(mark)
+            guard extent.intersects(area) else { continue }
+            visible.append(mark)
+            if mark.tool == .mosaic { area = area.union(extent.integral).intersection(full) }
+        }
+        guard let slice = image.cropping(to: area) else { return nil }
+        let offset = CGPoint(x: -area.minX, y: -area.minY)
+        let layers = visible.reversed().map { $0.translated(by: offset) }
+        guard let flat = layers.isEmpty ? slice : ImageRenderer.render(image: slice, marks: layers) else { return nil }
+        guard area != target else { return flat }
+        return flat.cropping(to: target.offsetBy(dx: -area.minX, dy: -area.minY))
+    }
+
     static func render(image: CGImage, marks: [ImageMark], coordinateSize: CGSize? = nil) -> CGImage? {
         guard let c = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         c.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
@@ -457,6 +487,7 @@ import SwiftUI
     var document: ImageDocument { didSet { if oldValue !== document { textEditor.commit(); connectDocument() } } }
     private var current: ImageMark?
     private var shapeResize = ShapeAnnotationResize()
+    private let editingSelection = AnnotationSelection()
     private var penStroke = PenStrokeConstraint()
     private var toolCursor = AnnotationCursor()
     private let scrollCapture: Bool
@@ -481,6 +512,7 @@ import SwiftUI
     func cancelPendingAnnotation() -> Bool {
         if textEditor.isEditing { textEditor.cancel() }
         else if shapeResize.isResizing { shapeResize.cancel() }
+        else if editingSelection.isDragging { editingSelection.clear() }
         else if panStart != nil { panStart = nil }
         else if current != nil { current = nil }
         else { return false }
@@ -489,6 +521,7 @@ import SwiftUI
         return true
     }
     private func connectDocument() {
+        editingSelection.clear()
         current = nil
         shapeResize.cancel()
         toolCursor = AnnotationCursor()
@@ -497,6 +530,7 @@ import SwiftUI
         observation = document.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.editingSelection.validate()
                 if self.document.tool != .text { self.textEditor.commit() }
                 self.needsDisplay = true; self.window?.invalidateCursorRects(for: self)
             }
@@ -525,6 +559,8 @@ import SwiftUI
         toolCursor.moved(to: point)
         if let rect = shapeHandlesRect, let handle = ShapeResizeGeometry.handle(at: point, in: rect) {
             handle.cursor.set()
+        } else if let cursor = editingSelection.cursor(at: point, transform: assetToView) {
+            cursor.set()
         } else if imageRect.contains(point), !textEditor.isEditing {
             canvasCursor.set()
         }
@@ -561,6 +597,9 @@ import SwiftUI
         let resizedShape = shapeResize.draft(in: document)
         var marks = document.marks.filter { $0.id != textEditor.editingMarkID && $0.id != resizedShape?.id }
         if let resizedShape { marks.append(resizedShape) }
+        if let draft = editingSelection.draft, let i = marks.firstIndex(where: { $0.id == draft.id }) {
+            marks[i] = draft
+        }
         if let current, current.tool != .crop { marks.append(current) }
         if scrollCapture {
             drawVisibleImage(in: dirtyRect, marks: marks)
@@ -573,28 +612,20 @@ import SwiftUI
             NSColor.controlAccentColor.setStroke(); let path = NSBezierPath(rect: r); path.lineWidth = 2; path.stroke()
         }
         if let rect = shapeHandlesRect { ShapeResizeGeometry.drawHandles(in: rect) }
+        editingSelection.draw(transform: assetToView)
     }
     // Flatten only the visible slice during a drag. Include whole intersecting
     // masks so their blur edges and mosaic cells stay fixed while scrolling.
     private func drawVisibleImage(in dirtyRect: CGRect, marks: [ImageMark]) {
         let full = CGRect(origin: .zero, size: document.size)
-        var area = dirtyRect.intersection(visibleRect).applying(assetToView.inverted()).integral.intersection(full)
+        let area = dirtyRect.intersection(visibleRect).applying(assetToView.inverted()).integral.intersection(full)
         guard !area.isEmpty else { return }
-        var visible: [ImageMark] = []
-        for mark in marks.reversed() {
-            let extent = ImageRenderer.paintedBounds(mark)
-            guard extent.intersects(area) else { continue }
-            visible.append(mark)
-            if mark.tool == .mosaic { area = area.union(extent.integral).intersection(full) }
-        }
-        guard let slice = document.image.cropping(to: area) else { return }
-        let offset = CGPoint(x: -area.minX, y: -area.minY)
-        let layers = visible.reversed().map { $0.translated(by: offset) }
-        guard let flat = layers.isEmpty ? slice : ImageRenderer.render(image: slice, marks: layers) else { return }
+        guard let flat = ImageRenderer.renderSlice(image: document.image, marks: marks, rect: area) else { return }
         NSImage(cgImage: flat, size: area.size).draw(in: area.applying(assetToView), from: .zero,
             operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
     override func keyDown(with event: NSEvent) {
+        if editingSelection.handle(event, transform: assetToView, bounds: imageRect) { needsDisplay = true; return }
         if event.keyCode == 53, shapeResize.isResizing {
             shapeResize.cancel(); window?.invalidateCursorRects(for: self); needsDisplay = true
             return
@@ -608,10 +639,23 @@ import SwiftUI
         let p = convert(event.locationInWindow, from: nil)
         return CGPoint(x: min(document.size.width, max(0, (p.x-imageRect.minX)*document.size.width/imageRect.width)), y: min(document.size.height, max(0, (p.y-imageRect.minY)*document.size.height/imageRect.height)))
     }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !textEditor.isEditing, pickColor == nil else { return nil }
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+        return editingSelection.menu(at: convert(event.locationInWindow, from: nil), in: document,
+                                     transform: assetToView, bounds: imageRect)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let location = convert(event.locationInWindow, from: nil)
         textEditor.commit()
         if let pickColor { pickColor(point(event)); return }
+        if editingSelection.begin(at: location, in: document, transform: assetToView, bounds: imageRect) {
+            window?.makeFirstResponder(self); needsDisplay = true
+            return
+        }
+        needsDisplay = true
         if scrollCapture, document.tool == .select, let scroll = enclosingScrollView {
             window?.makeFirstResponder(self)
             panStart = (event.locationInWindow, scroll.contentView.bounds.origin)
@@ -639,6 +683,12 @@ import SwiftUI
         needsDisplay = true
     }
     override func mouseDragged(with event: NSEvent) {
+        if editingSelection.isDragging {
+            editingSelection.update(at: convert(event.locationInWindow, from: nil), transform: assetToView,
+                                    shift: event.modifierFlags.contains(.shift))
+            needsDisplay = true
+            return
+        }
         if let start = panStart, let scroll = enclosingScrollView {
             let clip = scroll.contentView
             let x = start.origin.x - (event.locationInWindow.x - start.mouse.x)
@@ -661,6 +711,12 @@ import SwiftUI
         needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
+        if editingSelection.isDragging {
+            editingSelection.update(at: convert(event.locationInWindow, from: nil), transform: assetToView,
+                                    shift: event.modifierFlags.contains(.shift))
+            editingSelection.finish(); needsDisplay = true
+            return
+        }
         if panStart != nil { panStart = nil; canvasCursor.set(); return }
         if shapeResize.isResizing {
             shapeResize.update(at: convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift))

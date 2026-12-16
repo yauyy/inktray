@@ -48,7 +48,7 @@ final class RecordingEncoder: @unchecked Sendable {
     private var audioInput: AVAssetWriterInput?
     private var gif: CGImageDestination?
     private let imageContext = CIContext(options: [.cacheIntermediates: false])
-    private let annotations = OSAllocatedUnfairLock(initialState: Optional<RecordingAnnotationSnapshot>.none)
+    private let annotations: OSAllocatedUnfairLock<RecordingAnnotationSnapshot?>
     private var renderedAnnotations: (source: CVPixelBuffer, revision: Int, output: CVPixelBuffer)?
     private var lastAnnotationPreviewAt: TimeInterval = -.infinity
     private var latestVideo: CVPixelBuffer?
@@ -73,9 +73,11 @@ final class RecordingEncoder: @unchecked Sendable {
     var encodedFrameCount: Int { frameCount }
 
     init(options: RecordingOptions, pixelSize: CGSize,
+         initialAnnotations: RecordingAnnotationSnapshot? = nil,
          temporaryRoot: URL = FileManager.default.temporaryDirectory,
          clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
         self.options = options; self.pixelSize = pixelSize; self.clock = clock
+        annotations = OSAllocatedUnfairLock(initialState: initialAnnotations)
         residentBaseline = Self.residentBytes()
         guard pixelSize.width >= 2, pixelSize.height >= 2, pixelSize.width.isFinite, pixelSize.height.isFinite,
               Int(pixelSize.width) % 2 == 0, Int(pixelSize.height) % 2 == 0 else { throw RecordingFailure("编码尺寸必须是有效的偶数像素。") }
@@ -149,6 +151,11 @@ final class RecordingEncoder: @unchecked Sendable {
 
     func setAnnotations(_ snapshot: RecordingAnnotationSnapshot) {
         annotations.withLock { $0 = snapshot }
+    }
+    func stopForAnnotationFailure(_ message: String) {
+        // Stop accepting frames before the normal finalization path can
+        // append a last frame with the previous annotation snapshot.
+        queue.async { [self] in fail(message) }
     }
     func receiveAudio(_ sample: CMSampleBuffer, source: RecordingAudioSource) {
         dispatchPrecondition(condition: .onQueue(queue))
@@ -241,7 +248,16 @@ final class RecordingEncoder: @unchecked Sendable {
             throw RecordingFailure("无法写入带标注的视频画面，已保留当前录制。")
         }
         let image = composite(pixel, snapshot: snapshot)
-        imageContext.render(image, to: output, bounds: image.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        // Only send a completed render to the writer. A rendering failure
+        // must never fall back to the unannotated stream buffer.
+        let destination = CIRenderDestination(pixelBuffer: output)
+        destination.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+        do {
+            let task = try imageContext.startTask(toRender: image, to: destination)
+            _ = try task.waitUntilCompleted()
+        } catch {
+            throw RecordingFailure("录制标注合成失败，已停止录制。")
+        }
         renderedAnnotations = (pixel, snapshot.revision, output)
         return output
     }
@@ -289,7 +305,8 @@ final class RecordingEncoder: @unchecked Sendable {
                 guard frameCount > 0 else {
                     writer?.cancelWriting(); gif = nil
                     try? FileManager.default.removeItem(at: directory)
-                    continuation.resume(throwing: RecordingFailure("没有收到可编码的屏幕画面，请检查权限后重试。")); return
+                    let message = externalWarning ?? warning ?? "没有收到可编码的屏幕画面，请检查权限后重试。"
+                    continuation.resume(throwing: RecordingFailure(message)); return
                 }
                 let duration = Double(frameCount) / Double(options.fps.rawValue)
                 let result = RecordingArtifact(url: url, format: options.format, pixelSize: pixelSize, fps: options.fps,

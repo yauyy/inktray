@@ -487,6 +487,7 @@ struct CaptureAnnotationButton: View {
     var onResetPosition: () -> Void = {}
     /// More keeps secondary actions reachable regardless of column visibility.
     var onRefresh: (() -> Void)? = nil
+    var onPrivacyCheck: (() -> Void)? = nil
     var onRadiusPreset: ((CGFloat) -> Void)? = nil
     var onCopyTranslation: (() -> Void)? = nil
     var onOpenTranslationWindow: (() -> Void)? = nil
@@ -639,6 +640,7 @@ struct CaptureAnnotationButton: View {
                 }
             }
             if !configuration.hiddenMainItems.isEmpty { Divider() }
+            if let onPrivacyCheck { Button("重新检查隐私", action: onPrivacyCheck) }
             Button("文字识别") { onAction(.ocr) }
             Button(presentation.translationActionTitle) { onAction(.translate) }
             if presentation.hasTranslationOverlay {

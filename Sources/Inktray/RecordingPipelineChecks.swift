@@ -87,6 +87,13 @@ import ImageIO
         let empty = try RecordingEncoder(options: RecordingOptions(), pixelSize: CGSize(width: 160, height: 120))
         do { _ = try await empty.finish(); throw failure("Zero-frame encoding was reported as successful") }
         catch { try require(error.localizedDescription.contains("没有收到"), "Zero-frame error is not actionable") }
+        let interrupted = try RecordingEncoder(options: RecordingOptions(), pixelSize: CGSize(width: 160, height: 120))
+        let pending = RecordingFixtureBuffers(pixel: try fixturePixel(index: 0), system: nil, microphone: nil)
+        await interrupted.perform { interrupted.receiveVideo(pending.pixel, sourceTime: 0) }
+        let maskFailure = "录制标注合成失败"
+        interrupted.stopForAnnotationFailure(maskFailure)
+        do { _ = try await interrupted.finish(); throw failure("Finalization encoded an unmasked pending frame") }
+        catch { try require(error.localizedDescription == maskFailure, "The first-frame mask error was lost") }
         let canceled = try RecordingEncoder(options: RecordingOptions(), pixelSize: CGSize(width: 160, height: 120))
         let canceledURL = canceled.directory
         await canceled.cancel()
@@ -101,6 +108,8 @@ import ImageIO
         return ["fixtureDirectory": directory.path, "encodedFiles": encoded, "audioSourcesAndMix": audioChecks, "pauseTimeline": "passed: 3-second fixture pause omitted",
                 "oddPixelPaddingAndConfiguredScaling": "passed", "emptyOutputAndCancel": "passed", "writeFailure": "passed",
                 "annotationTimeline": "passed: mark appears and disappears in the right position in MP4 and GIF",
+                "recordingMaskFromFirstFrame": "passed: scaled solid mask in decoded MP4 and GIF frame zero, retained until undo",
+                "recordingMaskFailure": "passed: pending raw frame discarded on annotation failure",
                 "recordingClipboard": "passed: local file URLs remain valid after the original recording is removed",
                 "audioMixSampleAlignment": "passed", "source": "generated pixels and PCM; no desktop, microphone, audio playback or permissions"]
     }
@@ -109,6 +118,15 @@ import ImageIO
         let size = CGSize(width: 160, height: 120)
         let base = CIImage(cvPixelBuffer: try fixturePixel(index: 0))
         guard let image = CIContext().createCGImage(base, from: base.extent) else { throw failure("Cannot read fixture background") }
+        let retina = base.transformed(by: CGAffineTransform(scaleX: 2, y: 2))
+        guard let largeImage = CIContext().createCGImage(retina, from: retina.extent) else { throw failure("Cannot create scaled fixture") }
+        let document = ImageDocument(image: largeImage)
+        document.append(ImageMark(tool: .mosaic, points: [CGPoint(x: -8, y: 12), CGPoint(x: 80, y: 52)],
+                                  color: .black, width: 10, obscureStyle: .solid))
+        let canvas = RecordingAnnotationCanvas(document: document)
+        let initial = try canvas.configure(outputSize: size)
+        try require(initial.layers.count == 1 && initial.layers.first?.rect == CGRect(x: 0, y: 6, width: 40, height: 20),
+                    "An inherited mask did not scale and clip to the recording")
         let rectangle = ImageMark(tool: .rectangle, points: [CGPoint(x: 98, y: 14), CGPoint(x: 144, y: 48)], color: .systemGreen, width: 8)
         guard let layer = try RecordingAnnotationLayer.make(from: rectangle, base: image, outputSize: size) else {
             throw failure("Cannot rasterize rectangle fixture")
@@ -116,11 +134,11 @@ import ImageIO
         for format in RecordingFormat.allCases {
             var options = RecordingOptions()
             options.format = format; options.fps = .fps24
-            let artifact = try await encodeFixture(options: options, root: directory, pause: false, annotationChanges: [
-                6: RecordingAnnotationSnapshot(revision: 1, layers: [layer]),
-                18: RecordingAnnotationSnapshot(revision: 2, layers: [])
+            let artifact = try await encodeFixture(options: options, root: directory, pause: false, initialAnnotations: initial, annotationChanges: [
+                6: RecordingAnnotationSnapshot(revision: initial.revision + 1, layers: initial.layers + [layer]),
+                18: RecordingAnnotationSnapshot(revision: initial.revision + 2, layers: [])
             ])
-            let points = [3, 12, 21]
+            let points = [0, 3, 12, 21]
             var marked: [Bool] = []
             var flipped: [Bool] = []
             for frame in points {
@@ -136,8 +154,11 @@ import ImageIO
                 }
                 marked.append(try isGreen(image, x: 127, y: 14))
                 flipped.append(try isGreen(image, x: 127, y: 105))
+                let maskPixel = try samplePixel(image, x: 22, y: 15)
+                let covered = maskPixel.prefix(3).allSatisfy { $0 < 24 }
+                try require(covered == (frame < 18), "\(format.title) inherited mask incorrect at frame \(frame)")
             }
-            try require(marked == [false, true, false] && flipped.allSatisfy { !$0 }, "\(format.title) marks did not follow the output timeline or were flipped")
+            try require(marked == [false, false, true, false] && flipped.allSatisfy { !$0 }, "\(format.title) marks did not follow the output timeline or were flipped")
             try checkClipboard(artifact)
         }
     }
@@ -154,7 +175,7 @@ import ImageIO
         try require(try Data(contentsOf: file) == expected, "Closing the recording invalidated its clipboard copy")
     }
 
-    private static func isGreen(_ image: CGImage, x: Int, y: Int) throws -> Bool {
+    private static func samplePixel(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {
         var rgba = [UInt8](repeating: 0, count: 4)
         guard let sample = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
               let context = CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
@@ -162,13 +183,20 @@ import ImageIO
             throw failure("Cannot read annotation test pixel")
         }
         context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return rgba
+    }
+
+    private static func isGreen(_ image: CGImage, x: Int, y: Int) throws -> Bool {
+        let rgba = try samplePixel(image, x: x, y: y)
         return Int(rgba[1]) > Int(rgba[2]) + 45 && Int(rgba[1]) > Int(rgba[0]) + 45
     }
 
     private static func encodeFixture(options: RecordingOptions, root: URL, pause: Bool,
+                                      initialAnnotations: RecordingAnnotationSnapshot? = nil,
                                       annotationChanges: [Int: RecordingAnnotationSnapshot] = [:]) async throws -> RecordingArtifact {
         let clock = RecordingFixtureClock()
-        let encoder = try RecordingEncoder(options: options, pixelSize: CGSize(width: 160, height: 120), clock: { clock.now })
+        let encoder = try RecordingEncoder(options: options, pixelSize: CGSize(width: 160, height: 120),
+                                           initialAnnotations: initialAnnotations, clock: { clock.now })
         let fps = options.fps.rawValue, half = fps / 2
         for index in 0..<fps {
             if let snapshot = annotationChanges[index] { encoder.setAnnotations(snapshot) }

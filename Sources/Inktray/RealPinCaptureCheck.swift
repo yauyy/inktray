@@ -91,6 +91,12 @@ import ScreenCaptureKit
         defer { refresh.cancel() }
         guard let selection = refresh.currentSelectionView else { throw failure("Refresh selection was not installed") }
         try require(selection.isImageReady,"Real startup left the transparent input surface pending")
+        let fixture = pins[2].panel.frame
+        let interior = CGRect(x: fixture.minX - screen.frame.minX, y: screen.frame.maxY - fixture.maxY,
+                              width: fixture.width, height: fixture.height).insetBy(dx: 4, dy: 4)
+        let originalPixels = try hoverPixels(in: repeated, at: interior, on: screen)
+        try require(try hoverPixels(in: selection.image, at: interior, on: screen) == originalPixels,
+                    "Production startup altered the underlying fixture pixels")
         let startupSamples = try check(selection.image,screen:screen,pins:pins,colors:colors,directory:directory,prefix:"startup")
         selection.presentation.cornerRadius = 16
         selection.document.append(ImageMark(tool:.rectangle,points:[CGPoint(x:2,y:2),CGPoint(x:20,y:20)],color:.white,width:2))
@@ -124,8 +130,8 @@ import ScreenCaptureKit
             "fixtureIDsMissingFromShareableContent": fixtureIDs.subtracting(ownSCIDs).sorted().map { Int($0) },
             "firstCaptureSamples": firstSamples,
             "repeatedCaptureSamples": repeatSamples,
-            "startupHoverChrome": "passed: real capture with overlays omitted from the exclusion list kept the fixture unchanged while pixels were pending; the hover border appeared once ready",
-            "realStartupExcludesImmediateInputOverlay":"passed",
+            "startupHoverChrome": "passed: identical pending pixels before and after hover with the unfiltered input panel; border visible once ready",
+            "realStartupExcludesImmediateInputOverlay":"passed: exact pixel match to the fixture without panels",
             "startupCaptureSamples":startupSamples,
             "refreshBehindOpenOverlay":"passed: changed fixture pixels captured; controls excluded; marks and radius retained",
             "refreshedCaptureSamples":refreshedSamples,
@@ -141,8 +147,9 @@ import ScreenCaptureKit
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw failure("Missing display for startup hover check")
         }
-        // Model a WindowServer list taken before the transparent panels appear.
-        // Capturing with that list must still preserve the fixture's pixels.
+        // Intentionally include the 1/255 input surface here. Isolate hover
+        // chrome by comparing two frames with the same surface. The production
+        // filter is checked separately against a panel-free baseline above.
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         ScreenCaptureService.preserveWindowFraming(config)
@@ -158,8 +165,8 @@ import ScreenCaptureKit
                                width: fixtureInView.width - 24, height: fixtureInView.height - 48)
         guard let primaryScreen = NSScreen.screens.first else { throw failure("Missing primary display") }
         let windowBounds = highlight.offsetBy(dx: screen.frame.minX, dy: primaryScreen.frame.maxY - screen.frame.maxY)
-        let mousePoint = CGPoint(x: highlight.midX, y: highlight.midY)
-        func moveOverWindow(in view: SelectionView) throws {
+        func moveOverWindow(in view: SelectionView, hover: Bool = true) throws {
+            let mousePoint = hover ? CGPoint(x: highlight.midX, y: highlight.midY) : CGPoint(x: highlight.minX - 5, y: highlight.midY)
             guard let window = view.window,
                   let event = NSEvent.mouseEvent(with: .mouseMoved, location: view.convert(mousePoint, to: nil),
                       modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -167,18 +174,24 @@ import ScreenCaptureKit
                 throw failure("Cannot deliver startup hover event")
             }
             view.mouseMoved(with: event)
-            try require(view.highlightedWindow?.rect == highlight, "Startup hover did not choose the fixture window")
+            try require(view.highlightedWindow?.rect == (hover ? highlight : nil), "Unexpected startup hover target")
             view.displayIfNeeded()
         }
 
         var settings = UserSettings()
         settings.captureMagnifier = false
+        let fixtureInterior = fixtureInView.insetBy(dx: 4, dy: 4)
+        var pendingWithoutHover: Data?
         weak var input: SelectionView?
         let coordinator = CaptureCoordinator(settings: settings, capturer: { source, cursor in
             guard ScreenCaptureService.screenID(source) == displayID else {
                 return try await ScreenCaptureService.capture(source, showsCursor: cursor)
             }
             guard let input, !input.isImageReady else { throw failure("Expected a pending hover surface") }
+            try moveOverWindow(in: input, hover: false)
+            try await Task.sleep(for: .milliseconds(100))
+            let before = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            pendingWithoutHover = try hoverPixels(in: before, at: fixtureInterior, on: screen)
             try moveOverWindow(in: input)
             try await Task.sleep(for: .milliseconds(100))
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -195,9 +208,13 @@ import ScreenCaptureKit
         try await coordinator.start()
         try require(view.isImageReady, "Startup hover did not receive its frozen desktop")
 
-        let fixtureInterior = fixtureInView.insetBy(dx: 4, dy: 4)
-        try require(try hoverPixels(in: view.image, at: fixtureInterior, on: screen) == hoverPixels(in: baseline, at: fixtureInterior, on: screen),
-                    "The pending hover border or label leaked into the frozen desktop")
+        let raw = try hoverPixels(in: baseline, at: fixtureInterior, on: screen)
+        let hovered = try hoverPixels(in: view.image, at: fixtureInterior, on: screen)
+        guard let pendingWithoutHover else { throw failure("Missing pending input sample") }
+        try require(hovered == pendingWithoutHover, "Pending hover changed frozen fixture pixels")
+        // Both the panel background and its view draw the minimum nonzero alpha.
+        try require(zip(raw, hovered).allSatisfy { abs(Int($0) - Int($1)) <= 2 },
+                    "Unfiltered pending surface changed pixels beyond its two 1/255 fills")
 
         try moveOverWindow(in: view)
         // Render synchronously so physical mouse movement cannot change the

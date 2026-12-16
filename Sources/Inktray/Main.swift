@@ -23,6 +23,21 @@ enum AppVersion {
             print(CGPreflightPostEventAccess() ? "granted" : "not-granted"); return
         }
         if CommandLine.arguments.contains("--self-test") { SelfCheck.run(); return }
+        if let mode = CommandLine.arguments.first(where: { ["--verify-capture-history", "--verify-privacy-editing"].contains($0) }) {
+            let args = CommandLine.arguments
+            let path = args.firstIndex(of: "--output").flatMap { args.dropFirst($0 + 1).first }
+                ?? NSTemporaryDirectory() + "inktray-" + UUID().uuidString
+            Task { @MainActor in
+                do {
+                    let directory = URL(fileURLWithPath: path, isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    if mode == "--verify-capture-history" { try await CaptureHistoryChecks.run(output: directory) }
+                    else { try await PrivacyEditingChecks.run(output: directory) }
+                    print("\(mode) passed: \(path)"); exit(0)
+                } catch { fputs("\(mode) failed: \(error.localizedDescription)\n", stderr); exit(1) }
+            }
+            app.run(); return
+        }
         if CommandLine.arguments.contains("--verify-capture-translation-layout") {
             let args = CommandLine.arguments
             let path = args.firstIndex(of: "--output").flatMap { args.dropFirst($0 + 1).first } ?? NSTemporaryDirectory() + "inktray-translation-layout"
@@ -255,6 +270,7 @@ enum AppVersion {
     private var translationWindow: NSWindow!
     private var preferencesWindow: NSWindow!
     private var editorWindow: NSWindow!
+    private var historyWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private let shortcuts = GlobalShortcuts()
     private let transientFeedback = TransientFeedback()
@@ -299,6 +315,7 @@ enum AppVersion {
         }
         model.onTransientFeedback = { [weak self] message in self?.transientFeedback.show(message) }
         model.onNavigate = { [weak self] in self?.show() }
+        model.showCaptureHistory = { [weak self] in self?.showCaptureHistory() }
         model.showWindow = { [weak self] in self?.show() }
         model.showSettingsWindow = { [weak self] screen in self?.showSettings(on: screen) }
         model.onScreenCaptureRestartRequested = { [weak self] in self?.restartForScreenCapturePermission() }
@@ -349,6 +366,7 @@ enum AppVersion {
             guard let self else { return }
             switch action {
             case .capture: capture()
+            case .captureHistory: showCaptureHistory()
             case .translation: translate()
             case .captureOCR: captureOCR()
             case .captureTranslation: captureTranslation()
@@ -367,7 +385,7 @@ enum AppVersion {
             model.updates.installationFailed(AppUpdateInstaller.failureMessage(in: CommandLine.arguments))
             model.openSettings(.about)
         } else if startsInBackground {
-            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
+            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow, historyWindow].compactMap { $0 })
         } else {
             show()
         }
@@ -380,7 +398,7 @@ enum AppVersion {
     }
     private func applyAppearance() {
         let appearance = model.settings.appearance == "dark" ? NSAppearance(named:.darkAqua) : model.settings.appearance == "light" ? NSAppearance(named:.aqua) : nil
-        for window in [translationWindow, preferencesWindow, editorWindow].compactMap({ $0 }) where window.appearance?.name != appearance?.name {
+        for window in [translationWindow, preferencesWindow, editorWindow, historyWindow].compactMap({ $0 }) where window.appearance?.name != appearance?.name {
             window.appearance = appearance
         }
     }
@@ -407,7 +425,7 @@ enum AppVersion {
         }
         guard quitPolicy.consumeTerminationRequest(event: NSAppleEventManager.shared().currentAppleEvent) else {
             model.speech.stop()
-            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow].compactMap { $0 })
+            ApplicationBackgroundMode.enter(windows: [translationWindow, preferencesWindow, editorWindow, historyWindow].compactMap { $0 })
             return .terminateCancel
         }
         if let recording = model.recordingController {
@@ -452,7 +470,8 @@ enum AppVersion {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === translationWindow { model.speech.stop() }
         sender.orderOut(nil)
-        let ordinaryWindows = [translationWindow, preferencesWindow, editorWindow].compactMap { $0 }
+        if sender === historyWindow { sender.contentView = nil }
+        let ordinaryWindows = [translationWindow, preferencesWindow, editorWindow, historyWindow].compactMap { $0 }
         if !ordinaryWindows.contains(where: \.isVisible) {
             ApplicationBackgroundMode.enter(windows: [])
         }
@@ -494,7 +513,7 @@ enum AppVersion {
 
     private func showSettings(on requestedScreen: NSScreen?) {
         let source = [NSApp.currentEvent?.window, NSApp.keyWindow, NSApp.mainWindow]
-            .compactMap { $0 }.first { $0.isVisible && ($0 === preferencesWindow || $0 === translationWindow || $0 === editorWindow) }
+            .compactMap { $0 }.first { $0.isVisible && ($0 === preferencesWindow || $0 === translationWindow || $0 === editorWindow || $0 === historyWindow) }
         let screen = requestedScreen ?? source?.screen ?? pointerScreen ?? NSScreen.main
         if let screen, preferencesWindow.screen?.frame != screen.frame {
             let visible = screen.visibleFrame
@@ -510,6 +529,26 @@ enum AppVersion {
         preferencesWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+    @objc private func showCaptureHistory() {
+        guard !model.isCapturing, !model.mediaActive else { NSSound.beep(); return }
+        if historyWindow == nil {
+            let window = makeWindow(title: "InkTray · 截图历史", size: CGSize(width: 810, height: 520),
+                                    minimum: CGSize(width: 660, height: 430))
+            historyWindow = window
+            applyAppearance()
+        }
+        guard let window = historyWindow else { return }
+        if !window.isVisible {
+            window.contentView = NSHostingView(rootView: CaptureHistoryView(model: model).tint(AppStyle.accent))
+        }
+        if let screen = pointerScreen, window.screen != screen {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(CGPoint(x: frame.midX - window.frame.width / 2, y: frame.midY - window.frame.height / 2))
+        }
+        ApplicationBackgroundMode.restore()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
     @objc func capture() { model.captureRegion() }
     @objc func captureOCR() { model.captureRegion(intent:.ocr) }
     @objc func captureTranslation() { model.captureRegion(intent:.translate) }
@@ -521,7 +560,7 @@ enum AppVersion {
     @objc func pauseRecording() { model.pauseOrResumeRecording() }
     @objc func translate() { model.page = .translation; show() }
     @objc func openImage() {
-        let workspaceVisible = [translationWindow, preferencesWindow, editorWindow].contains { $0?.isVisible == true }
+        let workspaceVisible = [translationWindow, preferencesWindow, editorWindow, historyWindow].contains { $0?.isVisible == true }
         if model.openImage(showFailure: !workspaceVisible) { show() }
     }
     @objc func saveImage() {
@@ -549,6 +588,7 @@ enum AppVersion {
         file.addItem(.separator())
         file.addItem(item("暂停录制", action:#selector(pauseRecording), key:""))
         file.addItem(item("结束录制并预览", action:#selector(stopRecording), key:""))
+        file.addItem(item("截图历史", action: #selector(showCaptureHistory), key: ""))
         file.delegate = self
         let edit = NSMenu(title:"编辑"), editItem = NSMenuItem(title:"编辑",action:nil,keyEquivalent:""); editItem.submenu = edit; main.addItem(editItem)
         for (title,selector,key) in [("撤销",#selector(CanvasView.undo(_:)),"z"),("重做",#selector(CanvasView.redo(_:)),"Z"),("剪切",#selector(NSText.cut(_:)),"x"),("复制",#selector(NSText.copy(_:)),"c"),("粘贴",#selector(NSText.paste(_:)),"v"),("全选",#selector(NSText.selectAll(_:)),"a")] { edit.addItem(NSMenuItem(title:title,action:selector,keyEquivalent:key)) }
@@ -569,6 +609,7 @@ enum AppVersion {
         tray.addItem(.separator())
         tray.addItem(item(ShortcutAction.screenColor.title,action:#selector(pickScreenColor),key:""))
         tray.addItem(item("文字翻译",action:#selector(translate),key:""))
+        tray.addItem(item("截图历史", action: #selector(showCaptureHistory), key: ""))
         tray.addItem(item("打开图片",action:#selector(openImage),key:""))
         tray.addItem(item("设置",action:#selector(settings(_:)),key:""))
         tray.addItem(item("检查更新",action:#selector(checkForUpdates(_:)),key:""))

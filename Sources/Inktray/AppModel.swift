@@ -27,6 +27,9 @@ enum ScreenshotOCRDestination {
     @Published var shortcutFailure = false
     @Published var document: ImageDocument?
     @Published var settings = UserSettings() { didSet {
+        if settings.captureHistoryEnabled != oldValue.captureHistoryEnabled || settings.captureHistoryDays != oldValue.captureHistoryDays {
+            configureCaptureHistory()
+        }
         modelConnectionSettingsChanged(from: oldValue)
         if settings.captureToolbarSkin != oldValue.captureToolbarSkin {
             let skin = settings.captureToolbarSkin
@@ -104,6 +107,8 @@ enum ScreenshotOCRDestination {
     var applyShortcuts: (([String: ShortcutBinding]) throws -> Void)?
     var suspendShortcuts: ((Bool) -> Void)?
     var onSettingsChanged: (() -> Void)?
+    let captureHistory = CaptureHistory()
+    var showCaptureHistory: (() -> Void)?
     var showWindow: (() -> Void)?
     var showSettingsWindow: ((NSScreen?) -> Void)?
     var onScreenCaptureRestartRequested: (() -> Void)?
@@ -121,6 +126,10 @@ enum ScreenshotOCRDestination {
         self.screenColorPicker = screenColorPicker ?? ScreenColorPicker()
         do { let store = try SettingsStore(directory: storeDirectory); self.store = store; settings = try store.load() }
         catch { self.error = error.localizedDescription }
+        configureCaptureHistory()
+    }
+    private func configureCaptureHistory() {
+        captureHistory.configure(directory: store?.directory, enabled: settings.captureHistoryEnabled, days: settings.captureHistoryDays)
     }
     func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false, ocrDestination: ScreenshotOCRDestination = .clipboard) {
         guard !screenColorPicker.isSampling else { return }
@@ -154,10 +163,23 @@ enum ScreenshotOCRDestination {
         isCapturing = true
         let capture = CaptureCoordinator(settings: settings, primaryAction: intent, initialDisplayID: display); coordinator = capture
         capture.onAnnotationDefaultsChange = { [weak self] defaults in self?.rememberAnnotationDefaults(defaults) }
+        capture.onCopiedImage = { [weak self] in self?.captureHistory.record($0) }
         capture.onCopySampledColor = { [weak self] color in self?.copyText(color) ?? false }
-        capture.onTranslateInPlace = { [weak self] image in
+        capture.onCopyTranslation = { [weak self] in self?.copyText($0) ?? false }
+        capture.onTranslateInPlace = { [weak self, weak capture] image in
             guard let self else { throw CancellationError() }
-            return try await self.translateImageInPlace(image)
+            return try await self.translateImageInPlace(image) { [weak capture] partial in
+                capture?.showTranslationProgress(partial)
+            }
+        }
+        capture.onRetranslate = { [weak self, weak capture] overlay, indices in
+            guard let self else { throw CancellationError() }
+            guard self.translationReady else { throw CoreError.message("请先连接翻译引擎并选择模型。") }
+            return try await self.translateParagraphs(overlay, indices: indices, config: self.settings.translation,
+                                                      credential: try self.modelCredential("translation"),
+                                                      localOnly: self.settings.localOnly) { [weak capture] partial in
+                capture?.showTranslationProgress(partial)
+            }
         }
         capture.onTranslationDisplayed = { [weak self] overlay in
             self?.recordTranslation(sourceText: overlay.sourceText, translatedText: overlay.translatedText,
@@ -182,7 +204,9 @@ enum ScreenshotOCRDestination {
             guard let self, let capture, self.coordinator === capture else { return }
             self.coordinator = nil; self.isCapturing = false; self.flushAnnotationDefaults()
             if action == .copy { self.copyImage(image) }
-            else if action == .pin, let snapshot = image.flattened() { _ = self.pinImage?(snapshot, frame) }
+            else if action == .pin, let snapshot = image.flattened(), self.pinImage?(snapshot, frame) != nil {
+                self.captureHistory.record(snapshot)
+            }
             else if action == .save { self.saveImage(image) }
             else if action == .ocr { self.recognizeScreenshot(image, destination: ocrDestination) }
             else if action == .translate {
@@ -288,6 +312,7 @@ enum ScreenshotOCRDestination {
         let frame = region.resultFrame(pixelSize: CGSize(width: image.width, height: image.height),
                                        visibleFrame: region.screen?.visibleFrame ?? region.screenFrame)
         let pin = pinImage?(image, frame)
+        if pin != nil { captureHistory.record(image) }
         pin?.onEdit = { [weak self] image in
             guard let self, !self.isBusy, !self.isCapturing, !self.mediaActive else { return false }
             self.setDocument(ImageDocument(image: image), navigate: false); self.page = .image; self.showWindow?()
@@ -411,7 +436,10 @@ enum ScreenshotOCRDestination {
         document.commitPendingText?()
         guard let image = document.flattened() else { return }
         NSPasteboard.general.clearContents()
-        if NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: document.size)]) { status = "图片已复制" } else { error = "写入剪贴板失败。" }
+        if NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: document.size)]) {
+            status = "图片已复制"
+            if snapshot != nil { captureHistory.record(image) }
+        } else { error = "写入剪贴板失败。" }
     }
     func saveImage(_ snapshot: ImageDocument? = nil) {
         guard let document = snapshot ?? document else { return }
@@ -426,6 +454,7 @@ enum ScreenshotOCRDestination {
             let isJPEG = ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
             guard let data = ImageExport.encoded(image, jpeg: isJPEG) else { throw CoreError.message("图片编码失败。") }
             try data.write(to: url, options: .atomic); status = "已保存：\(url.lastPathComponent)"
+            if snapshot != nil { captureHistory.record(image) }
         } catch { self.error = error.localizedDescription }
     }
     func recognize(thenTranslate: Bool = false) {
@@ -505,7 +534,8 @@ enum ScreenshotOCRDestination {
             }
         }
     }
-    func translateImageInPlace(_ image: CGImage) async throws -> CaptureTranslationOverlay {
+    func translateImageInPlace(_ image: CGImage,
+                               onProgress: (@MainActor @Sendable (CaptureTranslationOverlay) -> Void)? = nil) async throws -> CaptureTranslationOverlay {
         guard translationReady else { throw CoreError.message("请先连接翻译引擎并选择模型。") }
         let ocrConfig = settings.ocr
         guard ocrConfig.mode != .remoteAPI else { throw CoreError.message(EngineMode.remoteUnavailableMessage) }
@@ -520,6 +550,7 @@ enum ScreenshotOCRDestination {
             var result = overlay
             result.sourceLanguage = source
             result.targetLanguage = EngineClient.resolvedTargetLanguage(for: overlay.sourceText, source: source, selectedTarget: target)
+            result.domain = domain
             return result
         }
 
@@ -563,18 +594,29 @@ enum ScreenshotOCRDestination {
             return CaptureTranslationOverlay(blocks: [], sourceText: "", translatedText: "")
         }
         if !blocks.isEmpty {
-            let translations = try await client.translateBlocks(
-                blocks.map(\.text), source: source, target: target,
-                config: translationConfig, credential: translationKey, localOnly: localOnly, domain: domain
-            )
-            try Task.checkCancellation()
-            return withLanguages(.make(image: image, blocks: blocks, translatedBlocks: translations, sourceText: original))
+            let overlay = withLanguages(.make(image: image, blocks: blocks,
+                                               translatedBlocks: Array(repeating: "", count: blocks.count), sourceText: original))
+            return try await translateParagraphs(overlay, indices: Array(blocks.indices), config: translationConfig,
+                                                 credential: translationKey, localOnly: localOnly, onProgress: onProgress)
         }
         let translated = try await client.translate(original, source: source, target: target,
                                                     config: translationConfig, credential: translationKey,
                                                     localOnly: localOnly, domain: domain)
         try Task.checkCancellation()
         return withLanguages(.unpositioned(sourceText: original, translatedText: translated))
+    }
+
+    private func translateParagraphs(_ overlay: CaptureTranslationOverlay, indices: [Int],
+                                     config: EngineConfig, credential: String, localOnly: Bool,
+                                     onProgress: (@MainActor @Sendable (CaptureTranslationOverlay) -> Void)?) async throws -> CaptureTranslationOverlay {
+        let translations = try await client.translateBlocks(
+            indices.map { overlay.blocks[$0].sourceText }, source: overlay.sourceLanguage, target: overlay.targetLanguage,
+            config: config, credential: credential, localOnly: localOnly, domain: overlay.domain
+        ) { results in
+            if !Task.isCancelled { onProgress?(overlay.updating(indices, translations: results)) }
+        }
+        try Task.checkCancellation()
+        return overlay.updating(indices, translations: translations)
     }
 
     func translate() {

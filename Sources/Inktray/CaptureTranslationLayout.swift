@@ -5,15 +5,18 @@ import CoreText
 struct CaptureTranslationLayout {
     let size: CGSize
     private let sources: [Source]
-    private let paragraphs: [PlacedText]
+    private let paragraphs: [PlacedText?]
 
     init(blocks: [CaptureTranslatedBlock], size: CGSize) {
         self.size = size
         let bounds = CGRect(origin: .zero, size: size)
-        let sources = blocks.compactMap { Source(block: $0, in: bounds) }
+        let sources = blocks.enumerated().compactMap { Source(index: $0.offset, block: $0.element, in: bounds) }
         self.sources = sources
 
         paragraphs = sources.map { source in
+            // Pending paragraphs still reserve space so an earlier batch
+            // cannot cover their original text or jump when they finish.
+            guard !source.block.translatedText.isEmpty else { return nil }
             var frame = source.box.insetBy(dx: 0, dy: source.verticalInset)
             var text = source.typeset(factor: 1)
             if text.height > frame.height {
@@ -43,9 +46,23 @@ struct CaptureTranslationLayout {
         }
     }
 
+    func paragraph(at point: CGPoint) -> (index: Int, frame: CGRect)? {
+        for index in sources.indices.reversed() {
+            let source = sources[index]
+            var frame = source.box
+            if let placed = paragraphs[index] {
+                var ink = placed.frame
+                ink.size.height = min(ink.height, placed.text.height)
+                frame = frame.union(ink)
+            }
+            if frame.contains(point) { return (source.index, frame) }
+        }
+        return nil
+    }
+
     func draw(in context: CGContext) {
         // Erase the source ink before drawing any translated text.
-        for source in sources {
+        for source in sources where !source.block.translatedText.isEmpty {
             context.setFillColor(source.block.backgroundColor.cgColor)
             for row in source.rows {
                 // Vision can leave the outer antialiased pixels just outside its line box.
@@ -53,7 +70,7 @@ struct CaptureTranslationLayout {
                 context.fill(row.insetBy(dx: -bleed, dy: -bleed))
             }
         }
-        for paragraph in paragraphs {
+        for case let paragraph? in paragraphs {
             context.saveGState()
             context.clip(to: paragraph.frame)
             context.translateBy(x: paragraph.frame.minX, y: paragraph.frame.minY)
@@ -75,6 +92,7 @@ struct CaptureTranslationLayout {
     }
 
     private struct Source {
+        let index: Int
         let block: CaptureTranslatedBlock
         let box: CGRect
         let rows: [CGRect]
@@ -82,14 +100,15 @@ struct CaptureTranslationLayout {
         let verticalInset: CGFloat
         let pitch: CGFloat
 
-        init?(block: CaptureTranslatedBlock, in bounds: CGRect) {
+        init?(index: Int, block: CaptureTranslatedBlock, in bounds: CGRect) {
             func denormalize(_ r: CGRect) -> CGRect {
                 CGRect(x: r.minX * bounds.width, y: r.minY * bounds.height,
                        width: r.width * bounds.width, height: r.height * bounds.height).intersection(bounds)
             }
             let box = denormalize(block.normalizedRect)
-            guard !box.isEmpty, !block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            guard !box.isEmpty else { return nil }
             let lines = block.lineRects.map(denormalize).filter { !$0.isEmpty }.sorted { $0.minY < $1.minY }
+            self.index = index
             self.block = block
             self.box = box
             rows = lines.isEmpty ? [box] : lines

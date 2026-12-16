@@ -32,6 +32,7 @@ import SwiftUI
         let themes = [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)]
         for (name, appearance) in themes {
             NSApp.appearance = NSAppearance(named: appearance)
+            try await checkCaptureSettings(model, probe, directory: directory, prefix: name)
             model.settings.pinAppearance.highlightStyle = .none
             model.openSettings(.pin)
             try await settle()
@@ -40,13 +41,14 @@ import SwiftUI
             try await settle()
             let pin = try await checkPin(model, probe, directory: directory, prefix: name)
             let ocr = try await checkOCR(model, probe, directory: directory, prefix: name)
-            appearances.append(["appearance": name, "sidebar": sidebar, "pin": pin, "OCR": ocr])
+            appearances.append(["appearance": name, "sidebar": sidebar, "pin": pin, "OCR": ocr, "captureSettings": true])
         }
         // Blurring the settings window changes its keyboard focus chain. Do this
         // after the input tests, using the production window buttons for the capture.
         window.styleMask.insert(.miniaturizable)
         for (index, theme) in themes.enumerated() {
             NSApp.appearance = NSAppearance(named: theme.1)
+            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             try await settle()
             let titlebarProbe = try await Probe(window: window)
@@ -59,6 +61,27 @@ import SwiftUI
               persisted.settings.ocr.model == OfflineCatalog.chosen else { throw Failure("重开隔离设置后没有读到实际选择。") }
         return ["appearances": appearances, "appWindows": appWindows, "persisted": true, "source": "生产设置窗口；自有窗口 SCK；离线 URLProtocol 模型目录",
                 "systemReduceMotion": NSWorkspace.shared.accessibilityDisplayShouldReduceMotion]
+    }
+
+    private static func checkCaptureSettings(_ model: AppModel, _ probe: Probe, directory: URL, prefix: String) async throws {
+        model.openSettings(.capture)
+        try await settle()
+        guard !model.settings.smartPrivacyEnabled, !model.settings.captureHistoryEnabled else {
+            throw Failure("本机截图隐私选项默认值错误")
+        }
+        try await probe.click("settings-toggle-智能隐私遮挡")
+        try await expect("仅开启隐私遮挡") { model.settings.smartPrivacyEnabled && !model.settings.captureHistoryEnabled }
+        try await probe.click("settings-toggle-截图历史")
+        try await expect("开启截图历史") { model.settings.captureHistoryEnabled && model.captureHistory.enabled }
+        try await settle()
+        try await probe.click("保留时间，30 天")
+        try await expect("修改保留时间") { model.settings.captureHistoryDays == 30 && model.captureHistory.days == 30 }
+        try await settle()
+        try await probe.picture().save(to: directory.appendingPathComponent(prefix + "-capture-settings.png"))
+        try await probe.click("settings-toggle-截图历史")
+        try await expect("关闭截图历史") { !model.settings.captureHistoryEnabled && model.settings.smartPrivacyEnabled }
+        try await probe.click("settings-toggle-智能隐私遮挡")
+        try await expect("关闭隐私遮挡") { !model.settings.smartPrivacyEnabled }
     }
 
     private static func checkSidebar(_ model: AppModel, _ probe: Probe) async throws -> [[String: Any]] {
@@ -176,7 +199,9 @@ import SwiftUI
                 translation.minSize = CGSize(width: 620, height: 420)
                 translation.contentView = NSHostingView(rootView: TranslationView(model: model).tint(AppStyle.accent).ignoresSafeArea())
                 translation.setContentSize(CGSize(width: narrow ? 620 : 740, height: narrow ? 420 : 465))
+                NSApp.activate(ignoringOtherApps: true)
                 translation.center(); translation.makeKeyAndOrderFront(nil)
+                try await expect("翻译窗口获得焦点") { translation.isKeyWindow }
                 defer { if let sheet = translation.attachedSheet { translation.endSheet(sheet) }; translation.close() }
                 try await settle()
                 let translated = try await Probe(window: translation)
@@ -427,6 +452,11 @@ import SwiftUI
             try await click(at: CGPoint(x: bounds.midX, y: bounds.midY))
         }
         func click(at screenPoint: CGPoint) async throws {
+            if !window.isKeyWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                try await expect("操作窗口获得焦点") { window.isKeyWindow }
+            }
             let point = window.convertPoint(fromScreen: screenPoint)
             for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
                 guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],

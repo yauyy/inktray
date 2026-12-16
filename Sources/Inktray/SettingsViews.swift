@@ -213,6 +213,7 @@ struct PreferencesView: View {
     private func toggleRow(_ title: String, detail: String = "", isOn: Binding<Bool>) -> some View {
         SettingRow(title: title, detail: detail) {
             Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).interactivePointer()
+                .accessibilityIdentifier("settings-toggle-" + title)
         }
     }
 
@@ -225,6 +226,22 @@ struct PreferencesView: View {
                 toggleRow("显示放大镜", detail: "在框选时辅助定位边界", isOn: settings.captureMagnifier)
                 Divider()
                 toggleRow("复制后结束截图", isOn: settings.copyClosesCapture)
+            }
+            SettingsCard {
+                toggleRow("智能隐私遮挡", detail: "框选后在本机查找手机号、邮箱和身份证号，确认后用实色遮挡。请检查有无遗漏。", isOn: settings.smartPrivacyEnabled)
+                Divider()
+                toggleRow("截图历史", detail: "在本机保存复制、保存或贴图的截图，并识别图中文字以供搜索。关闭后停止新增。", isOn: settings.captureHistoryEnabled)
+                if model.settings.captureHistoryEnabled {
+                    Divider()
+                    SettingRow(title: "保留时间", detail: "缩短期限会清理过期的截图和识别文字") {
+                        SettingsTabs(title: "保留时间", selection: settings.captureHistoryDays,
+                                     options: [1, 7, 30].map { SettingsTab(value: $0, title: "\($0) 天") })
+                    }
+                }
+                Divider()
+                SettingRow(title: "管理截图", detail: "查看、搜索或清空已保存的截图历史") {
+                    Button("打开截图历史") { model.showCaptureHistory?() }.appActionButton()
+                }
             }
             SettingsCard {
                 SettingsDisclosure(title: "选区显示与长截图") {

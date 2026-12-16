@@ -8,12 +8,14 @@ import Combine
     @Published var isColorPicking = false
     @Published var isRadiusPopoverPresented = false
     @Published var isTranslating = false
+    @Published var hasPendingTranslation = false
     @Published var hasTranslationOverlay = false
     @Published var canShowTranslationInPlace = false
     @Published var isTranslationOverlayVisible = false
 
     var translationActionTitle: String {
         if isTranslating { return "正在原位翻译…" }
+        if hasPendingTranslation { return "继续翻译未完成段落" }
         if !hasTranslationOverlay { return "截图翻译" }
         if !canShowTranslationInPlace { return "在翻译窗口查看译文" }
         return isTranslationOverlayVisible ? "隐藏译文（显示原文）" : "显示原位译文"

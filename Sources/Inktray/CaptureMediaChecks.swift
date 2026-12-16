@@ -48,6 +48,17 @@ import SwiftUI
                 try require(completions == 1, "A stale selection callback restarted media capture")
             }
         }
+        for action in [CaptureAction.scrollCapture, .recording] {
+            try checkAnnotationHandoff(to: action, settings: settings, screen: screen, start: start, end: end)
+        }
+        return ["negativeOriginAndRetinaROI": "passed", "longResultPinAspectRatio": "passed", "mediaHandoffAfterRelease": "passed",
+                "existingAnnotationHandoff": "passed", "recordingMaskHandoff": "passed",
+                "latePixelsHandoffOnce": "passed", "staleCallbacksIgnored": "passed", "normalSelectionRetained": "passed",
+                "source": "generated pixels and local view events; not real capture or multi-display testing"]
+    }
+
+    private static func checkAnnotationHandoff(to destination: CaptureAction, settings: UserSettings, screen: NSScreen,
+                                              start: CGPoint, end: CGPoint) throws {
         let normal = CaptureCoordinator(settings: settings)
         defer { normal.cancel() }
         normal.startFixture(try solid(width: Int(screen.frame.width), height: Int(screen.frame.height)))
@@ -66,17 +77,18 @@ import SwiftUI
         }
         let mask = ImageMark(tool: .mosaic, points: [CGPoint(x: 100, y: 120), CGPoint(x: 180, y: 190)],
                              color: .black, width: 10, obscureStyle: .solid)
+        let crossing = ImageMark(tool: .mosaic, points: [CGPoint(x: 60, y: 210), CGPoint(x: 120, y: 245)],
+                                 color: .black, width: 20, obscureStyle: .blur)
         view.document.append(mask)
+        view.document.append(crossing)
+        view.document.append(mask.translated(by: CGPoint(x: 250, y: 0)))
         var transferred: ImageDocument?
-        normal.onFinish = { document, action, _ in if action == .scrollCapture { transferred = document } }
-        host.rootView.onAction(.scrollCapture)
-        let expected = mask.translated(by: CGPoint(x: -start.x, y: -start.y))
-        try require(transferred?.marks.first?.id == mask.id && transferred?.marks.first?.points == expected.points
-                    && transferred?.canUndo == true, "Switching to scroll capture lost the mask or its region offset")
-        return ["negativeOriginAndRetinaROI": "passed", "longResultPinAspectRatio": "passed", "mediaHandoffAfterRelease": "passed",
-                "existingAnnotationHandoff": "passed",
-                "latePixelsHandoffOnce": "passed", "staleCallbacksIgnored": "passed", "normalSelectionRetained": "passed",
-                "source": "generated pixels and local view events; not real capture or multi-display testing"]
+        normal.onFinish = { document, action, _ in if action == destination { transferred = document } }
+        host.rootView.onAction(destination)
+        let expected = [mask, crossing].map { $0.translated(by: CGPoint(x: -start.x, y: -start.y)) }
+        try require(transferred?.marks.map(\.id) == expected.map(\.id) &&
+                    transferred?.marks.map(\.points) == expected.map(\.points) && transferred?.canUndo == true,
+                    "Switching to \(destination) lost mask order, clipping or region offsets")
     }
     private static func event(_ type: NSEvent.EventType, at point: CGPoint, in view: SelectionView) throws -> NSEvent {
         guard let window = view.window, let event = NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),

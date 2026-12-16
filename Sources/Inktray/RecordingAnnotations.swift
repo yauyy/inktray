@@ -11,7 +11,10 @@ struct RecordingAnnotationLayer: Sendable {
     @MainActor static func make(from mark: ImageMark, base: CGImage, outputSize: CGSize) throws -> Self? {
         let xScale = outputSize.width / CGFloat(base.width)
         let yScale = outputSize.height / CGFloat(base.height)
-        let rect = ImageRenderer.paintedBounds(mark)
+        let mask = mark.tool == .mosaic ? ImageRenderer.obscurePath(mark) : nil
+        let bounds = mask?.boundingBoxOfPath ?? ImageRenderer.paintedBounds(mark)
+        guard !bounds.isEmpty else { return nil }
+        let rect = bounds
             .applying(CGAffineTransform(scaleX: xScale, y: yScale))
             .integral.intersection(CGRect(origin: .zero, size: outputSize))
         guard !rect.isEmpty else { return nil }
@@ -22,10 +25,10 @@ struct RecordingAnnotationLayer: Sendable {
         context.translateBy(x: -rect.minX, y: rect.maxY)
         context.scaleBy(x: xScale, y: -yScale)
         let effect: ObscureStyle?
-        if mark.tool == .mosaic, mark.obscureStyle != .solid, let path = ImageRenderer.obscurePath(mark) {
-            effect = mark.obscureStyle
-            context.setFillColor(CGColor(gray: 0, alpha: 1))
-            context.addPath(path); context.fillPath()
+        if let mask {
+            effect = mark.obscureStyle == .solid ? nil : mark.obscureStyle
+            context.setFillColor(effect == nil ? mark.color.cgColor : CGColor(gray: 0, alpha: 1))
+            context.addPath(mask); context.fillPath()
         } else {
             effect = nil
             ImageRenderer.draw(mark, in: context, base: base)

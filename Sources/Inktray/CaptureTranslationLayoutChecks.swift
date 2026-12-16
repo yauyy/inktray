@@ -76,6 +76,17 @@ import AppKit
                 measurements["case"] = tag
                 measurements["originalTogglePixelExact"] = true
                 measurements["bottomSuffixVisible"] = true
+                let partial = overlay.updating([1], translations: [""])
+                view.applyTranslationOverlay(partial)
+                guard let partialImage = view.croppedImage() else { throw failure("\(tag) 无法显示分批译文") }
+                let partialPixels = try Pixels(partialImage, scale: scale)
+                let pending = rows[1].rect
+                try check(partialPixels.bluePixels(in: pending) == originalPixels.bluePixels(in: pending) &&
+                          partialPixels.bluePixels(in: rows[0].rect) == 0,
+                          "\(tag) 分批显示覆盖了等待中的原文，或没有覆盖已完成的段落")
+                let point = CGPoint(x: rows[2].rect.midX, y: rows[2].rect.midY)
+                try check(view.translationHit(at: point)?.index == 2, "\(tag) 等待中的段落导致后续译文命中索引错位")
+                measurements["pendingOriginalAndHitIndexPreserved"] = true
                 view.applyTranslationOverlay(.unpositioned(sourceText: "Screenshot", translatedText: "截图"))
                 guard let unpositioned = view.croppedImage() else { throw failure("无坐标译文不能导出原图") }
                 try check(!view.toggleTranslationOverlayVisibility() && view.presentation.hasTranslationOverlay &&

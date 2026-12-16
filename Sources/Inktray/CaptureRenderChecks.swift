@@ -26,6 +26,30 @@ import AppKit
         existing.forEach { view.document.append($0) }
         guard let composed = ImageRenderer.render(image: base, marks: view.document.marks) else { throw failure("Compose failed") }
 
+        // Compare the new crop-first export with the previous whole-screen path.
+        let slices = [CGRect(x: 1511, y: 1202, width: 210, height: 140),
+                      CGRect(x: 3122, y: 850, width: 430, height: 130),
+                      CGRect(x: 1419, y: 1599, width: 320, height: 120)]
+        for slice in slices {
+            guard let output = view.document.flattened(in: slice), let reference = composed.cropping(to: slice) else {
+                throw failure("Selection export failed")
+            }
+            let difference = try maxDifference(output, reference, in: CGRect(origin: .zero, size: slice.size))
+            try require(difference.count == 0, "Crop-first export changed rendered pixels: \(difference)")
+        }
+        let small = slices[2]
+        func medianRenderMilliseconds(_ render: () -> CGImage?) throws -> Double {
+            var times: [Double] = []
+            for _ in 0..<5 {
+                let start = CFAbsoluteTimeGetCurrent()
+                guard let result = render(), result.width == Int(small.width) else { throw failure("Small crop failed") }
+                times.append((CFAbsoluteTimeGetCurrent() - start) * 1000)
+            }
+            return times.sorted()[2]
+        }
+        let oldExport = try medianRenderMilliseconds { view.document.flattened()?.cropping(to: small) }
+        let newExport = try medianRenderMilliseconds { view.document.flattened(in: small) }
+
         // In-progress marks: every tool family, including marks at the
         // selection edge and an image-edge brush.
         var inProgress: [(String, ImageMark)] = [
@@ -106,6 +130,8 @@ import AppKit
         try require(!view.nudgeSelection(by: CGPoint(x: 1, y: 0)), "Arrow nudge consumed keys without a selection")
 
         return [
+            "cropFirstParity": slices.count,
+            "smallCropReferenceMs": oldExport, "smallCropSliceMs": newExport,
             "inProgressPreviewMatchesCommittedRender": parity,
             "fixturePixels": "\(Int(pixelSize.width)) × \(Int(pixelSize.height))",
             "dragRenderFullDisplayMs": (fullMs * 10).rounded() / 10,

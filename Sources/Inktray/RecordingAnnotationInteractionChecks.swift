@@ -27,7 +27,8 @@ import AppKit
         }
         var snapshot: RecordingAnnotationSnapshot?
         canvas.onAnnotations = { snapshot = $0 }
-        canvas.configure(outputSize: document.size)
+        snapshot = try canvas.configure(outputSize: document.size)
+        guard snapshot?.layers.count == 2 else { throw failure("Recording did not prepare inherited layers before activation") }
         canvas.updateInteraction(isRecording: true)
 
         func event(_ type: NSEvent.EventType, _ point: CGPoint, shift: Bool = false) throws -> NSEvent {
@@ -72,7 +73,23 @@ import AppKit
             throw failure("Recording pen did not switch between horizontal, freehand and vertical segments")
         }
 
-        return ["resizeReplacesNewestEncodedLayerWithoutGuides": "passed",
+        document.tool = .mosaic
+        document.obscureShape = .rectangle
+        let beforeEmptyMask = document.revision
+        canvas.mouseDown(with: try event(.leftMouseDown, start))
+        canvas.mouseUp(with: try event(.leftMouseUp, CGPoint(x: 90, y: start.y)))
+        guard document.revision == beforeEmptyMask else { throw failure("An empty mask gesture interrupted recording") }
+
+        let invalid = ImageDocument(image: image)
+        invalid.append(ImageMark(tool: .mosaic, points: [], color: .black, width: 20, obscureShape: .brush))
+        let invalidCanvas = RecordingAnnotationCanvas(document: invalid)
+        do {
+            _ = try invalidCanvas.configure(outputSize: invalid.size)
+            throw failure("An invalid inherited mask was silently omitted at startup")
+        } catch is RecordingFailure {}
+
+        return ["initialLayerPreparationAndInvalidMaskRejection": "passed",
+                "resizeReplacesNewestEncodedLayerWithoutGuides": "passed",
                 "resizeCommitsOneUndoStep": "passed", "shiftPenSwitchesWhileDrawing": "passed"]
     }
 

@@ -148,9 +148,11 @@ import UniformTypeIdentifiers
                 setCountdown(nil)
                 guard region.geometryIsCurrent else { throw RecordingFailure("显示器或缩放已变化，请重新选择录制范围。") }
                 let outputSize = try settings.contentPixelSize(for: region.pixelSize)
+                guard let annotationCanvas else { throw RecordingFailure("录制标注画布尚未就绪，请重新框选。") }
+                let initialAnnotations = try annotationCanvas.configure(outputSize: outputSize)
                 try await session.start(region: region, options: settings,
+                                        initialAnnotations: initialAnnotations,
                                         excludingWindowIDs: ScreenCaptureService.mediaExcludedWindowIDs())
-                annotationCanvas?.configure(outputSize: outputSize)
             } catch is CancellationError {
                 setCountdown(nil)
             } catch {
@@ -526,10 +528,18 @@ import UniformTypeIdentifiers
         canvas.onAnnotations = { [weak self] snapshot in self?.session.setAnnotations(snapshot) }
         canvas.onRenderFailure = { [weak self] error in
             self?.notice = error.localizedDescription
-            self?.requestStop()
+            self?.session.stopForAnnotationFailure(error.localizedDescription)
         }
         panel.contentView = canvas
         annotationPanel = panel; annotationCanvas = canvas
+        if !annotationDocument.marks.isEmpty {
+            // Show the inherited marks over the live desktop even before
+            // countdown. Start rechecks them at the selected output size.
+            do {
+                let size = try effectiveOptions.contentPixelSize(for: region.pixelSize)
+                _ = try canvas.configure(outputSize: size)
+            } catch { notice = error.localizedDescription }
+        }
         let options = makeControlPanel(title: "录制标注选项")
         options.contentView = toolbarHost(CaptureAnnotationOptionsView(document: annotationDocument, skinOverride: toolbarSkin,
             floatingPanel: true, mainToolbarFrame: { [weak self] in self?.panel?.frame }))
@@ -538,8 +548,10 @@ import UniformTypeIdentifiers
 
     private func updateAnnotationPanels() {
         guard let annotationPanel else { return }
-        let visible = canAnnotate && region.geometryIsCurrent
-        annotationCanvas?.updateInteraction(isRecording: visible)
+        let showInherited = annotationDocument?.marks.isEmpty == false &&
+            [.ready, .failed, .starting].contains(session.state)
+        let visible = (canAnnotate || showInherited) && region.geometryIsCurrent
+        annotationCanvas?.updateInteraction(isRecording: visible && canAnnotate)
         if visible {
             if !annotationPanel.isVisible { annotationPanel.orderFrontRegardless() }
         } else {

@@ -104,6 +104,7 @@ struct RecordingFailure: LocalizedError {
     private var captureObservers: [NSObjectProtocol] = []
 
     func start(region: CaptureMediaRegion, options: RecordingOptions,
+               initialAnnotations: RecordingAnnotationSnapshot? = nil,
                excludingWindowIDs: Set<CGWindowID> = []) async throws {
         guard state == .ready || state == .failed && artifact == nil else { throw RecordingFailure("请先结束当前录制。") }
         let token = UUID(); generation = token; state = .starting; error = nil; elapsed = 0
@@ -143,7 +144,8 @@ struct RecordingFailure: LocalizedError {
             configuration.sampleRate = 48_000; configuration.channelCount = 2
             configuration.captureMicrophone = options.microphone
             if options.microphone { configuration.microphoneCaptureDeviceID = AVCaptureDevice.default(for: .audio)?.uniqueID }
-            let encoder = try RecordingEncoder(options: options, pixelSize: dimensions)
+            // Stream callbacks may arrive before startCapture() returns.
+            let encoder = try RecordingEncoder(options: options, pixelSize: dimensions, initialAnnotations: initialAnnotations)
             preparedEncoder = encoder
             encoder.onAnnotationPreview = { [weak self] preview in
                 Task { @MainActor in
@@ -198,6 +200,7 @@ struct RecordingFailure: LocalizedError {
     }
 
     func setAnnotations(_ snapshot: RecordingAnnotationSnapshot) { encoder?.setAnnotations(snapshot) }
+    func stopForAnnotationFailure(_ message: String) { encoder?.stopForAnnotationFailure(message) }
 
     func pause() async {
         guard state == .recording, let encoder else { return }

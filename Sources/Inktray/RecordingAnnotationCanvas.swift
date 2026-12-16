@@ -43,11 +43,17 @@ import AppKit
     required init?(coder: NSCoder) { nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func configure(outputSize: CGSize) {
-        self.outputSize = outputSize
-        documentRevision = -1
+    /// Prepare both the click-through overlay and the encoder's first frame.
+    /// Throw synchronously so capture never starts with a missing layer.
+    func configure(outputSize: CGSize) throws -> RecordingAnnotationSnapshot {
+        guard outputSize.width.isFinite, outputSize.height.isFinite,
+              outputSize.width > 0, outputSize.height > 0 else { throw RecordingFailure("录制标注尺寸无效。") }
+        if self.outputSize != outputSize {
+            self.outputSize = outputSize
+            documentRevision = -1
+        }
         preview = nil
-        publishMarks()
+        return try makeSnapshot()
     }
 
     func updateInteraction(isRecording: Bool) {
@@ -261,7 +267,8 @@ import AppKit
         updateStroke(with: event)
         let mark = current
         current = nil
-        if let mark, mark.tool == .number || mark.isBrush || mark.rect.width > 1 || mark.rect.height > 1 {
+        if let mark, mark.tool == .number || mark.isBrush || mark.rect.width > 1 || mark.rect.height > 1,
+           mark.isBrush || (mark.tool != .mosaic && mark.tool != .redact) || !mark.rect.isEmpty {
             let location = convert(event.locationInWindow, from: nil)
             toolCursor.didPlace(mark, at: location)
             document.append(mark)
@@ -324,35 +331,44 @@ import AppKit
     private func publishMarks() {
         guard outputSize.width > 0, outputSize.height > 0 else { return }
         do {
-            if documentRevision != document.revision || editingID != textEditor.editingMarkID {
-                editingID = textEditor.editingMarkID
-                let marks = document.marks.filter { $0.id != editingID }
-                var layers = try marks.dropLast().compactMap(rasterize)
-                if let last = marks.last, let layer = try rasterize(last) {
-                    layers.append(layer)
-                    lastCommittedLayerID = last.id
-                } else {
-                    lastCommittedLayerID = nil
-                }
-                committed = layers
-                documentRevision = document.revision
-            }
-            displayed = committed
-            if let draft = shapeResize.draft(in: document) {
-                if lastCommittedLayerID == draft.id { displayed.removeLast() }
-                if let layer = try rasterize(draft) { displayed.append(layer) }
-            }
-            if let current, let drawing = try rasterize(current) { displayed.append(drawing) }
-            var encoded = displayed
-            if let draft = textEditor.editingMark, !draft.text.isEmpty, let drawing = try rasterize(draft) {
-                encoded.append(drawing)
-            }
-            revision += 1
-            onAnnotations?(RecordingAnnotationSnapshot(revision: revision, layers: encoded))
-            needsDisplay = true
+            let snapshot = try makeSnapshot()
+            onAnnotations?(snapshot)
         } catch {
             onRenderFailure?(error)
         }
+    }
+
+    private func makeSnapshot() throws -> RecordingAnnotationSnapshot {
+        if documentRevision != document.revision || editingID != textEditor.editingMarkID {
+            let marks = document.marks.filter { $0.id != textEditor.editingMarkID }
+            var layers: [RecordingAnnotationLayer] = []
+            var lastID: UUID?
+            for mark in marks {
+                if let layer = try rasterize(mark) {
+                    layers.append(layer)
+                    lastID = mark.id
+                } else if mark.tool == .mosaic || mark.tool == .redact {
+                    throw RecordingFailure("无法生成录制遮挡，请重新框选并检查遮挡区域。")
+                }
+            }
+            editingID = textEditor.editingMarkID
+            lastCommittedLayerID = lastID
+            committed = layers
+            documentRevision = document.revision
+        }
+        var layers = committed
+        if let draft = shapeResize.draft(in: document) {
+            if lastCommittedLayerID == draft.id { layers.removeLast() }
+            if let layer = try rasterize(draft) { layers.append(layer) }
+        }
+        if let current, let drawing = try rasterize(current) { layers.append(drawing) }
+        displayed = layers
+        if let draft = textEditor.editingMark, !draft.text.isEmpty, let drawing = try rasterize(draft) {
+            layers.append(drawing)
+        }
+        revision += 1
+        needsDisplay = true
+        return RecordingAnnotationSnapshot(revision: revision, layers: layers)
     }
 
     private func rasterize(_ mark: ImageMark) throws -> RecordingAnnotationLayer? {
@@ -367,6 +383,8 @@ import AppKit
         dirtyRect.fill(using: .copy)
         let scale = CGAffineTransform(scaleX: bounds.width / outputSize.width, y: bounds.height / outputSize.height)
         for (index, layer) in displayed.enumerated() {
+            // Before the first live frame, use the opaque mask itself for
+            // blur/mosaic. Never show stale frozen pixels as a live preview.
             let effect = preview?.revision == revision ? preview?.effects[index] : nil
             let image = NSImage(cgImage: effect ?? layer.image, size: layer.rect.size)
             image.draw(in: layer.rect.applying(scale), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)

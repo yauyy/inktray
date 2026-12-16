@@ -59,6 +59,11 @@ import Vision
         let region = try CaptureMediaRegion(globalFrame: rect)
         let background = try await pixels(in: rect, screen: screen, windows: [fixture])
         let document = ImageDocument(image: background)
+        let checkMask = name == "glass-center"
+        if checkMask {
+            document.append(ImageMark(tool: .mosaic, points: [CGPoint(x: 18, y: 16), CGPoint(x: 74, y: 40)],
+                                      color: .black, width: 10, obscureStyle: .solid))
+        }
         var settings = RecordingOptions()
         settings.showsCursor = false
         settings.fps = .fps24
@@ -144,6 +149,14 @@ import Vision
             results.append(row)
         }
         try await documentStage("prepare")
+        if checkMask {
+            guard let overlay = window("录制标注画布"), overlay.ignoresMouseEvents else {
+                throw failure("准备录制时未显示可穿透的遮挡。")
+            }
+            let ready = try await pixels(in: rect, screen: screen, windows: [fixture, overlay])
+            try verifyBlackMask(ready)
+            try save(ready, to: directory.appendingPathComponent(name + "-ready-mask.png"))
+        }
         guard let primary = window("InkTray 录制") else { throw failure("录制准备栏未出现。") }
         try await press("开始录制", in: primary)
         try await wait("开始录制", controller) { controller.session.state == .recording && !controller.isWorking }
@@ -205,15 +218,30 @@ import Vision
         try await wait("点击播放", controller) { controller.isPreviewPlaying }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: artifact.url))
         generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
         let first = try await generator.image(at: .zero).image
         guard first.width == Int(region.pixelSize.width + 1) / 2 * 2,
               first.height == Int(region.pixelSize.height + 1) / 2 * 2 else { throw failure("视频解码尺寸与选区不一致。") }
+        if checkMask { try verifyBlackMask(first) }
         let error = try colorDifference(background, first)
         guard error < 0.06 else { throw failure("回读视频与自有底图不符，颜色均差 \(error)。") }
         try save(first, to: directory.appendingPathComponent(name + "-decoded-frame.png"))
         return ["name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
                 "toolbarSkin": skin.rawValue, "appearance": NSApp.effectiveAppearance.name.rawValue, "positionsBeforePause": beforePause, "positionsAfterPause": afterPause,
+                "inheritedMaskVerifiedBeforeStartAndAtFrameZero": checkMask,
                 "decodedFixtureRGBError": error, "previewBounds": NSStringFromRect(preview.frame)]
+    }
+
+    private static func verifyBlackMask(_ image: CGImage) throws {
+        guard let patch = image.cropping(to: CGRect(x: 34, y: 22, width: 24, height: 12)),
+              let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { throw failure("无法读取录制遮挡。") }
+        context.draw(patch, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard pixels[3] >= 245, max(pixels[0], pixels[1], pixels[2]) < 24 else {
+            throw failure("录制准备画面或首帧未保留截图中的实色遮挡。")
+        }
     }
 
     private static func controlPositions(paused: Bool, in window: NSWindow, screenshot: CGImage,

@@ -148,9 +148,8 @@ struct SettingsDisclosure<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expanded.toggle() } label: {
-                HStack(spacing: 8) {
-                    InterfaceIcon(symbol: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
+                HStack(spacing: 6) {
+                    InterfaceIcon(symbol: "chevron.down", size: 14)
                         .rotationEffect(.degrees(expanded ? 0 : -90))
                         .foregroundStyle(.secondary)
                     Text(title).font(AppStyle.Fonts.body)

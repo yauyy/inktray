@@ -39,7 +39,7 @@ enum ShapeResizeGeometry {
         }
     }
 
-    static func handle(at point: CGPoint, in rect: CGRect) -> Handle? {
+    static func grip(at point: CGPoint, in rect: CGRect) -> Handle? {
         guard !rect.isEmpty else { return nil }
         let closestGrip = Handle.allCases
             .filter { gripHitRect(for: $0, in: rect).contains(point) }
@@ -47,7 +47,12 @@ enum ShapeResizeGeometry {
                 let a = first.center(in: rect), b = second.center(in: rect)
                 return hypot(a.x - point.x, a.y - point.y) < hypot(b.x - point.x, b.y - point.y)
             }
-        if let closestGrip { return closestGrip }
+        return closestGrip
+    }
+
+    static func handle(at point: CGPoint, in rect: CGRect) -> Handle? {
+        guard !rect.isEmpty else { return nil }
+        if let closestGrip = grip(at: point, in: rect) { return closestGrip }
 
         // The straight parts of the outline can also be dragged.
         return edgeRegions(in: rect)

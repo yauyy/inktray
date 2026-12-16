@@ -5,7 +5,7 @@ struct CaptureTranslatedBlock: Equatable, Sendable {
     let normalizedRect: CGRect
     var lineRects: [CGRect] = []
     let sourceText: String
-    let translatedText: String
+    var translatedText: String
     let backgroundRed: CGFloat
     let backgroundGreen: CGFloat
     let backgroundBlue: CGFloat
@@ -26,11 +26,25 @@ struct CaptureTranslatedBlock: Equatable, Sendable {
 }
 
 struct CaptureTranslationOverlay: Equatable, Sendable {
-    let blocks: [CaptureTranslatedBlock]
+    private(set) var blocks: [CaptureTranslatedBlock]
     let sourceText: String
-    let translatedText: String
+    private(set) var translatedText: String
     var sourceLanguage = "auto"
     var targetLanguage = "auto"
+    var domain = "通用领域"
+
+    var pendingIndices: [Int] { blocks.indices.filter { blocks[$0].translatedText.isEmpty } }
+
+    /// A partial result retains all OCR geometry. Never publish an incomplete
+    /// paragraph list as a usable whole-document translation.
+    func updating(_ indices: [Int], translations: [String]) -> Self {
+        var next = self
+        for (index, text) in zip(indices, translations) {
+            next.blocks[index].translatedText = text
+        }
+        next.translatedText = next.pendingIndices.isEmpty ? next.blocks.map(\.translatedText).joined(separator: "\n") : ""
+        return next
+    }
 
     var isEmpty: Bool {
         blocks.isEmpty && translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -53,7 +67,7 @@ struct CaptureTranslationOverlay: Equatable, Sendable {
         return CaptureTranslationOverlay(
             blocks: items,
             sourceText: sourceText ?? blocks.map(\.text).joined(separator: "\n"),
-            translatedText: translatedBlocks.joined(separator: "\n")
+            translatedText: translatedBlocks.contains("") ? "" : translatedBlocks.joined(separator: "\n")
         )
     }
 

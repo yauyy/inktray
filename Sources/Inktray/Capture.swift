@@ -30,6 +30,9 @@ enum CaptureAction { case edit, copy, ocr, translate, save, pin, scrollCapture, 
     }
     static func capture(_ screen: NSScreen, showsCursor: Bool = false) async throws -> CGImage {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return try await capture(screen, showsCursor: showsCursor, content: content)
+    }
+    static func capture(_ screen: NSScreen, showsCursor: Bool, content: SCShareableContent) async throws -> CGImage {
         guard let display = content.displays.first(where: { $0.displayID == screenID(screen) }) else { throw CoreError.message("显示器已断开，请重新选择。") }
         let windows = NSApp.windows
         let excludedIDs = excludedCaptureWindowIDs(in: windows)
@@ -107,18 +110,21 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
 @MainActor final class CaptureCoordinator {
     var onFinish: ((ImageDocument, CaptureAction, CGRect) -> Void)?
     var onCancel: (() -> Void)?
+    var onCopiedImage: ((CGImage) -> Void)?
     /// Reports the annotation stroke and brush widths whenever the user changes them.
     var onAnnotationDefaultsChange: ((AnnotationDefaults) -> Void)?
     var onCopySampledColor: ((String) -> Bool)?
     /// Translates the cropped selection in place without closing capture or opening the translation window.
     var onTranslateInPlace: ((CGImage) async throws -> CaptureTranslationOverlay)?
+    var onRetranslate: ((CaptureTranslationOverlay, [Int]) async throws -> CaptureTranslationOverlay)?
+    var onCopyTranslation: ((String) -> Bool)?
     var onTranslationDisplayed: ((CaptureTranslationOverlay) -> Void)?
     /// Optional handoff when the user explicitly chooses "Open in Translation Window" from the More menu.
     var onOpenTranslationInWindow: ((ImageDocument, String, String) -> Void)?
     private var settings: UserSettings
     private let primaryAction: CaptureAction
     private let initialDisplayID: CGDirectDisplayID?
-    private let capturer: @MainActor (NSScreen, Bool) async throws -> CGImage
+    private let capturer: (@MainActor (NSScreen, Bool) async throws -> CGImage)?
     private let windowSource: @MainActor () async -> [CaptureWindowInfo]
     private var windowTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
@@ -141,7 +147,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private var active = true
     private var pendingMediaCompletion = false
     init(settings: UserSettings = UserSettings(), primaryAction: CaptureAction = .edit, initialDisplayID: CGDirectDisplayID? = nil,
-         capturer: @escaping @MainActor (NSScreen, Bool) async throws -> CGImage = { screen, cursor in try await ScreenCaptureService.capture(screen, showsCursor: cursor) },
+         capturer: (@MainActor (NSScreen, Bool) async throws -> CGImage)? = nil,
          windowSource: @escaping @MainActor () async -> [CaptureWindowInfo] = { await CaptureWindowList.current() }) {
         self.settings = settings; self.primaryAction = primaryAction; self.initialDisplayID = initialDisplayID; self.capturer = capturer
         self.windowSource = windowSource
@@ -196,9 +202,18 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         let pending = views.filter { !$0.isImageReady }
             .map { view in (view, view === selected ? 0 : view.screen.frame.contains(mouse) ? 1 : 2) }
             .sorted { $0.1 < $1.1 }.map(\.0)
+        guard !pending.isEmpty else { return }
+        // A frozen capture shares the WindowServer inventory, but a refresh
+        // must fetch a new one. Custom capture sources never touch the desktop.
+        let captureDisplay: @MainActor (NSScreen, Bool) async throws -> CGImage
+        if let capturer { captureDisplay = capturer }
+        else {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            captureDisplay = { try await ScreenCaptureService.capture($0, showsCursor: $1, content: content) }
+        }
         for view in pending where !view.isImageReady {
             guard active, !Task.isCancelled else { return }
-            let image = try await capturer(view.screen,settings.captureCursor)
+            let image = try await captureDisplay(view.screen, settings.captureCursor)
             guard active, !Task.isCancelled else { return }
             guard view.replaceInitialBackground(image) else { throw CoreError.message("显示器尺寸已变化，请重新截图。") }
         }
@@ -217,7 +232,19 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             let view = SelectionView(image:image,screen:screen,settings:settings,isImageReady:imageReady)
             view.onChange = { [weak self,weak view] in if let view { self?.selectionChanged(view) } }
             view.onEscape = { [weak self, weak window] in self?.handleEscape(in: window) ?? false }
-            view.onSelectionInvalidated = { [weak self] in self?.translateTask?.cancel(); self?.translateTask = nil }
+            view.onSelectionInvalidated = { [weak self, weak view] in
+                guard let self, self.selectedView === view else { return }
+                self.cancelTranslation()
+            }
+            view.onRetranslateParagraph = { [weak self, weak view] index in
+                guard let self, let view, let overlay = view.translationOverlay else { return }
+                self.retranslate(in: view, overlay: overlay, indices: [index])
+            }
+            view.onCopyParagraph = { [weak self] in self?.onCopyTranslation?($0) ?? false }
+            view.privacyReview.onResolved = { [weak self, weak view] in
+                guard let self, let view, self.selectedView === view, self.pendingMediaCompletion else { return }
+                self.complete(self.primaryAction)
+            }
             view.onComplete = { [weak self] in self?.complete(self?.primaryAction == .edit ? .copy : self?.primaryAction ?? .copy) }
             view.onCopySampledColor = { [weak self] in self?.onCopySampledColor?($0) ?? false }
             if primaryAction == .scrollCapture || primaryAction == .recording {
@@ -278,6 +305,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             return event
         }
         if event.keyCode == 36 {
+            if event.modifierFlags.contains(.command), let review = selectedView?.privacyReview, review.isPending {
+                review.confirm()
+                return nil
+            }
             if settings.captureToolbarSkin == .glass, let focus = source?.firstResponder as? NSView {
                 let controls: [NSView?] = [toolbar, optionsBar, sideToolbar, radiusPanel]
                 if controls.compactMap({ $0 }).contains(where: { focus === $0 || focus.isDescendant(of: $0) }) {
@@ -287,6 +318,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             complete(primaryAction == .edit ? .copy : primaryAction)
             return nil
         }
+        if let view = selectedView, source?.firstResponder === view, !view.presentation.isRadiusPopoverPresented,
+           view.editingSelection.handle(event, transform: view.assetToView, bounds: view.selection) { return nil }
         if let offset = Self.nudgeOffset(keyCode: event.keyCode, modifiers: event.modifierFlags),
            let view = selectedView, source?.firstResponder === view,
            view.presentation.isRadiusPopoverPresented == false, view.nudgeSelection(by: offset) { return nil }
@@ -344,7 +377,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private func close() {
         active = false
         refreshTask?.cancel(); refreshTask = nil
-        translateTask?.cancel(); translateTask = nil
+        cancelTranslation()
         windowTask?.cancel(); windowTask = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
         if let globalKeyMonitor { NSEvent.removeMonitor(globalKeyMonitor) }; globalKeyMonitor = nil
@@ -353,11 +386,28 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         sideToolbar?.removeFromSuperview(); sideToolbar = nil
         radiusPanel?.removeFromSuperview(); radiusPanel = nil; radiusPanelObservation = nil
         chromeOwner = nil
+        views.forEach { $0.privacyReview.reset() }
         windows.forEach { $0.orderOut(nil); $0.contentView = nil }; windows.removeAll(); views.removeAll(); selectedView = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }; screenObserver = nil
     }
     private func complete(_ action: CaptureAction) {
-        guard active else { return }
+        guard active, selectedView?.hasUncommittedGesture != true else { return }
+        if let view = selectedView, view.settings.smartPrivacyEnabled {
+            view.commitTextEditing()
+            view.privacyReview.prepare(in: view)
+            if !view.privacyReview.approved(in: view) {
+                if view.privacyReview.scanning && !pendingMediaCompletion {
+                    view.privacyReview.afterCleanScan = { [weak self, weak view] in
+                        guard let self, let view, self.selectedView === view,
+                              !view.hasFocusedAnnotationEditor else { return }
+                        self.complete(action)
+                    }
+                }
+                view.feedback = "请先确认遮挡或跳过，再继续操作"
+                view.needsDisplay = true
+                return
+            }
+        }
         if action == .translate {
             translateInPlace()
             return
@@ -368,21 +418,27 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         selectedView?.commitTextEditing()
         guard active, let view = selectedView, view.isImageReady, let rect = CaptureGeometry.pixelRect(view.selection,viewSize:view.bounds.size,imageSize:view.document.size), rect.width >= 2,rect.height >= 2 else { return }
         let result: ImageDocument
-        if action == .scrollCapture {
+        if action == .scrollCapture || action == .recording {
             // Live capture replaces the initial pixels. Preserve annotations as
             // editable layers in region coordinates, including existing masks.
             guard let base = view.image.cropping(to: rect) else { return }
             result = ImageDocument(image: base)
             let offset = CGPoint(x: -rect.minX, y: -rect.minY)
-            for mark in view.document.marks where ImageRenderer.paintedBounds(mark).intersects(rect) {
-                result.append(mark.translated(by: offset))
-            }
+            let marks = view.document.marks.filter { ImageRenderer.paintedBounds($0).intersects(rect) }
+            result.append(contentsOf: marks.map { $0.translated(by: offset) })
         } else {
             guard let flattened = view.croppedImage() else { return }
             result = ImageDocument(image: flattened)
         }
         if action == .copy && !settings.copyClosesCapture {
-            if let image = result.flattened() { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([NSImage(cgImage:image,size:result.size)]); view.feedback = "已复制，可继续标注"; view.needsDisplay = true }; return
+            guard let image = result.flattened() else { return }
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: result.size)]) {
+                onCopiedImage?(image)
+                view.feedback = "已复制，可继续标注"
+            } else { view.feedback = "写入剪贴板失败" }
+            view.needsDisplay = true
+            return
         }
         // Convert the final pixel crop back to global screen points before disposing the overlay.
         let sx = view.screen.frame.width / view.document.size.width
@@ -394,7 +450,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     }
 
     func translateInPlace() {
-        guard active, let view = selectedView, view.isImageReady,
+        guard active, let view = selectedView, view.isImageReady, view.privacyReview.approved(in: view),
               view.selection.width >= 2, view.selection.height >= 2 else { return }
         guard !view.presentation.isRefreshing else {
             view.feedback = "正在刷新截图，请稍候"; view.needsDisplay = true; return
@@ -402,6 +458,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         guard translateTask == nil else { return }
         view.presentation.isRadiusPopoverPresented = false
         if let overlay = view.translationOverlay {
+            let pending = overlay.pendingIndices
+            if !pending.isEmpty { retranslate(in: view, overlay: overlay, indices: pending); return }
             guard !overlay.blocks.isEmpty else { openTranslationInWindow(); return }
             let visible = view.toggleTranslationOverlayVisibility()
             view.feedback = visible ? "已显示译文 · 再次点击翻译可切换原文" : "已显示原文 · 再次点击翻译可查看译文"
@@ -413,34 +471,70 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         view.commitTextEditing()
         guard let cropped = view.croppedImage(includeTranslationOverlay: false) else { return }
+        runTranslation(in: view, feedback: "正在识别并翻译…") { try await translator(cropped) }
+    }
+
+    private func cancelTranslation() {
+        translateTask?.cancel()
+        translateTask = nil
+        selectedView?.presentation.isTranslating = false
+    }
+
+    private func retranslate(in view: SelectionView, overlay: CaptureTranslationOverlay, indices: [Int]) {
+        guard active, selectedView === view, translateTask == nil, !view.presentation.isRefreshing,
+              let onRetranslate, indices.allSatisfy(overlay.blocks.indices.contains) else { return }
+        runTranslation(in: view, feedback: indices.count == 1 ? "正在重新翻译此段…" : "继续翻译剩余 \(indices.count) 段…") {
+            try await onRetranslate(overlay, indices)
+        }
+    }
+
+    func showTranslationProgress(_ overlay: CaptureTranslationOverlay) {
+        guard active, !Task.isCancelled, let view = selectedView, view.presentation.isTranslating else { return }
+        view.applyTranslationOverlay(overlay)
+        let count = overlay.blocks.count
+        view.feedback = "正在翻译 · \(count - overlay.pendingIndices.count)/\(count) 段"
+    }
+
+    private func runTranslation(in view: SelectionView, feedback: String,
+                                work: @escaping @MainActor () async throws -> CaptureTranslationOverlay) {
         let capturedSelection = view.selection
         let capturedRevision = view.document.revision
         view.presentation.isTranslating = true
-        view.feedback = "正在识别并翻译…"
+        view.feedback = feedback
         view.needsDisplay = true
         translateTask = Task { @MainActor [weak self, weak view] in
-            guard let self, let view else { return }
-            defer { view.presentation.isTranslating = false; self.translateTask = nil }
+            guard let self, let view, !Task.isCancelled else { return }
+            // A cancelled job must never release a newer job's busy state.
+            defer { if !Task.isCancelled { view.presentation.isTranslating = false; self.translateTask = nil } }
             do {
-                let overlay = try await translator(cropped)
+                let overlay = try await work()
                 guard !Task.isCancelled, self.active, self.selectedView === view,
                       view.selection == capturedSelection, view.document.revision == capturedRevision else { return }
                 if overlay.isEmpty {
                     view.feedback = "选区内没有检测到文字"
                 } else {
                     view.applyTranslationOverlay(overlay)
-                    view.feedback = overlay.blocks.isEmpty
-                        ? "未能定位原文字行 · 再次点击翻译可在窗口查看译文"
-                        : "已原位翻译 · 再次点击翻译可切换原文"
-                    self.onTranslationDisplayed?(overlay)
+                    if view.presentation.hasPendingTranslation {
+                        view.feedback = "此段已更新 · 点翻译可继续其余 \(overlay.pendingIndices.count) 段"
+                    } else {
+                        if overlay.blocks.isEmpty {
+                            view.feedback = "未能定位原文字行 · 再次点击翻译可在窗口查看译文"
+                        } else if view.document.tool != .select {
+                            view.feedback = "已原位翻译 · 切到选择工具可操作单段译文"
+                        } else {
+                            view.feedback = "悬停看原文 · 单击复制 · 右键重译 · 再点翻译切换原文"
+                        }
+                        self.onTranslationDisplayed?(overlay)
+                    }
                 }
                 view.needsDisplay = true
             } catch is CancellationError {
-                guard self.active, self.selectedView === view else { return }
+                guard !Task.isCancelled, self.active, self.selectedView === view else { return }
                 view.feedback = ""; view.needsDisplay = true
             } catch {
                 guard !Task.isCancelled, self.active, self.selectedView === view else { return }
-                view.feedback = "翻译失败：\(error.localizedDescription)"
+                let retry = view.presentation.hasPendingTranslation ? "点翻译继续剩余 \(view.translationOverlay?.pendingIndices.count ?? 0) 段 · " : ""
+                view.feedback = "\(retry)翻译失败：\(error.localizedDescription)"
                 view.needsDisplay = true
             }
         }
@@ -458,6 +552,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
 
     private func openTranslationInWindow() {
         guard active, let view = selectedView, let overlay = view.translationOverlay,
+              !view.presentation.hasPendingTranslation,
               let cropped = view.croppedImage(includeTranslationOverlay: false) else { return }
         let doc = ImageDocument(image: cropped)
         let source = overlay.sourceText, translated = overlay.translatedText
@@ -467,9 +562,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private func selectionChanged(_ view: SelectionView) {
         guard active, views.contains(where: { $0 === view }) else { return }
         let changedScreen = selectedView !== view
-        if changedScreen { selectedView?.commitTextEditing() }
+        if changedScreen { selectedView?.privacyReview.reset(); selectedView?.commitTextEditing(); selectedView?.clearTranslationOverlay() }
         selectedView = view
         views.filter { $0 !== view }.forEach { $0.setColorPicking(false); $0.selection = .zero; $0.needsDisplay = true }
+        view.privacyReview.prepare(in: view)
         if pendingMediaCompletion, view.isImageReady, !view.isDraggingSelection {
             complete(primaryAction); return
         }
@@ -491,6 +587,13 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                     onDrag: { [weak self] delta, beginning in self?.dragToolbar(delta, beginning: beginning) },
                     onResetPosition: { [weak self] in self?.manualToolbarOrigin = nil; self?.layoutChrome() },
                     onRefresh: { [weak self] in self?.refreshSelection() },
+                    onPrivacyCheck: settings.smartPrivacyEnabled ? { [weak self, weak view] in
+                        guard let view else { return }
+                        self?.cancelTranslation()
+                        view.clearTranslationOverlay()
+                        view.commitTextEditing()
+                        view.privacyReview.prepare(in: view, force: true)
+                    } : nil,
                     onRadiusPreset: { [weak view] in view?.presentation.cornerRadius = $0 },
                     onCopyTranslation: { [weak self] in self?.copyTranslationText() },
                     onOpenTranslationWindow: { [weak self] in self?.openTranslationInWindow() },
@@ -566,6 +669,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         if view.isDraggingSelection { ToolbarHoverTarget.clear(in: view) }
         radiusPanel?.isHidden = !view.presentation.isRadiusPopoverPresented
         radiusPanel?.frame = frames.radius
+        view.privacyReview.layout()
         view.window?.invalidateCursorRects(for: view)
     }
     func updateToolbarSkin(_ skin: CaptureSkin) {
@@ -583,7 +687,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     var currentSelectionView: SelectionView? { selectedView }
     func refreshSelection() {
         guard active, refreshTask == nil, let view = selectedView, !view.selection.isEmpty else { return }
-        translateTask?.cancel(); translateTask = nil
+        cancelTranslation()
         view.clearTranslationOverlay()
         view.commitTextEditing()
         view.updateColorPreview(at: nil)
@@ -595,7 +699,9 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             do {
                 // ScreenCaptureService excludes the capture overlay and its controls,
                 // while keeping every independently pinned image in the composition.
-                let latest = try await self.capturer(view.screen, self.settings.captureCursor)
+                let latest: CGImage
+                if let capturer = self.capturer { latest = try await capturer(view.screen, self.settings.captureCursor) }
+                else { latest = try await ScreenCaptureService.capture(view.screen, showsCursor: self.settings.captureCursor) }
                 guard !Task.isCancelled, self.active, self.selectedView === view else { return }
                 guard view.replaceBackground(latest) else {
                     view.feedback = "显示器尺寸已变化，请重新截图"; view.needsDisplay = true; return
@@ -628,6 +734,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     let presentation = CapturePresentation()
     private(set) var translationOverlay: CaptureTranslationOverlay?
     private var cachedTranslationLayout: CaptureTranslationLayout?
+    var translationHint: CaptureTranslationHint?
+    var onRetranslateParagraph: ((Int) -> Void)?
+    var onCopyParagraph: ((String) -> Bool)?
+    private var pendingParagraphClick: Int?
     var selection = CGRect.zero
     var feedback = ""
     var onChange: (() -> Void)?
@@ -640,6 +750,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private var original = CGRect.zero
     private var resizeAnchor = CGPoint.zero
     private var dragging = -1
+    let editingSelection = AnnotationSelection()
+    let privacyReview = PrivacyReview()
     private var current: ImageMark?
     private var shapeResize = ShapeAnnotationResize()
     private var penStroke = PenStrokeConstraint()
@@ -673,6 +785,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     override func cancelOperation(_ sender: Any?) {
         if onEscape?() != true { super.cancelOperation(sender) }
     }
+    var hasUncommittedGesture: Bool {
+        isDraggingSelection || current != nil || shapeResize.isResizing || editingSelection.isDragging
+    }
+
     var hasFocusedAnnotationEditor: Bool { textEditor.isEditing && window?.firstResponder is NSTextView }
     func focusForKeyboard() {
         window?.makeKeyAndOrderFront(nil)
@@ -699,7 +815,9 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.updatePending = false
+                self.editingSelection.validate()
                 if self.document.tool != .text { self.commitTextEditing() }
+                if self.document.tool != .select { self.hideTranslationHint() }
                 self.window?.invalidateCursorRects(for: self); self.needsDisplay = true
                 if !self.selection.isEmpty { self.onChange?() }
             }
@@ -710,27 +828,33 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     func commitTextEditing() { textEditor.commit() }
     func cancelTextEditing() { textEditor.cancel() }
     func applyTranslationOverlay(_ overlay: CaptureTranslationOverlay) {
+        hideTranslationHint()
         translationOverlay = overlay
         cachedTranslationLayout = nil
-        presentation.hasTranslationOverlay = !overlay.isEmpty
+        presentation.hasPendingTranslation = !overlay.pendingIndices.isEmpty
+        presentation.hasTranslationOverlay = !overlay.isEmpty && !presentation.hasPendingTranslation
         presentation.canShowTranslationInPlace = !overlay.blocks.isEmpty
         presentation.isTranslationOverlayVisible = presentation.canShowTranslationInPlace
         needsDisplay = true
     }
     @discardableResult func toggleTranslationOverlayVisibility() -> Bool {
         guard presentation.canShowTranslationInPlace else { return false }
+        hideTranslationHint()
         presentation.isTranslationOverlayVisible.toggle()
         needsDisplay = true
         return presentation.isTranslationOverlayVisible
     }
     func clearTranslationOverlay() {
-        let hadOverlay = translationOverlay != nil || presentation.isTranslating || presentation.hasTranslationOverlay
+        guard translationOverlay != nil || presentation.isTranslating || presentation.hasTranslationOverlay else { return }
+        hideTranslationHint()
+        pendingParagraphClick = nil
         translationOverlay = nil
         cachedTranslationLayout = nil
+        presentation.hasPendingTranslation = false
         presentation.hasTranslationOverlay = false
         presentation.canShowTranslationInPlace = false
         presentation.isTranslationOverlayVisible = false
-        if hadOverlay { onSelectionInvalidated?() }
+        onSelectionInvalidated?()
     }
     @discardableResult func replaceInitialBackground(_ image: CGImage) -> Bool {
         guard !isImageReady, replaceBackground(image) else { return false }
@@ -751,6 +875,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     }
     @discardableResult func replaceBackground(_ image: CGImage) -> Bool {
         guard document.refreshBackground(image) else { return false }
+        privacyReview.reset()
+        privacyReview.prepare(in: self)
         cached = nil; cachedRevision = -1; cachedLiveID = nil; baseWrapper = nil; cachedWrapper = nil; needsDisplay = true; return true
     }
     override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); baseWrapper = nil; cachedWrapper = nil; cachedRevision = -1; cachedLiveID = nil }
@@ -811,7 +937,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         let sx = bounds.width / document.size.width, sy = bounds.height / document.size.height
         return (rendered, CGRect(x: region.minX * sx, y: region.minY * sy, width: region.width * sx, height: region.height * sy))
     }
-    private var selectedPixelRect: CGRect? {
+    var selectedPixelRect: CGRect? {
         CaptureGeometry.pixelRect(selection, viewSize: bounds.size, imageSize: document.size)
     }
 
@@ -823,9 +949,20 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         return layout
     }
 
+    func translationHit(at point: CGPoint) -> (index: Int, frame: CGRect)? {
+        guard presentation.isTranslationOverlayVisible, let overlay = translationOverlay,
+              document.tool == .select, !editingSelection.isSelected, !textEditor.isEditing,
+              !privacyReview.isPending, !presentation.isColorPicking, !presentation.isRadiusPopoverPresented, !isDraggingSelection,
+              selectionPath.contains(point), !isOverCaptureChrome(point), resizeHandle(at: point) == nil,
+              let rect = selectedPixelRect?.applying(assetToView) else { return nil }
+        let local = CGPoint(x: point.x - rect.minX, y: point.y - rect.minY)
+        guard let hit = translationLayout(for: overlay, size: rect.size).paragraph(at: local) else { return nil }
+        return (hit.index, hit.frame.offsetBy(dx: rect.minX, dy: rect.minY))
+    }
+
     func croppedImage(includeTranslationOverlay: Bool = true) -> CGImage? {
         guard isImageReady, let rect = selectedPixelRect,
-              let rawCrop = document.flattened()?.cropping(to: rect) else { return nil }
+              let rawCrop = document.flattened(in: rect) else { return nil }
         let pointScale = document.size.width / bounds.width
         var crop = rawCrop
         if includeTranslationOverlay, presentation.isTranslationOverlayVisible, let overlay = translationOverlay {
@@ -867,7 +1004,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         guard bounds.contains(point), !isOverCaptureChrome(point), !textEditor.isEditing else { return nil }
         if !presentation.isColorPicking, let rect = shapeHandlesRect, let handle = ShapeResizeGeometry.handle(at: point, in: rect) { return handle.cursor }
         if !presentation.isColorPicking, document.tool == .select, let handle = resizeHandle(at: point) { return resizeCursor(forHandle: handle) }
-        if selection.contains(point) { return canvasToolCursor }
+        if selection.contains(point) {
+            if !presentation.isColorPicking, let cursor = editingSelection.cursor(at: point, transform: assetToView) { return cursor }
+            return canvasToolCursor
+        }
         return .crosshair
     }
 
@@ -1076,6 +1216,16 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             }
             NSGraphicsContext.saveGraphicsState(); selectionPath.addClip()
             cachedWrapper?.draw(in:bounds,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+            if let draft = editingSelection.draft,
+               let mark = document.marks.first(where: { $0.id == draft.id }) {
+                let area = ImageRenderer.paintedBounds(mark).union(ImageRenderer.paintedBounds(draft)).integral
+                    .intersection(CGRect(origin: .zero, size: document.size))
+                let layers = document.marks.map { $0.id == draft.id ? draft : $0 }
+                if let patch = ImageRenderer.renderSlice(image: image, marks: layers, rect: area) {
+                    NSImage(cgImage: patch, size: area.size).draw(in: area.applying(assetToView), from: .zero,
+                        operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                }
+            }
             // A drag updates only the mark's own region, never the full display.
             if let overlay = current ?? live, let preview = inProgressPreview(overlay) {
                 NSImage(cgImage:preview.image,size:preview.rect.size).draw(in:preview.rect,from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
@@ -1102,6 +1252,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             strokeSelection(selectionPath)
             if !presentation.isColorPicking, document.tool == .select { drawSelectionHandles() }
             if let rect = shapeHandlesRect { ShapeResizeGeometry.drawHandles(in: rect) }
+            if !presentation.isColorPicking { editingSelection.draw(transform: assetToView) }
+            privacyReview.draw()
             if settings.captureInfo || !feedback.isEmpty, let pixels = CaptureGeometry.pixelRect(selection,viewSize:bounds.size,imageSize:document.size) {
                 let text = feedback.isEmpty ? "\(Int(pixels.minX)),\(Int(pixels.minY))  \(Int(pixels.width)) × \(Int(pixels.height)) px" : feedback
                 drawLabel(text,at:CGPoint(x:selection.minX,y:max(8,selection.minY-29)))
@@ -1157,7 +1309,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         NSColor.systemBlue.setStroke(); let cross = NSBezierPath(); cross.move(to:CGPoint(x:target.midX,y:target.minY)); cross.line(to:CGPoint(x:target.midX,y:target.maxY)); cross.move(to:CGPoint(x:target.minX,y:target.midY)); cross.line(to:CGPoint(x:target.maxX,y:target.midY)); cross.lineWidth = 1; cross.stroke()
     }
     private func pixelPoint(_ p: CGPoint) -> CGPoint { CGPoint(x:p.x*document.size.width/bounds.width,y:p.y*document.size.height/bounds.height) }
-    private var assetToView: CGAffineTransform {
+    var assetToView: CGAffineTransform {
         CGAffineTransform(scaleX: bounds.width / document.size.width, y: bounds.height / document.size.height)
     }
     private var shapeHandlesRect: CGRect? {
@@ -1170,6 +1322,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     func setColorPicking(_ active: Bool) {
         guard active != presentation.isColorPicking else { return }
         if active {
+            hideTranslationHint()
             guard isImageReady, !presentation.isRefreshing, selection.width >= 2, selection.height >= 2 else { return }
             commitTextEditing()
             presentation.isRadiusPopoverPresented = false
@@ -1250,6 +1403,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private func updateAnnotationHover(at point: CGPoint) {
         toolCursor.moved(to: point)
         guard isImageReady else { return }
+        if updateTranslationHover(at: point) { return }
         canvasCursor(at: point)?.set()
     }
     override func mouseEntered(with event: NSEvent) {
@@ -1280,6 +1434,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         toolCursor.cursor(document: document, pending: nil).set()
     }
     override func mouseExited(with event: NSEvent) {
+        hideTranslationHint()
         // Leaving for another display must not leave a stale magnifier behind.
         if presentation.isColorPicking { updateColorPreview(at: nil) }
         toolCursor.moved(to: convert(event.locationInWindow, from: nil))
@@ -1287,7 +1442,21 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         setHoveredWindow(nil)
         invalidateMagnifier(at: pointer); pointer = .zero
     }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        hideTranslationHint()
+        let point = convert(event.locationInWindow, from: nil)
+        guard !isOverCaptureChrome(point), !presentation.isColorPicking, !textEditor.isEditing else { return nil }
+        if let menu = editingSelection.menu(at: point, in: document, transform: assetToView, bounds: selection) {
+            focusForKeyboard(); needsDisplay = true
+            return menu
+        }
+        needsDisplay = true
+        return translationMenu(for: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        pendingParagraphClick = nil
+        hideTranslationHint()
         let point = convert(event.locationInWindow,from:nil)
         // SwiftUI may forward presses on padding, disabled controls or icon
         // holes to its parent. Chrome never starts a canvas selection gesture.
@@ -1300,6 +1469,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             needsDisplay = true
             return
         }
+        privacyReview.afterCleanScan = nil
+        if privacyReview.toggle(at: point) { focusForKeyboard(); return }
         start = point; pointer = start; feedback = ""
         if document.tool == .text && selection.contains(start) {
             window?.makeKeyAndOrderFront(nil)
@@ -1307,7 +1478,15 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             return
         }
         textEditor.commit(); focusForKeyboard()
-        if event.clickCount == 2 && document.tool == .select && selection.contains(start) { onComplete?(); return }
+        if document.tool == .select, resizeHandle(at: start) == nil,
+           editingSelection.begin(at: start, in: document, transform: assetToView, bounds: selection) {
+            feedback = "拖动标注或手柄调整 · 右键改色 · Delete 删除"
+            needsDisplay = true
+            return
+        }
+        editingSelection.clear()
+        pendingParagraphClick = translationHit(at: start)?.index
+        if pendingParagraphClick == nil && event.clickCount == 2 && document.tool == .select && selection.contains(start) { onComplete?(); return }
         if document.tool != .select && !selection.isEmpty {
             if isImageReady, shapeResize.begin(at: start, in: document, assetToView: assetToView, bounds: selection) {
                 activeDragCursor?.set()
@@ -1331,12 +1510,19 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         pendingWindowClick = selection.isEmpty ? windowIndex(at: start) : nil
         original = selection; dragging = resizeHandle(at: start) ?? (selection.contains(start) ? 8 : -1)
         if (0..<8).contains(dragging) { resizeAnchor = handles[dragging] }
-        if selection.isEmpty { dragging = -1 }; if dragging == -1 { selection = CGRect(origin:start,size:.zero) }; isDraggingSelection = true; needsDisplay = true
+        if selection.isEmpty { dragging = -1 }
+        if dragging == -1 { clearTranslationOverlay(); selection = CGRect(origin:start,size:.zero) }
+        isDraggingSelection = true; needsDisplay = true
         activeDragCursor?.set()
     }
     override func mouseDragged(with event: NSEvent) {
         let p = convert(event.locationInWindow,from:nil), point = CGPoint(x:min(bounds.width,max(0,p.x)),y:min(bounds.height,max(0,p.y))); pointer = point
         if presentation.isColorPicking { updateColorPreview(at: p); return }
+        if editingSelection.isDragging {
+            editingSelection.update(at: p, transform: assetToView, shift: event.modifierFlags.contains(.shift))
+            needsDisplay = true
+            return
+        }
         if shapeResize.isResizing {
             shapeResize.update(at: p, shift: event.modifierFlags.contains(.shift))
             if bounds.contains(p) { activeDragCursor?.set() }
@@ -1355,6 +1541,10 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             return
         }
         guard isDraggingSelection else { return }
+        if pendingParagraphClick != nil {
+            guard hypot(point.x - start.x, point.y - start.y) > Self.windowClickSlop else { return }
+            pendingParagraphClick = nil
+        }
         if pendingWindowClick != nil {
             guard hypot(point.x - start.x, point.y - start.y) > Self.windowClickSlop else { return }
             pendingWindowClick = nil; setHoveredWindow(nil)
@@ -1369,11 +1559,17 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             if [0,6,7].contains(dragging) { x1=edge.x }; if [2,3,4].contains(dragging) { x2=edge.x }; if [0,1,2].contains(dragging) { y1=edge.y }; if [4,5,6].contains(dragging) { y2=edge.y }
             selection=CGRect(x:min(x1,x2),y:min(y1,y2),width:abs(x2-x1),height:abs(y2-y1))
         } else { selection=CGRect(x:min(start.x,point.x),y:min(start.y,point.y),width:abs(start.x-point.x),height:abs(start.y-point.y)) }
-        if selection != original { clearTranslationOverlay() }
+        if selection != original { clearTranslationOverlay(); privacyReview.reset() }
         if bounds.contains(p) { activeDragCursor?.set() }
         needsDisplay = true; onChange?()
     }
     override func mouseUp(with event: NSEvent) {
+        if editingSelection.isDragging {
+            editingSelection.update(at: convert(event.locationInWindow, from: nil), transform: assetToView,
+                                    shift: event.modifierFlags.contains(.shift))
+            editingSelection.finish(); needsDisplay = true
+            return
+        }
         if presentation.isColorPicking { return }
         let point = convert(event.locationInWindow, from: nil)
         let shift = event.modifierFlags.contains(.shift)
@@ -1396,6 +1592,11 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         pendingWindowClick = nil
         isDraggingSelection = false; needsDisplay = true; onChange?()
+        if let index = pendingParagraphClick, translationHit(at: point)?.index == index,
+           hypot(point.x - start.x, point.y - start.y) <= Self.windowClickSlop {
+            copyParagraph(index: index)
+        }
+        pendingParagraphClick = nil
         canvasCursor(at: point)?.set()
         window?.invalidateCursorRects(for: self)
         onSelectionCommitted?()
