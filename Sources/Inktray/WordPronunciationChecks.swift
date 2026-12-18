@@ -93,6 +93,20 @@ import CryptoKit
             try require(!bundled.pronunciations(for: word).compactMap(CMUPhonemes.ipa).isEmpty, "Bundled dictionary lookup failed for \(word)")
         }
         let offline = WordPronunciationProvider(definitionLookup: { _ in nil })
+        let translation = await offline.lookup(text: "Translation", language: "auto")
+        try require(translation?.guide?.english == "tranz·LAY·shuhn" && translation?.guide?.chinese == "船兹·雷·申" &&
+                    translation?.guide?.syllables.map(\.stressed) == [false, true, false] &&
+                    translation?.guide?.syllables.first?.trailing == "兹", "Translation lost its stress or short final consonant")
+        for (word, expected) in [
+            ("translate", "船兹·雷特"), ("drive", "拽夫"), ("quick", "奎克"), ("music", "谬·兹克"),
+            ("school", "斯古尔"), ("speak", "斯比克"), ("stop", "斯达普"), ("settings", "瑟·丁兹"),
+            ("water", "沃·德儿"), ("button", "巴·滕"), ("actor", "艾克·特儿"),
+            ("long", "朗"), ("boy", "波伊"), ("world", "沃尔德"), ("apple", "艾·普尔")
+        ] {
+            let result = await offline.lookup(text: word, language: "en")
+            try require(result?.guide?.chinese == expected, "Incorrect Mandarin approximation for \(word)")
+        }
+        try require(await offline.lookup(text: "Translation settings", language: "auto") == nil, "A phrase acquired a word guide")
         for word in ["Antigravity", "“anti-gravity!”"] {
             let result = await offline.lookup(text: word, language: "auto")
             try require(result?.value == "/ˌæntiˈɡɹævəti/" && result?.guide?.english == "an·tee·GRAV·uh·tee" &&
@@ -103,7 +117,7 @@ import CryptoKit
         try require(chinese?.guide == nil, "English guide appeared for Chinese")
         let licenseURL = bundledURL.deletingLastPathComponent().appendingPathComponent("LICENSE-CMUdict.txt")
         try require((try String(contentsOf: licenseURL, encoding: .utf8)).contains("Carnegie Mellon University"), "Bundled dictionary license is missing")
-        return ["beginnerGuideAndSupplement": "passed", "singleWordsAndProse": "passed", "exactHeadwordAndIPAFields": "passed", "chinesePinyinAndPolyphonicWords": "passed",
+        return ["beginnerGuideAndSupplement": "passed", "mandarinApproximationAndStress": "passed", "singleWordsAndProse": "passed", "exactHeadwordAndIPAFields": "passed", "chinesePinyinAndPolyphonicWords": "passed",
                 "traditionalFallback": "passed", "boundedHitAndMissCache": "passed", "cancelledLookup": "passed",
                 "explicitLanguageRespected": "passed", "cmuPhonemesVariantsStressAndUnknowns": "passed", "unsortedUpstreamEntries": "passed",
                 "bundledCMUDictionarySHA256": digest, "bundledLicense": "passed", "networkAndSpeech": "not used"]

@@ -91,9 +91,27 @@ struct TranslationReadingFooter: View {
         .help("按音节拼读，大写部分重读")
         HStack(alignment: .firstTextBaseline, spacing: AppStyle.Space.sm) {
             Text("近似音").font(AppStyle.Fonts.caption).foregroundStyle(.secondary).fixedSize()
-            Text(guide.chinese)
+            Text(approximation(guide))
+                .accessibilityLabel(guide.chinese)
         }
-        .help("中文谐音仅供辅助记忆，实际发音请听朗读")
+        .help("每个圆点分隔一个音节。粗体重读，小字轻带过，不单独读成一拍。中文近似音仅供参考，请配合慢读。")
+    }
+
+    private func approximation(_ guide: EnglishReadingGuide) -> AttributedString {
+        func cue(_ text: String) -> AttributedString {
+            var value = AttributedString(text)
+            value.font = AppStyle.Fonts.caption
+            value.foregroundColor = .secondary
+            return value
+        }
+        var result = AttributedString()
+        for syllable in guide.syllables {
+            if !result.characters.isEmpty { result += AttributedString("·") }
+            var core = AttributedString(syllable.core)
+            if syllable.stressed { core.font = AppStyle.Fonts.body.weight(.bold) }
+            result += cue(syllable.leading) + core + cue(syllable.trailing)
+        }
+        return result
     }
 
     private var readingControls: some View {

@@ -14,6 +14,8 @@ import SwiftUI
         model.settings.translation.model = "fixture-model"
         let cases = [("light", NSAppearance.Name.aqua, "hello", "你好"),
                      ("dark", .darkAqua, "hello", "你好"),
+                     ("translation", .aqua, "Translation", "翻译"),
+                     ("guide-settings", .darkAqua, "设置", "settings"),
                      ("guide", .aqua, "Antigravity", "反重力"),
                      ("guide-dark", .darkAqua, "反重力", "Antigravity")]
         for (name, appearance, source, translation) in cases {
