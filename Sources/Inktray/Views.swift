@@ -210,7 +210,7 @@ struct TranslationView: View {
             }.frame(height: AppStyle.Size.iconButton).padding(.horizontal, AppStyle.Space.lg).padding(.top, AppStyle.Space.xs)
             TranslationTextArea(text: $model.sourceText, placeholder: "输入或粘贴文字",
                                 onFocusChange: { sourceFocused = $0 })
-                .frame(minHeight: !expanded && model.translatedText.isEmpty && !model.isBusy ? 120 : 48)
+                .frame(minHeight: !expanded && model.translatedText.isEmpty && !model.isBusy ? 120 : 36)
             if !model.sourceText.isEmpty {
                 TranslationReadingFooter(speech: model.speech, settings: $model.settings.speech,
                                          text: model.sourceText, language: model.sourceLanguage, target: .source,
@@ -239,13 +239,14 @@ struct TranslationView: View {
                 Spacer()
             } else {
                 TranslationTextArea(text: .constant(model.translatedText), placeholder: "译文将显示在这里", editable: false, accessibilityLabel: "译文")
+                    .frame(minHeight: 36)
                 if !model.translatedText.isEmpty {
                     TranslationReadingFooter(speech: model.speech, settings: $model.settings.speech,
                                              text: model.translatedText, language: model.effectiveTargetLanguage, target: .translation,
                                              onSettingsChanged: { model.saveSettings() })
                 }
             }
-        }.frame(maxWidth: .infinity, minHeight: 104, maxHeight: .infinity, alignment: .topLeading)
+        }.frame(maxWidth: .infinity, minHeight: model.translatedText.isEmpty ? 104 : nil, maxHeight: .infinity, alignment: .topLeading)
             .modifier(TranslationPanelSurface(editable: false))
     }
     private func panelTitle(_ title: String) -> some View {

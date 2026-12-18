@@ -58,7 +58,7 @@ import CryptoKit
         let fixtureURL = directory.appendingPathComponent("pronunciation-fixture.dict")
         try dictionaryText.write(to: fixtureURL, atomically: true, encoding: .utf8)
         let calls = PronunciationLookupCounter()
-        let definitions = ["hello": hello, "run": "瞤 rún 动 眼皮跳动。", "银行": "银行 yínháng 名 金融机构。", "重庆": "重庆 Chónɡqìnɡ noun Chongqing"]
+        let definitions = ["hello": hello, "record": "record | BrE ˈrɛkɔːd, AmE ˈrɛkərd | noun", "run": "瞤 rún 动 眼皮跳动。", "银行": "银行 yínháng 名 金融机构。", "重庆": "重庆 Chónɡqìnɡ noun Chongqing"]
         let provider = WordPronunciationProvider(definitionLookup: { term in calls.record(term); return definitions[term] }, cmuURL: fixtureURL, cacheCapacity: 3)
         let first = await provider.lookup(text: " hello! ", language: "en")
         let repeated = await provider.lookup(text: "hello", language: "en")
@@ -67,7 +67,9 @@ import CryptoKit
         _ = await provider.lookup(text: "unknownword", language: "en")
         try require(calls.count("unknownword") == 1, "Missing word was not cached")
         let fallback = await provider.lookup(text: "run", language: "en")
-        try require(fallback == WordPronunciation(label: "美音", value: "/ɹʌn/", language: "en"), "Wrong-script system match did not fall back to CMUdict")
+        try require(fallback?.label == "美音" && fallback?.value == "/ɹʌn/" && fallback?.guide?.english == "ruhn", "Wrong-script system match did not fall back to CMUdict")
+        try require(first?.value == "英 /həˈləʊ/ · 美 /həˈloʊ/" && first?.guide?.english == "huh·LOH" &&
+                    first?.guide?.chinese == "哈·喽", "Beginner guide lost the system IPA or CMU stress")
         let chinese = await provider.lookup(text: "銀行", language: "zh-Hant")
         try require(chinese?.value == "yínháng", "Traditional-to-simplified lookup fallback failed")
         let place = await provider.lookup(text: "重慶", language: "zh-Hant")
@@ -75,6 +77,8 @@ import CryptoKit
         _ = await provider.lookup(text: "hello", language: "en")
         try require(calls.count("hello") == 2, "Bounded cache did not evict its oldest word")
         try require(await provider.lookup(text: "hello", language: "fr") == nil, "Explicit French acquired an English reading")
+        let record = await provider.lookup(text: "record", language: "en")
+        try require(record?.guide?.english == "REHK·erd", "Guide did not match the dictionary variant")
         let beforePhrase = calls.total
         try require(await provider.lookup(text: "hello world", language: "en") == nil && calls.total == beforePhrase, "Phrase still queried the dictionary")
         let canceled = Task { await provider.lookup(text: "cancelledword", language: "en") }
@@ -88,9 +92,18 @@ import CryptoKit
         for word in ["run", "like", "name", "hello", "sepultura", "sepulveda", "stilted", "stilton", "'bout", "zywicki"] {
             try require(!bundled.pronunciations(for: word).compactMap(CMUPhonemes.ipa).isEmpty, "Bundled dictionary lookup failed for \(word)")
         }
+        let offline = WordPronunciationProvider(definitionLookup: { _ in nil })
+        for word in ["Antigravity", "“anti-gravity!”"] {
+            let result = await offline.lookup(text: word, language: "auto")
+            try require(result?.value == "/ˌæntiˈɡɹævəti/" && result?.guide?.english == "an·tee·GRAV·uh·tee" &&
+                        result?.guide?.chinese == "安·提·格拉·弗·提", "Missing or incorrect guide for \(word)")
+        }
+        try require(await offline.lookup(text: "Antigravity", language: "de") == nil, "Supplement bypassed language selection")
+        try require(await offline.lookup(text: "antigravityxyz", language: "en") == nil, "Supplement matched an unknown word")
+        try require(chinese?.guide == nil, "English guide appeared for Chinese")
         let licenseURL = bundledURL.deletingLastPathComponent().appendingPathComponent("LICENSE-CMUdict.txt")
         try require((try String(contentsOf: licenseURL, encoding: .utf8)).contains("Carnegie Mellon University"), "Bundled dictionary license is missing")
-        return ["singleWordsAndProse": "passed", "exactHeadwordAndIPAFields": "passed", "chinesePinyinAndPolyphonicWords": "passed",
+        return ["beginnerGuideAndSupplement": "passed", "singleWordsAndProse": "passed", "exactHeadwordAndIPAFields": "passed", "chinesePinyinAndPolyphonicWords": "passed",
                 "traditionalFallback": "passed", "boundedHitAndMissCache": "passed", "cancelledLookup": "passed",
                 "explicitLanguageRespected": "passed", "cmuPhonemesVariantsStressAndUnknowns": "passed", "unsortedUpstreamEntries": "passed",
                 "bundledCMUDictionarySHA256": digest, "bundledLicense": "passed", "networkAndSpeech": "not used"]

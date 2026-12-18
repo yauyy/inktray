@@ -7,6 +7,7 @@ struct WordPronunciation: Equatable, Sendable {
     let value: String
     /// Language of this dictionary reading, for matching the local speech voice.
     let language: String
+    var guide: EnglishReadingGuide? = nil
 }
 
 /// Serial, offline dictionary work stays off the main actor. Both hits and misses
@@ -19,6 +20,7 @@ actor WordPronunciationProvider {
     private let definitionLookup: DefinitionLookup
     private let cmuURL: URL?
     private var cmu: CMUPronunciationDictionary?
+    private var supplement: CMUPronunciationDictionary?
     private var loadedCMU = false
     private var cache: [Key: Cached] = [:]
     private var cacheOrder: [Key] = []
@@ -116,13 +118,32 @@ actor WordPronunciationProvider {
     private func touch(_ key: Key) { cacheOrder.removeAll { $0 == key }; cacheOrder.append(key) }
 
     private func englishReading(_ term: String) -> WordPronunciation? {
-        if let definition = definitionLookup(term), let value = Self.englishIPA(term: term, definition: definition) { return value }
-        if !loadedCMU { loadedCMU = true; cmu = cmuURL.flatMap(CMUPronunciationDictionary.init(url:)) }
+        let system = definitionLookup(term).flatMap { Self.englishIPA(term: term, definition: $0) }
+        if !loadedCMU {
+            loadedCMU = true
+            cmu = cmuURL.flatMap(CMUPronunciationDictionary.init(url:))
+            if let cmuURL {
+                supplement = CMUPronunciationDictionary(url: cmuURL.deletingLastPathComponent().appendingPathComponent("supplement.dict"))
+            }
+        }
+        let word = term.lowercased()
+        var entries = cmu?.pronunciations(for: word) ?? []
+        if entries.isEmpty { entries = supplement?.pronunciations(for: word) ?? [] }
         var seen = Set<String>()
-        let readings = (cmu?.pronunciations(for: term.lowercased()) ?? []).compactMap(CMUPhonemes.ipa)
-            .filter { seen.insert($0).inserted }
-        guard !readings.isEmpty else { return nil }
-        return WordPronunciation(label: "美音", value: readings.prefix(3).map { "/\($0)/" }.joined(separator: "，"), language: "en")
+        let readings = entries.compactMap(CMUPhonemes.reading).filter { seen.insert($0.ipa).inserted }
+        guard let first = readings.first else { return system }
+        if var system {
+            // Match the system's first US variant when possible (e.g. read, record).
+            let american = system.value.components(separatedBy: "美 /").last ?? system.value
+            let ipa = american.prefix { $0 != "," }.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            let match = readings.first {
+                $0.ipa.replacingOccurrences(of: "ɹ", with: "r").replacingOccurrences(of: "ɚ", with: "ər") == ipa
+            }
+            system.guide = (match ?? first).guide
+            return system
+        }
+        return WordPronunciation(label: "美音", value: readings.prefix(3).map { "/\($0.ipa)/" }.joined(separator: "，"),
+                                 language: "en", guide: first.guide)
     }
 
     /// Only the headword's first pronunciation field is used, never a phonetic
@@ -279,6 +300,10 @@ enum CMUPhonemes {
         "S P L", "S P R", "S P Y", "S T R", "S T W", "S K L", "S K R", "S K W", "S K Y"])
     private static let vowelPhones = Set(["AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW"])
     static func ipa(_ tokens: [String]) -> String? {
+        reading(tokens)?.ipa
+    }
+
+    static func reading(_ tokens: [String]) -> (ipa: String, guide: EnglishReadingGuide)? {
         guard !tokens.isEmpty, tokens.count <= 80 else { return nil }
         let bases = tokens.map { $0.trimmingCharacters(in: .decimalDigits) }
         guard bases.allSatisfy({ phones[$0] != nil }) else { return nil }
@@ -288,23 +313,31 @@ enum CMUPhonemes {
         }) else { return nil }
         let vowels = tokens.indices.filter { tokens[$0].last?.isNumber == true }
         guard !vowels.isEmpty else { return nil }
-        var stress: [Int: String] = [:]
-        if vowels.count > 1 {
-            for (position, vowel) in vowels.enumerated() {
-                guard let mark = tokens[vowel].last, mark == "1" || mark == "2" else { continue }
-                var boundary = position == 0 ? 0 : vowel
-                if position > 0 {
-                    let previous = vowels[position - 1]
-                    for start in (previous + 1)..<vowel where onsets.contains(bases[start..<vowel].joined(separator: " ")) { boundary = start; break }
-                }
-                stress[boundary] = mark == "1" ? "ˈ" : "ˌ"
-            }
+        var starts = [0]
+        for (previous, vowel) in zip(vowels, vowels.dropFirst()) {
+            let onset = ((previous + 1)..<vowel).first { onsets.contains(bases[$0..<vowel].joined(separator: " ")) }
+            starts.append(onset ?? vowel)
         }
-        return tokens.indices.map { index in
-            var value = phones[bases[index]]!
-            if tokens[index] == "AH0" { value = "ə" }
-            if tokens[index] == "ER0" { value = "ɚ" }
-            return (stress[index] ?? "") + value
-        }.joined()
+        starts.append(tokens.count)
+        var ipa = ""
+        var guide = EnglishReadingGuide()
+        for (index, vowel) in vowels.enumerated() {
+            let range = starts[index]..<starts[index + 1]
+            let stressed = tokens[vowel].hasSuffix("1")
+            if vowels.count > 1 {
+                if stressed { ipa += "ˈ" }
+                else if tokens[vowel].hasSuffix("2") { ipa += "ˌ" }
+            }
+            for i in range {
+                switch tokens[i] {
+                case "AH0": ipa += "ə"
+                case "ER0": ipa += "ɚ"
+                default: ipa += phones[bases[i]]!
+                }
+            }
+            guide.append(onset: bases[range.lowerBound..<vowel], vowel: tokens[vowel],
+                         coda: bases[(vowel + 1)..<range.upperBound], stressed: stressed && vowels.count > 1)
+        }
+        return (ipa, guide)
     }
 }

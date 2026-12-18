@@ -123,6 +123,11 @@ import AVFoundation
                     backend.requests.last?.rate == AVSpeechUtteranceDefaultSpeechRate * 1.5,
                     "Explicit British voice and selected speed did not reach playback")
         controller.stop()
+        controller.toggle(text: "Antigravity", language: "en", target: .source, settings: settings.slowAmerican)
+        try require(backend.requests.last?.text == "Antigravity" && backend.requests.last?.voiceIdentifier == "us-default" &&
+                    backend.requests.last?.rate == TranslationSpeechRate.value(for: 0.7) &&
+                    settings.englishAccent == .british && settings.rate == 1.5, "Slow guide changed preferences or spoke respelled text")
+        controller.stop()
         settings.englishAccent = .american
         controller.toggle(text: "hello", language: "en", target: .source, settings: settings)
         try require(backend.requests.last?.voiceIdentifier == "us-default" && settings.voiceIdentifiers["en-GB"] == "gb-other",

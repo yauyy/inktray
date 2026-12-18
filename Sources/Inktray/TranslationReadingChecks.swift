@@ -12,11 +12,18 @@ import SwiftUI
         let textViewReport = try TranslationViewChecks.run(directory: directory)
         let model = AppModel(storeDirectory: directory.appendingPathComponent("reading-layout-database"))
         model.settings.translation.model = "fixture-model"
-        model.sourceText = "hello"
-        model.translatedText = "你好"
-        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        let cases = [("light", NSAppearance.Name.aqua, "hello", "你好"),
+                     ("dark", .darkAqua, "hello", "你好"),
+                     ("guide", .aqua, "Antigravity", "反重力"),
+                     ("guide-dark", .darkAqua, "反重力", "Antigravity")]
+        for (name, appearance, source, translation) in cases {
+            model.sourceText = source
+            model.translatedText = translation
+            _ = await WordPronunciationProvider.shared.lookup(text: source, language: model.sourceLanguage)
+            _ = await WordPronunciationProvider.shared.lookup(text: translation, language: model.effectiveTargetLanguage)
             let host = NSHostingView(rootView: TranslationView(model: model))
-            host.frame = CGRect(x: 0, y: 0, width: 740, height: 500)
+            host.frame = name.hasPrefix("guide") ? CGRect(x: 0, y: 0, width: 620, height: 420)
+                                                 : CGRect(x: 0, y: 0, width: 740, height: 500)
             host.appearance = NSAppearance(named: appearance)
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
@@ -32,7 +39,7 @@ import SwiftUI
         }
         return ["wordPronunciation": wordReport, "speechPlayback": speechReport, "modelLifecycle": lifecycleReport, "speechSettings": settingsReport,
                 "pronunciationChips": chipReport,
-                "translationTextAndLayout": textViewReport, "wordSnapshots": ["translation-word-light.png", "translation-word-dark.png"],
+                "translationTextAndLayout": textViewReport, "wordSnapshots": cases.map { "translation-word-\($0.0).png" },
                 "realAudioPlayback": "not executed by fixtures; verify with the native application"]
     }
     private static func failure(_ message: String) -> NSError {

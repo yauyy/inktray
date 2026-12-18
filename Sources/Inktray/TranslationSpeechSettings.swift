@@ -16,6 +16,13 @@ struct TranslationSpeechSettings: Codable, Equatable {
 
     init() {}
 
+    var slowAmerican: Self {
+        var result = self
+        result.englishAccent = .american
+        result.rate = min(rate, 0.7)
+        return result
+    }
+
     var normalized: Self {
         var result = self
         result.rate = rate.isFinite ? min(2, max(0.5, rate)) : 1

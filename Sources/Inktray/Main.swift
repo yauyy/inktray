@@ -367,7 +367,15 @@ enum AppVersion {
             switch action {
             case .capture: capture()
             case .captureHistory: showCaptureHistory()
-            case .translation: translate()
+            case .translation:
+                if NSApp.isHidden { NSApp.unhide(nil) }
+                if translationWindow.isMiniaturized { translationWindow.deminiaturize(nil) }
+                translate()
+                // Raise over other floating windows without toggling the user's pin.
+                if translationWindow.attachedSheet == nil {
+                    translationWindow.level = .floating
+                    translationWindow.orderFrontRegardless()
+                }
             case .captureOCR: captureOCR()
             case .captureTranslation: captureTranslation()
             case .display: displayCapture()
@@ -466,6 +474,11 @@ enum AppVersion {
             return "请保存正在编辑的图片并关闭编辑窗口，再安装更新。"
         }
         return nil
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        if notification.object as? NSWindow === translationWindow, !model.translationPinned {
+            translationWindow.level = .normal
+        }
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === translationWindow { model.speech.stop() }

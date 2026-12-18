@@ -11,3 +11,9 @@
 macOS Dictionary Services 的公开 `DCSCopyTextDefinition` 会返回当前启用词典中的首个匹配词条，因此应用核对词头和音标／拼音字段，避免将英文 `run` 查询得到的中文“瞤 rún”等同音检索结果当成英文发音。中文不使用无上下文的机械汉字转写；仅显示查得词条中的拼音。
 
 参考：[Apple Dictionary Services](https://developer.apple.com/documentation/coreservices/dictionary_services)、[DCSCopyTextDefinition](https://developer.apple.com/documentation/coreservices/1446842-dcscopytextdefinition)。
+
+## 新手拼读
+
+`supplement.dict` 是独立维护的补充美音词表，仅在 CMUdict 缺少完整词头时查询。首批补充 [anti-gravity](https://dictionary.cambridge.org/pronunciation/english/anti-gravity) 和 [antigravity](https://www.oxfordlearnersdictionaries.com/definition/american_english/antigravity)，采用 anti 读作 /ænti/ 的常见变体。系统原有音标优先保留。
+
+美音拼读和中文近似音来自同一组本地音素。英文按发音重拼，多音节词的大写部分表示主重音。中文谐音仅供记忆，无法准确表示所有英语音素。慢读使用系统美音朗读原词，遇到多音词时系统语音可能选用其他读法。
