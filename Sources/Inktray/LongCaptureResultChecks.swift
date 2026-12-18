@@ -71,7 +71,7 @@ import ImageIO
                                        "alignedWidth": Double(alignedSize.width), "alignedHeight": Double(alignedSize.height),
                                        "actualWidth": Double(actualFrame.width), "actualHeight": Double(actualFrame.height)])
             let menu = pin.makeMenu()
-            for title in ["编辑与标注", "复制当前图像", "当前图像另存为…", "关闭贴图"] {
+            for title in ["编辑与标注", "复制当前图像", "当前图像另存为", "关闭贴图"] {
                 guard let item = menu.items.first(where: { $0.title == title }) else {
                     throw failure("Missing long-result context action: \(title)")
                 }

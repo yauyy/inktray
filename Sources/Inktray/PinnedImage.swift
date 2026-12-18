@@ -172,7 +172,7 @@ import UniformTypeIdentifiers
         recognitionItem.submenu = recognition; menu.addItem(recognitionItem)
         menu.addItem(.separator())
         menu.addItem(item("复制当前图像", action: #selector(copyImage), key: "c", modifiers: .command))
-        menu.addItem(item("当前图像另存为…", action: #selector(saveImage), key: "s", modifiers: .command))
+        menu.addItem(item("当前图像另存为", action: #selector(saveImage), key: "s", modifiers: .command))
         if onEdit != nil { menu.addItem(item("编辑与标注", action: #selector(editImage))) }
         menu.addItem(.separator())
         let zoom = NSMenu()
@@ -198,7 +198,7 @@ import UniformTypeIdentifiers
             choice.representedObject = value.rawValue; style.addItem(choice)
         }
         style.addItem(.separator())
-        style.addItem(item("贴图外观设置…", action: #selector(openAppearanceSettings)))
+        style.addItem(item("贴图外观设置", action: #selector(openAppearanceSettings)))
         let styleItem = NSMenuItem(title: "贴图外观", action: nil, keyEquivalent: "")
         styleItem.submenu = style; menu.addItem(styleItem)
         menu.addItem(item("窗口阴影", action: #selector(toggleShadow), key: "y", checked: panel.hasShadow))

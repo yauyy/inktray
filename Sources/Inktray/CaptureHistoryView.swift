@@ -56,7 +56,7 @@ struct CaptureHistoryView: View {
                 if history.enabled && history.entries.contains(where: { $0.text == nil && !$0.recognitionFailed }) {
                     Text("正在识别图中文字…").foregroundStyle(.secondary)
                 }
-                Button("清空历史…", role: .destructive) { confirmation = .all }
+                Button("清空历史", role: .destructive) { confirmation = .all }
                     .disabled(history.entries.isEmpty && history.error == nil)
             }
             .font(AppStyle.Fonts.compact)
@@ -171,7 +171,7 @@ struct CaptureHistoryView: View {
                 Text(feedback).font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: AppStyle.Space.sm) {
-                Button("删除…", role: .destructive) { confirmation = .one(item.id) }.appActionButton()
+                Button("删除", role: .destructive) { confirmation = .one(item.id) }.appActionButton()
                 Spacer()
                 Button("贴图") { perform(.pin, item) }.appActionButton()
                     .disabled(model.pinImage == nil || model.mediaActive || model.isCapturing)

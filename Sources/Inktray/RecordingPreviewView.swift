@@ -136,7 +136,7 @@ struct RecordingPreviewToolbar: View {
             if controller.isSaving {
                 ProgressView().controlSize(.small).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).accessibilityLabel("正在保存录制")
             } else {
-                CaptureChromeButton(symbol: "square.and.arrow.down", title: controller.savedURL == nil ? "保存录制…" : "录制已保存，另存为…") {
+                CaptureChromeButton(symbol: "square.and.arrow.down", title: controller.savedURL == nil ? "保存录制" : "录制已保存，另存为") {
                     controller.saveArtifact()
                 }
                 .disabled(controller.isCopying)

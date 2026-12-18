@@ -29,23 +29,79 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
 }
 
 @MainActor final class GlobalShortcuts {
+    @MainActor final class MenuTracking {
+        let menu: NSMenu
+        var cancelPendingCapture: (() -> Void)?
+        init(_ menu: NSMenu) { self.menu = menu }
+    }
     var onAction: ((ShortcutAction) -> Void)?
     var onFailure: ((String) -> Void)?
     var registeredCount: Int { references.count }
     private var references: [String: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
+    private var menuObserver: CFRunLoopObserver?
+    private(set) var trackingMenu: MenuTracking?
+    nonisolated private static let signature: OSType = 0x494E4B54
     private(set) var bindings: [String: ShortcutBinding] = [:]
     private var suspended = false
     func install() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
-            guard let event, let context else { return OSStatus(eventNotHandledErr) }
-            var id = EventHotKeyID()
-            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr else { return OSStatus(eventNotHandledErr) }
+            guard let event, let context, let action = GlobalShortcuts.action(for: event) else { return OSStatus(eventNotHandledErr) }
             let owner = Unmanaged<GlobalShortcuts>.fromOpaque(context).takeUnretainedValue()
-            Task { @MainActor in if let action = ShortcutAction.allCases.first(where: { $0.number == id.id }) { owner.onAction?(action) } }
+            Task { @MainActor in owner.onAction?(action) }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(menuTrackingChanged), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(menuTrackingChanged), name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+    nonisolated private static func action(for event: EventRef) -> ShortcutAction? {
+        var id = EventHotKeyID()
+        guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+              id.signature == signature else { return nil }
+        return ShortcutAction.allCases.first { $0.number == id.id }
+    }
+    @objc private func menuTrackingChanged(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu else { return }
+        if notification.name == NSMenu.didEndTrackingNotification {
+            if trackingMenu?.menu === menu { stopMenuTracking() }
+            return
+        }
+        guard trackingMenu?.menu !== menu else { return }
+        stopMenuTracking()
+        trackingMenu = MenuTracking(menu)
+        // AppKit leaves Carbon hot keys queued during menu tracking. Consume only
+        // our registered capture press so it won't fire again when the menu closes.
+        let activity: CFRunLoopActivity = [.beforeSources, .beforeWaiting]
+        menuObserver = CFRunLoopObserverCreateWithHandler(nil, activity.rawValue, true, 0) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.handleMenuCapture() }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), menuObserver, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+    }
+    private func handleMenuCapture() {
+        guard let trackingMenu, references[ShortcutAction.capture.rawValue] != nil else { return }
+        let queue = GetMainEventQueue()
+        // Esc starts a fade before didEndTracking. Leave the key for AppKit,
+        // but cancel the pending snapshot before it can reopen a capture panel.
+        if let cancel = trackingMenu.cancelPendingCapture, FindSpecificEventInQueue(queue, { event, _ in
+            guard let event, GetEventClass(event) == kEventClassKeyboard, GetEventKind(event) == kEventRawKeyDown else { return false }
+            var key: UInt32 = 0
+            return DarwinBoolean(GetEventParameter(event, EventParamName(kEventParamKeyCode), EventParamType(typeUInt32),
+                                                   nil, MemoryLayout<UInt32>.size, nil, &key) == noErr && key == kVK_Escape)
+        }, nil) != nil { cancel() }
+        guard let press = FindSpecificEventInQueue(queue, { event, _ in
+            guard let event, GetEventClass(event) == kEventClassKeyboard, GetEventKind(event) == kEventHotKeyPressed else { return false }
+            return DarwinBoolean(GlobalShortcuts.action(for: event) == .capture)
+        }, nil), RemoveEventFromQueue(queue, press) == noErr else { return }
+        onAction?(.capture)
+    }
+    private func stopMenuTracking() {
+        trackingMenu?.cancelPendingCapture?()
+        if let menuObserver { CFRunLoopObserverInvalidate(menuObserver) }
+        menuObserver = nil
+        trackingMenu = nil
     }
     func apply(_ proposed: [String: ShortcutBinding]) throws {
         try ShortcutBinding.validate(proposed)
@@ -59,7 +115,7 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
         for action in ShortcutAction.allCases {
             guard let b = bindings[action.rawValue] else { continue }
             var reference: EventHotKeyRef?
-            let result = RegisterEventHotKey(b.keyCode, b.modifiers, EventHotKeyID(signature: 0x494E4B54, id: action.number), GetApplicationEventTarget(), 0, &reference)
+            let result = RegisterEventHotKey(b.keyCode, b.modifiers, EventHotKeyID(signature: Self.signature, id: action.number), GetApplicationEventTarget(), 0, &reference)
             guard result == noErr, let reference else { throw CoreError.message("\(b.display) 已被其他应用占用，未保存更改。请换一个组合键。") }
             references[action.rawValue] = reference
         }
@@ -68,7 +124,11 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
         if flag && !suspended { clear(); suspended = true }
         else if !flag && suspended { suspended = false; do { try registerAll() } catch { onFailure?(error.localizedDescription) } }
     }
-    func stop() { clear(); if let handler { RemoveEventHandler(handler) }; handler = nil }
+    func stop() {
+        NotificationCenter.default.removeObserver(self)
+        stopMenuTracking()
+        clear(); if let handler { RemoveEventHandler(handler) }; handler = nil
+    }
     private func clear() { references.values.forEach { UnregisterEventHotKey($0) }; references.removeAll() }
 }
 

@@ -113,12 +113,12 @@ struct TranslationView: View {
                 IconButton(symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: "切换对照布局", selected: expanded) { expanded.toggle() }
                 IconButton(symbol: model.translationPinned ? "pin.fill" : "pin", title: "窗口置顶", selected: model.translationPinned) { model.translationPinned.toggle() }
                 Menu {
-                    Button("打开图片…") { model.openImage() }
+                    Button("打开图片") { model.openImage() }
                     Picker("翻译领域", selection: $model.translationDomain) {
                         ForEach(["通用领域", "技术文档", "日常交流"], id: \.self) { Text($0).tag($0) }
                     }
                     Divider()
-                    Button("翻译设置…") { model.openSettings(.translation) }
+                    Button("翻译设置") { model.openSettings(.translation) }
                 } label: {
                     InterfaceIcon(symbol: "ellipsis").frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
                         .contentShape(Rectangle())

@@ -144,6 +144,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private var globalKeyMonitor: Any?
     private var lastEscapeKeyDownTimestamp: TimeInterval?
     private var screenObserver: NSObjectProtocol?
+    private var pendingMenu: GlobalShortcuts.MenuTracking?
     private var active = true
     private var pendingMediaCompletion = false
     init(settings: UserSettings = UserSettings(), primaryAction: CaptureAction = .edit, initialDisplayID: CGDirectDisplayID? = nil,
@@ -176,10 +177,15 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             view.setDetectedWindows(detected)
         }
     }
-    /// Install the input surface synchronously. A drag that starts while
-    /// ScreenCaptureKit is fetching pixels must still belong to this capture.
-    func prepare() throws {
+    /// Outside menu tracking, install the input surface synchronously so an
+    /// early drag still belongs to this capture while pixels are loading.
+    func prepare(preserving menu: GlobalShortcuts.MenuTracking? = nil) throws {
         guard active, windows.isEmpty else { return }
+        if let menu {
+            pendingMenu = menu
+            menu.cancelPendingCapture = { [weak self] in self?.cancel() }
+            return
+        }
         let snapshots = try NSScreen.screens.map { screen -> (NSScreen, CGImage) in
             guard let context = CGContext(data:nil,
                 width:Int(screen.frame.width * screen.backingScaleFactor),
@@ -192,7 +198,30 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         }
         install(snapshots, imageReady:false)
     }
+    private func stopWaitingForMenu() {
+        pendingMenu?.cancelPendingCapture = nil
+        pendingMenu = nil
+    }
+    // Ordering the input panels first can dismiss the menu. Freeze it before
+    // handing mouse and keyboard tracking back to the selection views.
+    private func start(preserving menu: NSMenu) async throws {
+        let screens = NSScreen.screens
+        let layout = Self.displayLayout(screens)
+        var snapshots: [(NSScreen, CGImage)] = []
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        for screen in screens {
+            guard active, !Task.isCancelled else { return }
+            let image = try await ScreenCaptureService.capture(screen, showsCursor: settings.captureCursor, content: content)
+            snapshots.append((screen, image))
+        }
+        guard active, !Task.isCancelled else { return }
+        guard !snapshots.isEmpty, Self.displayLayout() == layout else { throw CoreError.message("显示器已变化，请重新截图。") }
+        stopWaitingForMenu()
+        menu.cancelTrackingWithoutAnimation()
+        install(snapshots)
+    }
     func start() async throws {
+        if let pendingMenu { return try await start(preserving: pendingMenu.menu) }
         try prepare()
         // Populate each existing view in place, preserving any early drag.
         // The display already being selected, then the one under the pointer,
@@ -376,6 +405,7 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     }
     private func close() {
         active = false
+        stopWaitingForMenu()
         refreshTask?.cancel(); refreshTask = nil
         cancelTranslation()
         windowTask?.cancel(); windowTask = nil

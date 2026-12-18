@@ -365,7 +365,7 @@ enum AppVersion {
         shortcuts.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
-            case .capture: capture()
+            case .capture: model.captureRegion(preserving: shortcuts.trackingMenu)
             case .captureHistory: showCaptureHistory()
             case .translation:
                 if NSApp.isHidden { NSApp.unhide(nil) }
@@ -592,11 +592,11 @@ enum AppVersion {
     @objc func redoImage() { model.document?.redo() }
     private func makeMenus() {
         let main = NSMenu(), appMenu = NSMenu(), appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
-        appMenu.addItem(item("关于 InkTray",action:#selector(about(_:)),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置…",action:#selector(settings(_:)),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出 InkTray",action:#selector(quitApplication),key:"q"))
+        appMenu.addItem(item("关于 InkTray",action:#selector(about(_:)),key:"")); appMenu.addItem(.separator()); appMenu.addItem(item("设置",action:#selector(settings(_:)),key:",")); appMenu.addItem(.separator()); appMenu.addItem(item("退出 InkTray",action:#selector(quitApplication),key:"q"))
         let file = NSMenu(title:"文件"), fileItem = NSMenuItem(title:"文件",action:nil,keyEquivalent:""); fileItem.submenu = file; main.addItem(fileItem)
-        file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片…",action:#selector(openImage),key:"o")); file.addItem(item("保存图片…",action:#selector(saveImage),key:"s"))
-        file.insertItem(item("长截图…", action:#selector(scrollCapture), key:""), at:3)
-        file.insertItem(item("视频录制…", action:#selector(videoCapture), key:""), at:4)
+        file.addItem(item("截图",action:#selector(capture),key:"")); file.addItem(item("截图取字",action:#selector(captureOCR),key:"")); file.addItem(item("截图翻译",action:#selector(captureTranslation),key:"")); file.addItem(item("文字翻译",action:#selector(translate),key:"")); file.addItem(item("打开图片",action:#selector(openImage),key:"o")); file.addItem(item("保存图片",action:#selector(saveImage),key:"s"))
+        file.insertItem(item("长截图", action:#selector(scrollCapture), key:""), at:3)
+        file.insertItem(item("视频录制", action:#selector(videoCapture), key:""), at:4)
         file.insertItem(item(ShortcutAction.screenColor.title, action:#selector(pickScreenColor), key:""), at:5)
         file.addItem(.separator())
         file.addItem(item("暂停录制", action:#selector(pauseRecording), key:""))
@@ -630,7 +630,7 @@ enum AppVersion {
         let state = recording?.session.state
         for entry in menu.items {
             if entry.action == #selector(checkForUpdates(_:)) {
-                entry.title = model.updates.monitor.menuVersion.map { "发现新版本 " + $0 + "…" } ?? "检查更新"
+                entry.title = model.updates.monitor.menuVersion.map { "发现新版本 " + $0 } ?? "检查更新"
             } else if entry.action == #selector(pauseRecording) {
                 entry.title = state == .paused ? "继续录制" : "暂停录制"
                 entry.isEnabled = state == .recording || state == .paused
@@ -638,7 +638,7 @@ enum AppVersion {
                 entry.title = recording?.countdownRemaining != nil ? "取消倒计时" : "结束录制并预览"
                 entry.isEnabled = recording?.countdownRemaining != nil || state == .recording || state == .paused
             } else if entry.action == #selector(saveImage) {
-                entry.title = model.recordingPreview(for: NSApp.keyWindow) != nil ? "保存录制…" : "保存图片…"
+                entry.title = model.recordingPreview(for: NSApp.keyWindow) != nil ? "保存录制" : "保存图片"
             }
         }
     }

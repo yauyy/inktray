@@ -154,7 +154,7 @@ struct ScrollCaptureToolbar: View {
             Text("授权后，InkTray 可在按 A 或点击自动滚动时向目标窗口发送平滑滚轮事件；你也可以随时直接手动滚动。")
                 .font(AppStyle.Fonts.compact).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: AppStyle.Space.sm) {
-                permissionButton("打开系统设置…", primary: true) {
+                permissionButton("打开系统设置", primary: true) {
                     session.openAutoScrollSettings()
                     session.setOverlay(.autoScrollPermission, isPresented: false)
                 }

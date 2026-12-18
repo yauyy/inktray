@@ -131,7 +131,8 @@ enum ScreenshotOCRDestination {
     private func configureCaptureHistory() {
         captureHistory.configure(directory: store?.directory, enabled: settings.captureHistoryEnabled, days: settings.captureHistoryDays)
     }
-    func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false, ocrDestination: ScreenshotOCRDestination = .clipboard) {
+    func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false, ocrDestination: ScreenshotOCRDestination = .clipboard,
+                       preserving menu: GlobalShortcuts.MenuTracking? = nil) {
         guard !screenColorPicker.isSampling else { return }
         if focusMediaCapture() { return }
         if let coordinator { coordinator.focus(); return }
@@ -145,7 +146,7 @@ enum ScreenshotOCRDestination {
         if screenCapturePermissionIssue { error = nil }
         let display = selectDisplay ? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }).map { ScreenCaptureService.screenID($0) } : nil
         let capture = prepareCaptureSession(intent: intent, display: display, ocrDestination: ocrDestination)
-        do { try capture.prepare() }
+        do { try capture.prepare(preserving: menu) }
         catch { captureFailed(error, session:capture); return }
         // Keep existing application windows on the desktop. The capture layer
         // covers them temporarily and excludes only its own input surface.
