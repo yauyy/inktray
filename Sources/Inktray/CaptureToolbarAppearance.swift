@@ -101,7 +101,7 @@ struct CaptureSkinGlyph: View {
                 .frame(width: size * 20 / 18, height: size * 20 / 18)
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
-        } else if skin == .glass && !["grip", "auto-scroll", "axis-move"].contains(symbol) {
+        } else if skin == .glass && !["grip", "auto-scroll", "axis-move", "character.bubble"].contains(symbol) {
             Group {
                 if symbol == "textformat" { Text(verbatim: "T").font(.system(size: size + 1, weight: .semibold, design: .serif)) }
                 else { Image(systemName: symbol == "paintbrush.pointed.fill" ? "checkerboard.rectangle" : symbol)
