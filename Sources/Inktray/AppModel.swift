@@ -30,6 +30,8 @@ enum ScreenshotOCRDestination {
         if settings.captureHistoryEnabled != oldValue.captureHistoryEnabled || settings.captureHistoryDays != oldValue.captureHistoryDays {
             configureCaptureHistory()
         }
+        if status == "设置已保存", settings.translation != oldValue.translation || settings.ocr != oldValue.ocr { status = "就绪" }
+        if settings.translation.mode != oldValue.translation.mode, taskKind == "translation" { task?.cancel() }
         modelConnectionSettingsChanged(from: oldValue)
         if settings.captureToolbarSkin != oldValue.captureToolbarSkin {
             let skin = settings.captureToolbarSkin
@@ -177,7 +179,7 @@ enum ScreenshotOCRDestination {
             guard let self else { throw CancellationError() }
             guard self.translationReady else { throw CoreError.message("请先连接翻译引擎并选择模型。") }
             return try await self.translateParagraphs(overlay, indices: indices, config: self.settings.translation,
-                                                      credential: try self.modelCredential("translation"),
+                                                      credential: try self.translationCredential(self.settings.translation),
                                                       localOnly: self.settings.localOnly) { [weak capture] partial in
                 capture?.showTranslationProgress(partial)
             }
@@ -545,7 +547,7 @@ enum ScreenshotOCRDestination {
         let source = sourceLanguage
         let target = targetLanguage
         let domain = translationDomain
-        let translationKey = try modelCredential("translation")
+        let translationKey = try translationCredential(translationConfig)
 
         func withLanguages(_ overlay: CaptureTranslationOverlay) -> CaptureTranslationOverlay {
             var result = overlay
@@ -630,10 +632,10 @@ enum ScreenshotOCRDestination {
         task = Task {
             defer { isBusy = false; taskKind = "" }
             do {
-                let key = try modelCredential("translation")
+                let key = try translationCredential(config)
                 let result = try await client.translate(input, source: source, target: target, config: config, credential: key, localOnly: localOnly, domain: domain)
                 try Task.checkCancellation(); guard inputRevision == revision else { return }
-                translatedText = result; status = "翻译完成 · \(config.model)"
+                translatedText = result; status = "翻译完成 · \(config.mode == .systemTranslation ? config.mode.title : config.model)"
                 let resolvedTarget = EngineClient.resolvedTargetLanguage(for: input, source: source, selectedTarget: target)
                 recordTranslation(sourceText: input, translatedText: result, source: source, target: resolvedTarget)
             } catch is CancellationError { status = "已取消翻译" }
@@ -684,8 +686,8 @@ enum ScreenshotOCRDestination {
     func loadModels(for key: String) {
         guard key == "ocr" || key == "translation" else { return }
         let config = key == "ocr" ? settings.ocr : settings.translation, localOnly = settings.localOnly
-        guard config.mode != .systemOCR else { return }
         guard config.mode != .remoteAPI else { probeStatus[key] = EngineMode.remoteUnavailableMessage; return }
+        guard config.mode == .localService else { return }
         modelTasks[key]?.cancel()
         let requestID = UUID(), connection = ModelConnection(config, localOnly: localOnly)
         modelRequests[key] = requestID
@@ -736,8 +738,13 @@ enum ScreenshotOCRDestination {
             probeStatus[key] = nil
         }
     }
+    private func translationCredential(_ config: EngineConfig) throws -> String {
+        config.mode == .localService ? try modelCredential("translation") : ""
+    }
     var translationReady: Bool {
-        settings.translation.mode != .remoteAPI && !settings.translation.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let config = settings.translation
+        return config.mode == .systemTranslation ||
+            (config.mode == .localService && !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
     var effectiveTargetLanguage: String {
         EngineClient.resolvedTargetLanguage(for: sourceText, source: sourceLanguage, selectedTarget: targetLanguage)

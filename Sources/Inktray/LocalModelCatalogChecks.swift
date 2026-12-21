@@ -1,4 +1,5 @@
 import AppKit
+import Translation
 
 /// Every model service request is intercepted by URLProtocol. The checks use
 /// generated images for system OCR and never read the user's keychain.
@@ -48,8 +49,7 @@ import AppKit
 
         let model = AppModel(storeDirectory: directory.appendingPathComponent("model-catalog-database"), client: client, modelCredential: { _ in "" })
         model.settings.ocr = EngineConfig(mode: .localService, baseURL: "http://127.0.0.1:1234/ocr/v1")
-        model.settings.translation.baseURL = "http://127.0.0.1:1234/translation/v1"
-        model.settings.translation.model = "saved-translation"
+        model.settings.translation = EngineConfig(mode: .localService, baseURL: "http://127.0.0.1:1234/translation/v1", model: "saved-translation")
         model.isBusy = true; model.status = "正在识别…"
         model.loadModels(for: "translation"); model.loadModels(for: "ocr")
         try await wait { CatalogFixtureProtocol.count == 6 }
@@ -234,8 +234,9 @@ import AppKit
         try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
         try await verifyPositionedScreenshotTranslation(model: targetModel, client: client, config: inferenceConfig)
         try await verifyIncrementalBatches(client: client, config: inferenceConfig)
+        let systemResult = try await verifySystemTranslation(directory: directory, client: client)
 
-        return ["requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
+        return ["systemTranslation": systemResult, "requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
                 "localOnlyAndRedirectPolicy": "passed", "independentOCRAndTranslationCatalogs": "passed", "failureRetainsCatalogAndSelection": "passed",
                 "noAutomaticOCRModelSelection": "passed", "addressModeAndPolicyChangesInvalidateRequests": "passed", "explicitCancellation": "passed",
                 "catalogRestoredPerConnection": "passed", "inferenceTaskStateUntouched": "passed",
@@ -254,6 +255,53 @@ import AppKit
                 "fileNameTranslationAndVocabularyRetry": "passed",
                 "embeddedFilePathsSurvivePageTranslation": "passed",
                 "source": "URLProtocol fixtures and system OCR on generated pixels. No network, keychain access or external model inference."]
+    }
+
+    private static func verifySystemTranslation(directory: URL, client: EngineClient) async throws -> String {
+        let count = CatalogFixtureProtocol.count
+        let store = directory.appendingPathComponent("system-translation-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: store) }
+        let model = AppModel(storeDirectory: store, client: client, modelCredential: { _ in throw failure("系统翻译读取了密钥") })
+        try require(model.settings.translation.mode == .systemTranslation && model.translationReady, "默认系统翻译未就绪")
+        model.loadModels(for: "translation")
+        try require(model.modelLoading.isEmpty, "系统模式读取了模型列表")
+        model.settings.translation = EngineConfig(mode: .localService, model: "", instruction: "saved")
+        model.saveSettings()
+        let restored = try SettingsStore(directory: store).load()
+        try require(restored.translation.mode == .systemTranslation && restored.translation.instruction == "saved",
+                    "未配置模型的旧设置没有保留指令并启用系统翻译")
+        model.settings = restored
+        let same = try await client.translateBlocks(["Hello", "123"], source: "en", target: "en",
+                                                    config: .translation, credential: "", localOnly: true)
+        try require(same == ["Hello", "123"] && CatalogFixtureProtocol.count == count, "同语种翻译改变了原文或发出了请求")
+
+        let en = Locale.Language(identifier: "en"), zh = Locale.Language(identifier: "zh-Hans")
+        guard #available(macOS 26, *), await LanguageAvailability().status(from: en, to: zh) == .installed,
+              await LanguageAvailability().status(from: zh, to: en) == .installed else {
+            return "defaults and same-language passed; live check requires installed English and Chinese on macOS 26+"
+        }
+        for (input, target, pattern) in [("Good morning, how are you?", "zh-Hans", #"\p{Han}"#),
+                                         ("今天天气很好。", "en", "[a-zA-Z]")] {
+            model.sourceText = input
+            model.translate()
+            for _ in 0..<1500 where model.isBusy { try await Task.sleep(for: .milliseconds(10)) }
+            try require(!model.isBusy && model.error == nil && model.translatedText.range(of: pattern, options: .regularExpression) != nil &&
+                        model.translationHistory.first?.targetLanguage == target, "系统翻译方向或记录异常：\(model.error ?? model.translatedText)")
+        }
+        model.sourceLanguage = "en"; model.targetLanguage = "zh-Hans"
+        let lines = try await client.translate("Good morning!\nGood night!\n\nOpen /tmp/test.txt now.", source: "en", target: "zh-Hans",
+                                               config: .translation, credential: "", localOnly: true).components(separatedBy: "\n")
+        try require(lines.count == 4 && lines[2].isEmpty && lines[3].contains("/tmp/test.txt"), "系统翻译改变了空行或文件路径")
+        let image = try filePathFixture(lines: ["Read the second page."])
+        let overlay = try await model.translateImageInPlace(image)
+        try require(overlay.blocks.count == 1 && overlay.translatedText.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
+                    "系统取字和翻译未生成定位译文")
+        var progress: [String] = []
+        let batch = try await client.translateBlocks(["Good morning!", "123", "Good night!"], source: "auto", target: "zh-Hans",
+                                                      config: .translation, credential: "", localOnly: true) { progress = $0 }
+        try require(batch.count == 3 && progress == [batch[0], "123", ""] && batch[1] == "123" && !batch[2].isEmpty &&
+                    CatalogFixtureProtocol.count == count, "系统分段翻译顺序、进度或网络隔离异常")
+        return "passed: installed en/zh-Hans, automatic direction, history, generated image OCR and positioned translation, progress"
     }
 
     private static func verifyScreenshotOCRRouting(directory: URL, client: EngineClient, config: EngineConfig, image: CGImage) async throws {

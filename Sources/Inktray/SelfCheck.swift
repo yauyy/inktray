@@ -49,7 +49,7 @@ import Carbon
             guard try isolatedStore.load().translation.model == "fixture-model" else { throw StoreError.database }
             let legacy = Data("{\"ocr\":{\"mode\":\"systemOCR\",\"baseURL\":\"http://127.0.0.1:1234/v1\",\"model\":\"\",\"instruction\":\"\"},\"translation\":{\"mode\":\"localService\",\"baseURL\":\"http://127.0.0.1:1234/v1\",\"model\":\"preserved-model\",\"instruction\":\"\"},\"localOnly\":true}".utf8)
             let migrated = try JSONDecoder().decode(UserSettings.self,from:legacy)
-            guard migrated.translation.model == "preserved-model", migrated.shortcuts == ShortcutBinding.defaults,
+            guard migrated.translation.mode == .localService, migrated.translation.model == "preserved-model", migrated.shortcuts == ShortcutBinding.defaults,
                   migrated.captureMainToolbar, migrated.captureSideToolbar,
                   migrated.scrollCaptureAxis == .vertical, !migrated.scrollCaptureAutomaticCrop,
                   migrated.captureToolbar == CaptureToolbarConfiguration() else { throw StoreError.database }

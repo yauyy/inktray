@@ -114,8 +114,10 @@ struct TranslationView: View {
                 IconButton(symbol: model.translationPinned ? "pin.fill" : "pin", title: "窗口置顶", selected: model.translationPinned) { model.translationPinned.toggle() }
                 Menu {
                     Button("打开图片") { model.openImage() }
-                    Picker("翻译领域", selection: $model.translationDomain) {
-                        ForEach(["通用领域", "技术文档", "日常交流"], id: \.self) { Text($0).tag($0) }
+                    if model.settings.translation.mode == .localService {
+                        Picker("翻译领域", selection: $model.translationDomain) {
+                            ForEach(["通用领域", "技术文档", "日常交流"], id: \.self) { Text($0).tag($0) }
+                        }
                     }
                     Divider()
                     Button("翻译设置") { model.openSettings(.translation) }

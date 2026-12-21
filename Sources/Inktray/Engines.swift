@@ -258,8 +258,65 @@ actor EngineClient {
         return (lookupWords(stem), String(name[dot...]))
     }
 
+    private func translateSystem(_ blocks: [String], source: String, target: String,
+                                 onProgress: (@MainActor @Sendable ([String]) -> Void)? = nil) async throws -> [String] {
+        try Task.checkCancellation()
+        let target = Self.resolvedTargetLanguage(for: blocks.joined(separator: "\n"), source: source, selectedTarget: target)
+        var pending: [(index: Int, text: String, suffix: String)] = []
+        for (index, text) in blocks.enumerated() {
+            let file = Self.standaloneFileName(in: text)
+            let field = Self.standaloneFieldPayload(text, source: source, target: target, customInstruction: "")
+            let payload = file?.words ?? field ?? text
+            if !Self.isAlreadyTargetLanguage(payload, source: source, target: target) {
+                pending.append((index, payload, file.map { "（\($0.fileExtension)）" } ?? ""))
+            }
+        }
+        guard !pending.isEmpty else { return blocks }
+        let items = pending
+        var from = source
+        if source == "auto" {
+            let sample = items.map(\.text).joined(separator: "\n")
+            guard let (language, confidence) = Self.detectedTranslationLanguage(in: sample) else { return blocks }
+            from = language.rawValue
+            // Short English terms and Chinese text shared by both scripts are ambiguous.
+            if confidence < 0.6, sample.range(of: #"^[a-zA-Z\s\p{P}\d]+$"#, options: .regularExpression) != nil {
+                from = "en"
+            } else if from == "zh-Hant", sample.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) == sample {
+                from = "zh-Hans"
+            }
+        }
+        if from == target { return blocks }
+        return try await SystemTranslation.withSession(source: from, target: target) { session in
+            var results = blocks
+            for item in items { results[item.index] = "" }
+            for (position, item) in items.enumerated() {
+                var translated = ""
+                for chunk in TextChunks.split(item.text, limit: Self.translationChunkLimit) {
+                    try Task.checkCancellation()
+                    let body = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else { translated += chunk; continue }
+                    let protected = ProtectedPaths(body, enabled: true)
+                    let response = try await session.translate(protected.text)
+                    try Task.checkCancellation()
+                    guard let answer = protected.restore(in: response.targetText)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !answer.isEmpty else { throw CoreError.message("系统未返回完整译文，请分段翻译。") }
+                    translated += String(chunk.prefix(while: { $0.isWhitespace })) + answer +
+                        String(chunk.reversed().prefix(while: { $0.isWhitespace }).reversed())
+                }
+                results[item.index] = translated + item.suffix
+                if position + 1 < items.count { await onProgress?(results) }
+            }
+            return results
+        }
+    }
+
     func translate(_ input: String, source: String, target: String, config: EngineConfig, credential: String, localOnly: Bool, domain: String = "通用领域") async throws -> String {
         guard input.count <= 100_000 else { throw CoreError.message("原文超过 100,000 字符，请分次翻译。") }
+        if config.mode == .systemTranslation {
+            // Apple may insert extra paragraph breaks when given multiline text.
+            let lines = input.components(separatedBy: "\n")
+            return try await translateSystem(lines, source: source, target: target).joined(separator: "\n")
+        }
         guard !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CoreError.message("请在引擎设置中读取并选择实际模型 ID。") }
         let file = Self.standaloneFileName(in: input)
         let (promptSource, target) = Self.translationDirection(for: file?.words ?? input, source: source, selectedTarget: target)
@@ -318,6 +375,9 @@ actor EngineClient {
                          localOnly: Bool, domain: String = "通用领域",
                          onProgress: (@MainActor @Sendable ([String]) -> Void)? = nil) async throws -> [String] {
         guard !blocks.isEmpty else { return [] }
+        if config.mode == .systemTranslation {
+            return try await translateSystem(blocks, source: source, target: target, onProgress: onProgress)
+        }
         guard !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CoreError.message("请在引擎设置中读取并选择实际模型 ID。") }
         if blocks.count == 1 {
             let text = try await translate(blocks[0], source: source, target: target, config: config, credential: credential, localOnly: localOnly, domain: domain)

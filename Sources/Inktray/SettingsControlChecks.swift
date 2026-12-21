@@ -41,7 +41,27 @@ import SwiftUI
             try await settle()
             let pin = try await checkPin(model, probe, directory: directory, prefix: name)
             let ocr = try await checkOCR(model, probe, directory: directory, prefix: name)
-            appearances.append(["appearance": name, "sidebar": sidebar, "pin": pin, "OCR": ocr, "captureSettings": true])
+            model.openSettings(.translation)
+            try await settle()
+            guard model.settings.translation.mode == .systemTranslation, probe.optionalElement("settings-fetch-models") == nil else {
+                throw Failure("系统翻译默认状态或模型配置可见性错误。")
+            }
+            try await probe.picture().save(to: directory.appendingPathComponent(name + "-translation-system.png"))
+            try await probe.click("翻译方式，本地模型")
+            try await expect("切换本地翻译") { model.settings.translation.mode == .localService }
+            try await settle()
+            guard model.status != "设置已保存" else { throw Failure("切换翻译方式后仍误报设置已保存。") }
+            _ = try probe.rect("settings-fetch-models")
+            model.settings.translation.model = "local-translation"
+            try await probe.picture().save(to: directory.appendingPathComponent(name + "-translation-local.png"))
+            try await probe.click("翻译方式，系统翻译")
+            try await expect("返回系统翻译") { model.settings.translation.mode == .systemTranslation }
+            try await settle()
+            try await probe.click("settings-save-engine")
+            try await settle()
+            guard try SettingsStore(directory: store).load().translation == EngineConfig(mode: .systemTranslation, model: "local-translation")
+                else { throw Failure("系统翻译未保存或本地模型选择丢失。") }
+            appearances.append(["translation": true, "appearance": name, "sidebar": sidebar, "pin": pin, "OCR": ocr, "captureSettings": true])
         }
         // Blurring the settings window changes its keyboard focus chain. Do this
         // after the input tests, using the production window buttons for the capture.
@@ -179,7 +199,6 @@ import SwiftUI
         }
         model.loadTranslationHistory()
         model.sourceLanguage = "en"; model.targetLanguage = "zh-Hans"
-        model.settings.translation.model = "local-translation"
         model.sourceText = english; model.translatedText = chinese
         guard model.translationHistory.count == 2,
               let url = SkinResources.url("coast-preview", extension: "jpg"),

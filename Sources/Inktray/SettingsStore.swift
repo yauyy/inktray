@@ -3,13 +3,13 @@ import Security
 import CSQLite
 
 enum EngineMode: String, Codable, CaseIterable, Identifiable {
-    case systemOCR, localService
+    case systemOCR, systemTranslation, localService
     // Keep older engine settings decodable while the remote mode is disabled.
     case remoteAPI
     static let remoteUnavailableMessage = "远端 API 服务已停用，请在设置中切换到可用引擎。"
     var id: String { rawValue }
     var title: String {
-        switch self { case .systemOCR: "系统 OCR（离线）"; case .localService: "本地模型服务"; case .remoteAPI: "远端 API" }
+        switch self { case .systemOCR: "系统 OCR（离线）"; case .systemTranslation: "系统翻译"; case .localService: "本地模型服务"; case .remoteAPI: "远端 API" }
     }
 }
 
@@ -19,6 +19,7 @@ struct EngineConfig: Codable, Equatable {
     var model = ""
     var instruction = ""
     static let ocr = EngineConfig(mode: .systemOCR)
+    static let translation = EngineConfig(mode: .systemTranslation)
 }
 
 enum PinHighlightStyle: String, Codable, CaseIterable, Identifiable {
@@ -57,7 +58,7 @@ struct PinAppearance: Codable, Equatable {
 
 struct UserSettings: Codable {
     var ocr = EngineConfig.ocr
-    var translation = EngineConfig()
+    var translation = EngineConfig.translation
     var speech = TranslationSpeechSettings()
     var localOnly = true
     var appearance = "system"
@@ -104,7 +105,11 @@ struct UserSettings: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
-        translation = try c.decodeIfPresent(EngineConfig.self, forKey: .translation) ?? EngineConfig()
+        translation = try c.decodeIfPresent(EngineConfig.self, forKey: .translation) ?? .translation
+        // Earlier versions saved an empty local service even when no engine was configured.
+        if translation.mode == .localService, translation.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            translation.mode = .systemTranslation
+        }
         speech = ((try? c.decode(TranslationSpeechSettings.self, forKey: .speech)) ?? TranslationSpeechSettings()).normalized
         localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? true
         appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? "system"

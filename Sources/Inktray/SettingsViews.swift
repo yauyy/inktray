@@ -11,7 +11,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .shortcuts: "点击快捷键框，再按下想使用的组合键。"
         case .ocr: "截图取字会复制文字。也可以在翻译窗口取字，直接填入原文。"
-        case .translation: "连接 LM Studio 等本地模型服务。"
+        case .translation: "默认使用 macOS 系统翻译，也可连接本地模型。"
         default: nil
         }
     }
@@ -480,6 +480,13 @@ struct EngineSettingsCard: View {
     let key: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var isOCR: Bool { key == "ocr" }
+    private var systemMode: EngineMode { isOCR ? .systemOCR : .systemTranslation }
+    private var methodTitle: String { isOCR ? "识别方式" : "翻译方式" }
+    private var systemTitle: String { isOCR ? "系统识别" : "系统翻译" }
+    private var methodDetail: String {
+        if isOCR { return config.mode == .systemOCR ? "使用 macOS 在本机识别，无需配置" : "需要支持图像输入的模型" }
+        return config.mode == .systemTranslation ? "首次使用时按提示下载语言包，之后可离线翻译" : "连接 LM Studio 等本地模型服务"
+    }
     private var loadingModels: Bool { model.modelLoading.contains(key) }
     private var modelIDs: [String] {
         var seen = Set<String>()
@@ -489,24 +496,19 @@ struct EngineSettingsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppStyle.Space.lg) {
-            if config.mode == .remoteAPI || (!isOCR && config.mode != .localService) {
+            if config.mode == .remoteAPI {
                 SettingsCard {
-                    SettingRow(title: "切换引擎", detail: config.mode == .remoteAPI ? EngineMode.remoteUnavailableMessage : "") {
-                        Button(isOCR ? "使用系统识别" : "使用本地模型") {
-                            let mode: EngineMode = isOCR ? .systemOCR : .localService
-                            if config.mode == .remoteAPI {
-                                config = EngineConfig(mode: mode, instruction: config.instruction)
-                            } else {
-                                config.mode = mode
-                            }
+                    SettingRow(title: "切换引擎", detail: EngineMode.remoteUnavailableMessage) {
+                        Button("使用" + systemTitle) {
+                            config = EngineConfig(mode: systemMode, instruction: config.instruction)
                         }.appActionButton()
                     }
                 }
-            } else if isOCR {
+            } else {
                 SettingsCard {
-                    SettingRow(title: "识别方式", detail: config.mode == .systemOCR ? "使用 macOS 在本机识别，无需配置" : "需要支持图像输入的模型") {
-                        SettingsTabs(title: "识别方式", selection: $config.mode, options: [
-                            SettingsTab(value: .systemOCR, title: "系统识别"),
+                    SettingRow(title: methodTitle, detail: methodDetail) {
+                        SettingsTabs(title: methodTitle, selection: $config.mode, options: [
+                            SettingsTab(value: systemMode, title: systemTitle),
                             SettingsTab(value: .localService, title: "本地模型")
                         ])
                     }
