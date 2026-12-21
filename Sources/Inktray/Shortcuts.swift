@@ -4,11 +4,11 @@ import SwiftUI
 import InktrayCore
 
 enum ShortcutAction: String, CaseIterable, Identifiable {
-    case capture, translation, captureOCR, captureTranslation, display, screenColor, captureHistory
+    case capture, translation, captureOCR, captureTranslation, display, screenColor, captureHistory, clearRecordingAnnotations
     var id: String { rawValue }
     var number: UInt32 { UInt32(Self.allCases.firstIndex(of: self)! + 1) }
-    var title: String { switch self { case .capture: "截图"; case .translation: "文字翻译"; case .captureOCR: "截图取字"; case .captureTranslation: "截图翻译"; case .display: "显示器截图"; case .screenColor: "屏幕取色"; case .captureHistory: "截图历史" } }
-    var detail: String { switch self { case .capture: "框选后直接标注、复制或保存"; case .translation: "唤出独立翻译窗口"; case .captureOCR: "识别截图文字并复制到剪贴板"; case .captureTranslation: "框选完成后识别并翻译"; case .display: "截取鼠标所在显示器"; case .screenColor: "点击屏幕上的颜色并复制色值"; case .captureHistory: "打开历史并搜索截图中的文字" } }
+    var title: String { switch self { case .capture: "截图"; case .translation: "文字翻译"; case .captureOCR: "截图取字"; case .captureTranslation: "截图翻译"; case .display: "显示器截图"; case .screenColor: "屏幕取色"; case .captureHistory: "截图历史"; case .clearRecordingAnnotations: "录屏清空标注" } }
+    var detail: String { switch self { case .capture: "框选后直接标注、复制或保存"; case .translation: "唤出独立翻译窗口"; case .captureOCR: "识别截图文字并复制到剪贴板"; case .captureTranslation: "框选完成后识别并翻译"; case .display: "截取鼠标所在显示器"; case .screenColor: "点击屏幕上的颜色并复制色值"; case .captureHistory: "打开历史并搜索截图中的文字"; case .clearRecordingAnnotations: "仅录制或暂停时生效，保留遮挡和编号进度" } }
 }
 struct ShortcutBinding: Codable, Equatable, Hashable {
     var keyCode: UInt32
@@ -17,7 +17,12 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
     var display: String {
         (modifiers & UInt32(controlKey) != 0 ? "⌃" : "") + (modifiers & UInt32(optionKey) != 0 ? "⌥" : "") + (modifiers & UInt32(shiftKey) != 0 ? "⇧" : "") + (modifiers & UInt32(cmdKey) != 0 ? "⌘" : "") + key
     }
-    static let defaults: [String: Self] = ["capture": .init(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(cmdKey|shiftKey), key: "1"), "translation": .init(keyCode: UInt32(kVK_ANSI_2), modifiers: UInt32(cmdKey|shiftKey), key: "2")]
+    static let recordingClear = Self(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | cmdKey), key: "K")
+    static let defaults: [String: Self] = [
+        "capture": .init(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(cmdKey | shiftKey), key: "1"),
+        "translation": .init(keyCode: UInt32(kVK_ANSI_2), modifiers: UInt32(cmdKey | shiftKey), key: "2"),
+        ShortcutAction.clearRecordingAnnotations.rawValue: recordingClear
+    ]
     static func validate(_ bindings: [String: Self]) throws {
         var used = Set<String>()
         for action in ShortcutAction.allCases {
@@ -44,6 +49,11 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
     nonisolated private static let signature: OSType = 0x494E4B54
     private(set) var bindings: [String: ShortcutBinding] = [:]
     private var suspended = false
+    private var recordingActive = false
+    var recordingClearBinding: ShortcutBinding? {
+        let key = ShortcutAction.clearRecordingAnnotations.rawValue
+        return references[key] == nil ? nil : bindings[key]
+    }
     func install() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
@@ -103,22 +113,46 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
         menuObserver = nil
         trackingMenu = nil
     }
-    func apply(_ proposed: [String: ShortcutBinding]) throws {
+    func apply(_ proposed: [String: ShortcutBinding], checking action: ShortcutAction? = nil) throws {
         try ShortcutBinding.validate(proposed)
         guard handler != nil else { throw CoreError.message("无法安装全局快捷键监听，请重新打开应用。") }
         let previous = bindings
         clear(); bindings = proposed
-        do { try registerAll(); suspended = false }
+        do {
+            try registerAll()
+            if action == .clearRecordingAnnotations && !recordingActive {
+                // Test a user-selected combination without reserving it outside recording.
+                try register(.clearRecordingAnnotations)
+                unregisterRecordingClear()
+            }
+            suspended = false
+        }
         catch { clear(); bindings = previous; do { try registerAll() } catch { onFailure?("原快捷键恢复失败：\(error.localizedDescription)") }; throw error }
     }
-    private func registerAll() throws {
-        for action in ShortcutAction.allCases {
-            guard let b = bindings[action.rawValue] else { continue }
-            var reference: EventHotKeyRef?
-            let result = RegisterEventHotKey(b.keyCode, b.modifiers, EventHotKeyID(signature: Self.signature, id: action.number), GetApplicationEventTarget(), 0, &reference)
-            guard result == noErr, let reference else { throw CoreError.message("\(b.display) 已被其他应用占用，未保存更改。请换一个组合键。") }
-            references[action.rawValue] = reference
+    func setRecordingActive(_ active: Bool) {
+        guard active != recordingActive else { return }
+        recordingActive = active
+        guard active else { unregisterRecordingClear(); return }
+        guard !suspended, handler != nil else { return }
+        do { try register(.clearRecordingAnnotations) }
+        catch { onFailure?(error.localizedDescription) }
+    }
+    private func unregisterRecordingClear() {
+        if let reference = references.removeValue(forKey: ShortcutAction.clearRecordingAnnotations.rawValue) {
+            UnregisterEventHotKey(reference)
         }
+    }
+    private func registerAll() throws {
+        for action in ShortcutAction.allCases where action != .clearRecordingAnnotations || recordingActive {
+            try register(action)
+        }
+    }
+    private func register(_ action: ShortcutAction) throws {
+        guard let b = bindings[action.rawValue] else { return }
+        var reference: EventHotKeyRef?
+        let result = RegisterEventHotKey(b.keyCode, b.modifiers, EventHotKeyID(signature: Self.signature, id: action.number), GetApplicationEventTarget(), 0, &reference)
+        guard result == noErr, let reference else { throw CoreError.message("\(b.display) 已被其他应用占用，请换一个组合键。") }
+        references[action.rawValue] = reference
     }
     func suspend(_ flag: Bool) {
         if flag && !suspended { clear(); suspended = true }

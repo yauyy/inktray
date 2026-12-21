@@ -107,8 +107,7 @@ enum ScreenshotOCRDestination {
     var pinImage: ((CGImage, CGRect) -> PinnedImageController?)?
     var onNavigate: (() -> Void)?
     var onPinChanged: ((Bool) -> Void)?
-    var applyShortcuts: (([String: ShortcutBinding]) throws -> Void)?
-    var suspendShortcuts: ((Bool) -> Void)?
+    let shortcuts = GlobalShortcuts()
     var onSettingsChanged: (() -> Void)?
     let captureHistory = CaptureHistory()
     var showCaptureHistory: (() -> Void)?
@@ -290,6 +289,7 @@ enum ScreenshotOCRDestination {
                 controller.disableCloseConfirmation = { [weak self] in self?.disablePinCloseConfirmation() }
                 controller.shouldConfirmDiscard = { [weak self] in self?.settings.confirmBeforeDiscardingRecording ?? true }
                 controller.disableDiscardConfirmation = { [weak self] in self?.disableRecordingDiscardConfirmation() }
+                controller.shortcuts = shortcuts
                 recordingController = controller
                 controller.onClose = { [weak self, weak controller] in
                     guard let self, let controller else { return }
@@ -787,14 +787,13 @@ enum ScreenshotOCRDestination {
         var proposed = old; proposed[action.rawValue] = binding
         do {
             try ShortcutBinding.validate(proposed)
-            guard let applyShortcuts else { throw CoreError.message("全局快捷键服务尚未就绪。") }
-            try applyShortcuts(proposed)
+            try shortcuts.apply(proposed, checking: action)
             guard let store else { throw StoreError.database }
             var updated = settings; updated.shortcuts = proposed
             try store.save(updated); settings = updated
             shortcutFailure = false; shortcutMessage = "\(action.title)：\(binding == nil ? "已清除" : "已注册并保存")"
         } catch {
-            try? applyShortcuts?(old); shortcutFailure = true; shortcutMessage = error.localizedDescription
+            try? shortcuts.apply(old); shortcutFailure = true; shortcutMessage = error.localizedDescription
         }
     }
     func swapLanguages() {

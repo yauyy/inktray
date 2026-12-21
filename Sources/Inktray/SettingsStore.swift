@@ -100,8 +100,9 @@ struct UserSettings: Codable {
     var confirmBeforeClosingPins = true
     var confirmBeforeDiscardingRecording = true
     var shortcuts = ShortcutBinding.defaults
+    private var shortcutDefaultsVersion = 1
     init() {}
-    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, smartPrivacyEnabled, captureHistoryEnabled, captureHistoryDays, captureToolbarSkin, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
+    enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, smartPrivacyEnabled, captureHistoryEnabled, captureHistoryDays, captureToolbarSkin, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, shortcutDefaultsVersion, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
@@ -140,6 +141,12 @@ struct UserSettings: Codable {
         scrollCaptureAxis = try c.decodeIfPresent(ScrollCaptureAxis.self, forKey: .scrollCaptureAxis) ?? .vertical
         scrollCaptureAutomaticCrop = try c.decodeIfPresent(Bool.self, forKey: .scrollCaptureAutomaticCrop) ?? false
         shortcuts = try c.decodeIfPresent([String: ShortcutBinding].self, forKey: .shortcuts) ?? ShortcutBinding.defaults
+        // A missing key in newer settings means the user explicitly cleared it.
+        let clear = ShortcutBinding.recordingClear
+        if !c.contains(.shortcutDefaultsVersion), shortcuts[ShortcutAction.clearRecordingAnnotations.rawValue] == nil,
+           !shortcuts.values.contains(where: { $0.keyCode == clear.keyCode && $0.modifiers == clear.modifiers }) {
+            shortcuts[ShortcutAction.clearRecordingAnnotations.rawValue] = clear
+        }
         pinAppearance = (try c.decodeIfPresent(PinAppearance.self, forKey: .pinAppearance) ?? PinAppearance()).normalized
         confirmBeforeClosingPins = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeClosingPins) ?? true
         confirmBeforeDiscardingRecording = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDiscardingRecording) ?? true

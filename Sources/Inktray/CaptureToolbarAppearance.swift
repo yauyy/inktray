@@ -131,6 +131,7 @@ enum CaptureButtonRole {
 
 struct CaptureChromeButton: View {
     let symbol: String, title: String
+    var help: String?
     var role: CaptureButtonRole = .action
     var text: String?
     var targetSize: CGFloat = AppStyle.Size.iconButton
@@ -148,7 +149,7 @@ struct CaptureChromeButton: View {
             .contentShape(Rectangle())
         }
         .captureToolbarButton(role: role)
-        .help(title).accessibilityLabel(title)
+        .help(help ?? title).accessibilityLabel(title)
     }
 }
 

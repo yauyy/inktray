@@ -68,7 +68,20 @@ import Vision
         settings.showsCursor = false
         settings.fps = .fps24
         let controller = RecordingController(region: region, annotationDocument: document, options: settings, toolbarSkin: skin)
-        defer { controller.closeForApplicationTermination() }
+        let checkShortcut = checkMask && CommandLine.arguments.contains("--check-clear-shortcut")
+        let shortcuts = GlobalShortcuts()
+        if checkShortcut {
+            controller.shortcuts = shortcuts
+            shortcuts.onAction = { [weak controller] action in
+                if action == .clearRecordingAnnotations { controller?.clearAnnotations() }
+            }
+            shortcuts.install()
+        }
+        defer { controller.closeForApplicationTermination(); shortcuts.stop() }
+        if checkShortcut {
+            try shortcuts.apply([ShortcutAction.clearRecordingAnnotations.rawValue: .recordingClear])
+            guard shortcuts.registeredCount == 0 else { throw failure("准备录制时占用了清屏快捷键。") }
+        }
         controller.show()
         var results: [[String: Any]] = []
         var measuredControls: [String: [String: CGFloat]] = [:]
@@ -196,6 +209,14 @@ import Vision
         guard document.marks.contains(where: { $0.tool == .mosaic }) == checkMask else {
             throw failure("清空标注改变了已有遮挡。")
         }
+        if checkShortcut {
+            document.undo()
+            guard document.marks.last?.text == "1" else { throw failure("无法撤销第一次清屏。") }
+            try await clearByShortcut(controller, directory: directory)
+            guard document.nextNumber == 2, document.marks.map(\.tool) == [.mosaic] else {
+                throw failure("快捷键清屏后序号或遮挡异常。")
+            }
+        }
         try click("第二个序号", in: canvas, at: center)
         try await wait("清空后放置序号 2", controller) { document.marks.last?.text == "2" }
         try click("涂抹", in: primary)
@@ -227,7 +248,8 @@ import Vision
         if let largest = shifts.max(), largest > 1 {
             throw failure("暂停时录制控件横移 \(largest) pt，切换前 \(beforePause)，切换后 \(afterPause)。")
         }
-        try click("清空标注", in: primary)
+        if checkShortcut { try await clearByShortcut(controller, directory: directory) }
+        else { try click("清空标注", in: primary) }
         try await wait("暂停期间清空序号", controller) {
             document.nextNumber == 3 && !document.marks.contains { $0.tool == .number }
         }
@@ -243,6 +265,7 @@ import Vision
               preview.frame.equalTo(rect), artifact.duration > 0, artifact.frameCount > 0 else {
             throw failure("原位预览位置或生成的录制片段异常。")
         }
+        guard shortcuts.registeredCount == 0 else { throw failure("录制结束后仍占用清屏快捷键。") }
         try await documentStage("preview", title: "录制预览工具栏")
         guard let playback = window("录制预览工具栏") else { throw failure("缺少回放控制。") }
         if controller.isPreviewPlaying {
@@ -263,10 +286,42 @@ import Vision
         guard error < 0.06 else { throw failure("回读视频与自有底图不符，颜色均差 \(error)。") }
         try save(first, to: directory.appendingPathComponent(name + "-decoded-frame.png"))
         return ["name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
+                "verifiedClearShortcutWithAnotherAppActive": checkShortcut,
                 "mouseHitAndNumberAfterClear": "passed: WindowServer hit checks and local mouse events",
                 "toolbarSkin": skin.rawValue, "appearance": NSApp.effectiveAppearance.name.rawValue, "positionsBeforePause": beforePause, "positionsAfterPause": afterPause,
                 "inheritedMaskVerifiedBeforeStartAndAtFrameZero": checkMask,
                 "decodedFixtureRGBError": error, "previewBounds": NSStringFromRect(preview.frame)]
+    }
+
+    private static func clearByShortcut(_ controller: RecordingController, directory: URL) async throws {
+        guard CGPreflightPostEventAccess(), let binary = Bundle.main.executableURL else {
+            throw failure("快捷键实测需要已有的事件投递权限。")
+        }
+        let helper = Process()
+        helper.executableURL = binary
+        helper.arguments = ["--capture-appearance-source", "--output", directory.appendingPathComponent(UUID().uuidString).path]
+        try helper.run()
+        defer {
+            if helper.isRunning { helper.terminate(); helper.waitUntilExit() }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        try await wait("辅助程序前置", controller) {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == helper.processIdentifier
+        }
+        guard helper.isRunning, controller.shortcuts?.recordingClearBinding == .recordingClear else {
+            throw failure("默认清屏快捷键未注册。")
+        }
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(ShortcutBinding.recordingClear.keyCode), keyDown: down)
+            event?.flags = [.maskControl, .maskCommand]
+            event?.post(tap: .cghidEventTap)
+        }
+        try await wait("后台快捷键清屏", controller) {
+            controller.annotationDocument?.marks.contains { $0.tool == .number } == false
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == helper.processIdentifier else {
+            throw failure("快捷键清屏抢走了前台焦点。")
+        }
     }
 
     private static func verifyBlackMask(_ image: CGImage) throws {

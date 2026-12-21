@@ -28,6 +28,7 @@ import UniformTypeIdentifiers
     @Published private(set) var isSelectedPin = false
     @Published private(set) var pinAppearance: PinAppearance
     @Published private(set) var toolbarSkin: CaptureSkin
+    weak var shortcuts: GlobalShortcuts?
     var onClose: (() -> Void)?
     var onReselect: (() -> Void)?
     var onPin: (() -> Void)?
@@ -424,6 +425,7 @@ import UniformTypeIdentifiers
 
     private func updatePresentation() {
         guard !isClosed else { return }
+        shortcuts?.setRecordingActive(canAnnotate)
         if session.state == .finished, let artifact = session.artifact {
             if previewPanel == nil { showPreview(artifact) }
         } else {
@@ -638,6 +640,8 @@ import UniformTypeIdentifiers
     }
 
     private func closeAnnotationPanels() {
+        shortcuts?.setRecordingActive(false)
+        shortcuts = nil
         for panel in [annotationPanel, annotationOptionsPanel].compactMap({ $0 }) {
             panel.delegate = nil; panel.controller = nil; panel.close(); panel.contentView = nil
         }

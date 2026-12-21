@@ -80,6 +80,30 @@ import Carbon
             guard conflictRejected, shortcutManager.bindings[colorShortcut] == combination, shortcutManager.registeredCount == 1 else { throw StoreError.database }
             shortcutManager.suspend(true); guard shortcutManager.registeredCount == 0 else { throw StoreError.database }; shortcutManager.suspend(false)
             guard shortcutManager.registeredCount == 1 else { throw StoreError.database }
+            let clearKey = ShortcutAction.clearRecordingAnnotations.rawValue
+            let oldSettings = try JSONDecoder().decode(UserSettings.self, from: Data(#"{"shortcuts":{}}"#.utf8))
+            guard oldSettings.shortcuts == [clearKey: .recordingClear] else { throw StoreError.database }
+            let oldConflict = try JSONEncoder().encode(["shortcuts": ["capture": ShortcutBinding.recordingClear]])
+            guard try JSONDecoder().decode(UserSettings.self, from: oldConflict).shortcuts[clearKey] == nil else {
+                throw StoreError.database
+            }
+            settings.shortcuts[clearKey] = nil
+            try isolatedStore.save(settings)
+            guard try isolatedStore.load().shortcuts[clearKey] == nil else { throw StoreError.database }
+            conflictRejected = false
+            do { try shortcutManager.apply([clearKey: occupied], checking: .clearRecordingAnnotations) }
+            catch { conflictRejected = true }
+            guard conflictRejected, shortcutManager.registeredCount == 1 else { throw StoreError.database }
+            try shortcutManager.apply([clearKey: combination], checking: .clearRecordingAnnotations)
+            guard shortcutManager.registeredCount == 0 else { throw StoreError.database }
+            shortcutManager.setRecordingActive(true)
+            guard shortcutManager.recordingClearBinding == combination else { throw StoreError.database }
+            shortcutManager.suspend(true)
+            guard shortcutManager.registeredCount == 0 else { throw StoreError.database }
+            shortcutManager.suspend(false)
+            guard shortcutManager.recordingClearBinding == combination else { throw StoreError.database }
+            shortcutManager.setRecordingActive(false)
+            guard shortcutManager.registeredCount == 0 else { throw StoreError.database }
             let model = AppModel(storeDirectory:directory.appendingPathComponent("ui-database")); model.setImage(restored); model.page = .home
             render(NSHostingView(rootView:TranslationView(model:model)),size:CGSize(width:740,height:440),to:directory.appendingPathComponent("translation.png"))
             model.settingsSection = .shortcuts

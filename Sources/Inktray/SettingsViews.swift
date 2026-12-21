@@ -387,7 +387,7 @@ struct PreferencesView: View {
                 ForEach(ShortcutAction.allCases) { action in
                     SettingRow(title: action.title, detail: action.detail) {
                         HStack(spacing: AppStyle.Space.sm) {
-                            ShortcutRecorder(binding:model.settings.shortcuts[action.rawValue],onRecord:{ model.updateShortcut(action,binding:$0) },onRecording:{ model.suspendShortcuts?($0) })
+                            ShortcutRecorder(binding:model.settings.shortcuts[action.rawValue],onRecord:{ model.updateShortcut(action,binding:$0) },onRecording:{ model.shortcuts.suspend($0) })
                                 .frame(width: 200, height: AppStyle.Size.control)
                             Button { model.updateShortcut(action,binding:nil) } label: {
                                 InterfaceIcon(symbol: "xmark.circle", size: 15).foregroundStyle(.secondary)

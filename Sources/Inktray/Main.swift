@@ -272,7 +272,7 @@ enum AppVersion {
     private var editorWindow: NSWindow!
     private var historyWindow: NSWindow?
     private var statusItem: NSStatusItem!
-    private let shortcuts = GlobalShortcuts()
+    private var shortcuts: GlobalShortcuts { model.shortcuts }
     private let transientFeedback = TransientFeedback()
     private let screenCapturePermissionGuide = ScreenCapturePermissionGuide()
     private var editorObservation: AnyCancellable?
@@ -352,8 +352,6 @@ enum AppVersion {
             self.pendingUpdate = update
             NSApp.terminate(nil)
         }
-        model.applyShortcuts = { [weak self] bindings in try self?.shortcuts.apply(bindings) }
-        model.suspendShortcuts = { [weak self] in self?.shortcuts.suspend($0) }
         model.onSettingsChanged = { [weak self] in
             guard let self else { return }
             self.applyAppearance(); self.pins.updateAppearance(self.model.settings.pinAppearance)
@@ -367,6 +365,7 @@ enum AppVersion {
             switch action {
             case .capture: model.captureRegion(preserving: shortcuts.trackingMenu)
             case .captureHistory: showCaptureHistory()
+            case .clearRecordingAnnotations: model.recordingController?.clearAnnotations()
             case .translation:
                 if NSApp.isHidden { NSApp.unhide(nil) }
                 if translationWindow.isMiniaturized { translationWindow.deminiaturize(nil) }
