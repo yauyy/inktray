@@ -161,13 +161,44 @@ import Vision
         try await press("开始录制", in: primary)
         try await wait("开始录制", controller) { controller.session.state == .recording && !controller.isWorking }
         try await documentStage("recording")
-        try await press("画笔", in: primary)
+        try click("画笔", in: primary)
         try await wait("展示画笔选项", controller) { document.tool == .pen && window("录制标注选项") != nil }
         guard let options = window("录制标注选项") else { throw failure("画笔选项没有可见窗口。") }
-        try await press(NSColor.systemBlue.accessibilityName, in: options)
+        try await settle()
+        try click(NSColor.systemBlue.accessibilityName, in: options)
         try await wait("选中蓝色画笔", controller) { document.color == .systemBlue }
         try await documentStage("pen", secondary: true)
-        try await press("涂抹", in: primary)
+        try click("序号", in: primary)
+        try await wait("选中序号", controller) { document.tool == .number }
+        try await settle()
+        guard let canvas = window("录制标注画布"), !canvas.ignoresMouseEvents else {
+            throw failure("序号工具未启用录制标注画布。")
+        }
+        let center = CGPoint(x: canvas.frame.width / 2, y: canvas.frame.height / 2)
+        try click("第一个序号", in: canvas, at: center)
+        try await wait("放置序号 1", controller) { document.marks.last?.text == "1" }
+        if name == "glass-center", let root = primary.contentView {
+            // A toolbar over the active drawing surface must still receive the click.
+            let button = try CaptureSkinChecks.controlCenter("清空标注", in: root, window: primary)
+            let point = primary.convertPoint(toScreen: button)
+            controller.dragToolbar(CGPoint(x: rect.midX - point.x, y: point.y - rect.midY), beginning: true)
+            try await settle()
+            guard rect.contains(primary.convertPoint(toScreen: button)) else { throw failure("清空按钮未移入录制选区。") }
+        }
+        try click("清空标注", in: primary)
+        try await wait("清空标注并保留序号进度", controller) {
+            !document.marks.contains { $0.tool == .number } && document.nextNumber == 2
+        }
+        if name == "glass-center" {
+            controller.resetToolbarPosition()
+            try await settle()
+        }
+        guard document.marks.contains(where: { $0.tool == .mosaic }) == checkMask else {
+            throw failure("清空标注改变了已有遮挡。")
+        }
+        try click("第二个序号", in: canvas, at: center)
+        try await wait("清空后放置序号 2", controller) { document.marks.last?.text == "2" }
+        try click("涂抹", in: primary)
         try await wait("切换涂抹工具", controller) { document.tool == .mosaic }
         try await documentStage("mosaic", secondary: true)
         if CommandLine.arguments.contains("--glass-options-only") {
@@ -186,7 +217,7 @@ import Vision
             try await press("glass-choice-涂抹效果-模糊", in: popup)
             try await wait("确认录制效果后收起下拉", controller) { document.obscureStyle == .blur && !popup.isVisible }
         }
-        try await press("暂停录制", in: primary)
+        try click("暂停录制", in: primary)
         try await wait("录制暂停", controller) { controller.session.state == .paused && !controller.isWorking }
         try await documentStage("paused", secondary: true)
         guard let beforePause = measuredControls["mosaic"], let afterPause = measuredControls["paused"] else {
@@ -196,7 +227,11 @@ import Vision
         if let largest = shifts.max(), largest > 1 {
             throw failure("暂停时录制控件横移 \(largest) pt，切换前 \(beforePause)，切换后 \(afterPause)。")
         }
-        try await press("继续录制", in: primary)
+        try click("清空标注", in: primary)
+        try await wait("暂停期间清空序号", controller) {
+            document.nextNumber == 3 && !document.marks.contains { $0.tool == .number }
+        }
+        try click("继续录制", in: primary)
         try await wait("恢复录制", controller) { controller.session.state == .recording && !controller.isWorking }
         try await press("选择", in: primary)
         try await wait("关闭画笔选项", controller) { document.tool == .select && window("录制标注选项") == nil }
@@ -228,6 +263,7 @@ import Vision
         guard error < 0.06 else { throw failure("回读视频与自有底图不符，颜色均差 \(error)。") }
         try save(first, to: directory.appendingPathComponent(name + "-decoded-frame.png"))
         return ["name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
+                "mouseHitAndNumberAfterClear": "passed: WindowServer hit checks and local mouse events",
                 "toolbarSkin": skin.rawValue, "appearance": NSApp.effectiveAppearance.name.rawValue, "positionsBeforePause": beforePause, "positionsAfterPause": afterPause,
                 "inheritedMaskVerifiedBeforeStartAndAtFrameZero": checkMask,
                 "decodedFixtureRGBError": error, "previewBounds": NSStringFromRect(preview.frame)]
@@ -279,6 +315,25 @@ import Vision
             return positions
         }
         throw failure("无法在实拍操作栏中识别录制计时数字。")
+    }
+
+    // AXPress bypasses WindowServer, so it succeeds even if a click would
+    // pass through the toolbar. Route events only to our own verified window.
+    private static func click(_ label: String, in window: NSWindow, at point: CGPoint? = nil) throws {
+        guard let root = window.contentView else { throw failure("按钮容器未就绪。") }
+        let location = try point ?? CaptureSkinChecks.controlCenter(label, in: root, window: window)
+        let screenPoint = window.convertPoint(toScreen: location)
+        guard NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == window.windowNumber else {
+            throw failure("「\(label)」点击位置未命中「\(window.title)」。")
+        }
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
+                throw failure("无法生成「\(label)」鼠标事件。")
+            }
+            window.sendEvent(event)
+        }
     }
 
     private static func press(_ label: String, in window: NSWindow) async throws {

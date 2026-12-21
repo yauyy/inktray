@@ -10,10 +10,15 @@ enum ScrollCaptureAxis: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 struct ScrollCaptureLimits: Sendable {
-    var maxEdge = 50_000
-    var maxPixels: Int64 = 100_000_000
-    var maxDiskBytes: Int64 = 512 * 1024 * 1024
-    var maxSegments = 256
+    var maxEdge = 100_000
+    var maxPixels: Int64 = 200_000_000
+    var maxDiskBytes: Int64 = 1024 * 1024 * 1024
+    var maxSegments = 1024
+
+    func allows(width: Int, height: Int) -> Bool {
+        width > 0 && height > 0 && max(width, height) <= maxEdge &&
+            Int64(width) * Int64(height) <= maxPixels
+    }
 }
 
 enum ScrollCaptureError: LocalizedError {
@@ -315,8 +320,7 @@ actor ScrollCaptureEngine {
         if cancelled { throw CancellationError() }
     }
     private func checkSize(width: Int, height: Int) throws {
-        guard width > 0, height > 0, max(width, height) <= limits.maxEdge,
-              Int64(width) * Int64(height) <= limits.maxPixels else {
+        guard limits.allows(width: width, height: height) else {
             throw ScrollCaptureError.message("长图已达到像素上限（最长边 \(limits.maxEdge) px、\(limits.maxPixels / 1_000_000) MP），请结束并保存当前结果。")
         }
     }

@@ -39,9 +39,14 @@ enum CaptureImageOutput {
 }
 
 enum ImageExport {
+    static func supportsJPEG(_ image: CGImage) -> Bool {
+        max(image.width, image.height) <= Int(UInt16.max)
+    }
+
     static func encoded(_ image: CGImage, jpeg: Bool) -> Data? {
         var source = image
         if jpeg {
+            guard supportsJPEG(image) else { return nil }
             // JPEG has no alpha: round corners use a white matte rather than black.
             guard let c = CGContext(data: nil, width: image.width, height: image.height,
                                     bitsPerComponent: 8, bytesPerRow: 0,

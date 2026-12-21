@@ -225,7 +225,8 @@ struct AnnotationDefaults: Equatable {
         return true
     }
 
-    var nextNumber: Int { (marks.filter { $0.tool == .number }.compactMap { Int($0.text) }.max() ?? 0) + 1 }
+    private var numberBase = 0
+    var nextNumber: Int { (marks.filter { $0.tool == .number }.compactMap { Int($0.text) }.max() ?? numberBase) + 1 }
     func makeMark(at point: CGPoint, pixelScale: CGFloat = 1) -> ImageMark {
         var mark = ImageMark(tool: tool, points: [point, point], color: color, width: (tool == .mosaic ? brushSize : lineWidth) * pixelScale)
         mark.widthScale = pixelScale
@@ -238,13 +239,18 @@ struct AnnotationDefaults: Equatable {
     }
     var onMutation: (() -> Void)?
     @Published var commitPendingText: (() -> Void)?
-    private var undoStates: [(CGImage, [ImageMark])] = []
-    private var redoStates: [(CGImage, [ImageMark])] = []
+    private typealias EditState = (image: CGImage, marks: [ImageMark], numberBase: Int)
+    private var editState: EditState {
+        get { (image, marks, numberBase) }
+        set { (image, marks, numberBase) = newValue }
+    }
+    private var undoStates: [EditState] = []
+    private var redoStates: [EditState] = []
     var canUndo: Bool { !undoStates.isEmpty }
     var canRedo: Bool { !redoStates.isEmpty }
     var size: CGSize { CGSize(width: image.width, height: image.height) }
     init(image: CGImage) { self.image = image }
-    private func snapshot() { endLiveAdjustment(); undoStates.append((image, marks)); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
+    private func snapshot() { endLiveAdjustment(); undoStates.append(editState); if undoStates.count > 100 { undoStates.removeFirst() }; redoStates.removeAll() }
     private func changed() { revision += 1; onMutation?() }
     func append(_ mark: ImageMark) { append(contentsOf: [mark]) }
     func append(contentsOf additions: [ImageMark]) {
@@ -253,8 +259,18 @@ struct AnnotationDefaults: Equatable {
     }
     func replace(_ mark: ImageMark) { guard let index = marks.firstIndex(where: { $0.id == mark.id }) else { return }; snapshot(); marks[index] = mark; changed() }
     func remove(id: UUID) { guard marks.contains(where: { $0.id == id }) else { return }; snapshot(); marks.removeAll { $0.id == id }; changed() }
-    func undo() { commitPendingText?(); endLiveAdjustment(); guard let state = undoStates.popLast() else { return }; redoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
-    func redo() { commitPendingText?(); endLiveAdjustment(); guard let state = redoStates.popLast() else { return }; undoStates.append((image, marks)); image = state.0; marks = state.1; changed() }
+    func undo() { commitPendingText?(); endLiveAdjustment(); guard let state = undoStates.popLast() else { return }; redoStates.append(editState); editState = state; changed() }
+    func redo() { commitPendingText?(); endLiveAdjustment(); guard let state = redoStates.popLast() else { return }; undoStates.append(editState); editState = state; changed() }
+
+    // Clearing a presentation must not expose masked content in subsequent frames.
+    func clearRecordingMarks() {
+        let masks = marks.filter { $0.tool == .mosaic || $0.tool == .redact }
+        guard masks.count != marks.count else { return }
+        snapshot()
+        numberBase = nextNumber - 1
+        marks = masks
+        changed()
+    }
     func crop(_ rect: CGRect) {
         guard let cropped = flattened(in: rect), cropped.width >= 2, cropped.height >= 2 else { return }
         snapshot(); image = cropped; marks.removeAll(); changed()
@@ -272,14 +288,15 @@ struct AnnotationDefaults: Equatable {
         }
         image = replacement
         if offset != .zero { marks = shifted(marks) }
-        undoStates = undoStates.map { (replacement, shifted($0.1)) }
-        redoStates = redoStates.map { (replacement, shifted($0.1)) }
+        undoStates = undoStates.map { (replacement, shifted($0.marks), $0.numberBase) }
+        redoStates = redoStates.map { (replacement, shifted($0.marks), $0.numberBase) }
     }
     func resetAnnotations(on background: CGImage) {
         endLiveAdjustment()
         image = background
         undoStates.removeAll()
         redoStates.removeAll()
+        numberBase = 0
         marks.removeAll()
         changed()
     }
@@ -590,8 +607,8 @@ import SwiftUI
     override func draw(_ dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill(); dirtyRect.fill()
         if !scrollCapture {
-            let factor = min((bounds.width-40)/document.size.width, (bounds.height-150)/document.size.height, 1)
-            let size = CGSize(width: document.size.width * max(0.01, factor), height: document.size.height * max(0.01, factor))
+            let factor = min(max(1, bounds.width-40)/document.size.width, max(1, bounds.height-150)/document.size.height, 1)
+            let size = CGSize(width: document.size.width * factor, height: document.size.height * factor)
             fittedRect = CGRect(x: (bounds.width-size.width)/2, y: (bounds.height-100-size.height)/2, width: size.width, height: size.height)
         }
         let resizedShape = shapeResize.draft(in: document)
@@ -603,7 +620,7 @@ import SwiftUI
         if let current, current.tool != .crop { marks.append(current) }
         if scrollCapture {
             drawVisibleImage(in: dirtyRect, marks: marks)
-        } else if let flat = ImageRenderer.render(image: document.image, marks: marks) {
+        } else if let flat = marks.isEmpty ? document.image : ImageRenderer.render(image: document.image, marks: marks) {
             NSImage(cgImage: flat, size: document.size).draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
         if let current, current.tool == .crop {

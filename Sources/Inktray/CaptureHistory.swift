@@ -91,6 +91,10 @@ struct CaptureHistoryStore: Sendable {
         guard CGImageDestinationFinalize(destination) else { throw CoreError.message("保存历史截图失败。") }
     }
 
+    func pngData(_ id: UUID) throws -> Data {
+        try Data(contentsOf: folder(id).appendingPathComponent("image.png"), options: .mappedIfSafe)
+    }
+
     func image(_ id: UUID, thumbnail: Bool = false, preview: Bool = false) throws -> CGImage {
         let url = folder(id).appendingPathComponent(thumbnail ? "thumbnail.png" : "image.png")
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {

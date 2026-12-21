@@ -80,6 +80,41 @@ import AppKit
         canvas.mouseUp(with: try event(.leftMouseUp, CGPoint(x: 90, y: start.y)))
         guard document.revision == beforeEmptyMask else { throw failure("An empty mask gesture interrupted recording") }
 
+        document.tool = .number
+        canvas.updateInteraction(isRecording: true)
+        for point in [start, end] {
+            canvas.mouseDown(with: try event(.leftMouseDown, point))
+            canvas.mouseUp(with: try event(.leftMouseUp, point))
+        }
+        document.tool = .text
+        canvas.updateInteraction(isRecording: true)
+        canvas.mouseDown(with: try event(.leftMouseDown, free))
+        guard let editor = window.firstResponder as? NSTextView else { throw failure("Missing recording text editor") }
+        editor.insertText("第一幕", replacementRange: NSRange(location: NSNotFound, length: 0))
+        canvas.clearAnnotations()
+        guard document.marks.isEmpty, snapshot?.layers.isEmpty == true, document.commitPendingText == nil,
+              document.nextNumber == 3 else { throw failure("Clearing left recording layers or restarted numbering") }
+        canvas.clearAnnotations()
+        document.undo()
+        guard document.marks.last?.text == "第一幕", document.marks.count == 6, snapshot?.layers.count == 6 else {
+            throw failure("Undo did not restore all marks and pending text in one step")
+        }
+        document.redo()
+        document.tool = .number
+        canvas.updateInteraction(isRecording: true)
+        canvas.mouseDown(with: try event(.leftMouseDown, free))
+        canvas.mouseUp(with: try event(.leftMouseUp, free))
+        guard document.marks.count == 1, document.marks.first?.text == "3", snapshot?.layers.count == 1 else {
+            throw failure("New recording number or layers incorrect after clear and redo")
+        }
+        canvas.clearAnnotations()
+        guard document.nextNumber == 4 else { throw failure("Second clear lost numbering") }
+        document.undo()
+        document.undo()
+        guard document.nextNumber == 3 else { throw failure("Undo across a clear lost the number base") }
+        document.resetAnnotations(on: image)
+        guard document.nextNumber == 1 else { throw failure("A new capture inherited the previous recording number") }
+
         let invalid = ImageDocument(image: image)
         invalid.append(ImageMark(tool: .mosaic, points: [], color: .black, width: 20, obscureShape: .brush))
         let invalidCanvas = RecordingAnnotationCanvas(document: invalid)
@@ -89,6 +124,7 @@ import AppKit
         } catch is RecordingFailure {}
 
         return ["initialLayerPreparationAndInvalidMaskRejection": "passed",
+                "clearAnnotations": "passed: draft text, shapes, repeated clear, undo, redo, continued numbering and reset",
                 "resizeReplacesNewestEncodedLayerWithoutGuides": "passed",
                 "resizeCommitsOneUndoStep": "passed", "shiftPenSwitchesWhileDrawing": "passed"]
     }

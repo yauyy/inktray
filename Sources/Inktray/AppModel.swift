@@ -96,6 +96,7 @@ enum ScreenshotOCRDestination {
     private var modelRequests: [String: UUID] = [:]
     private var modelCache: [ModelConnection: [String]] = [:]
     private var task: Task<Void, Never>?
+    private var imageCopyTask: Task<Void, Never>?
     private var taskKind = ""
     private var inputRevision = 0
     private var coordinator: CaptureCoordinator?
@@ -413,10 +414,13 @@ enum ScreenshotOCRDestination {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic]; panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { focus.restore(); return false }
         do {
+            let limits = ScrollCaptureLimits()
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
-                  width > 0, height > 0, width <= 50_000, height <= 50_000, width * height <= 100_000_000 else { throw CoreError.message("图片不能超过 100 MP 或最长边 50,000 px。") }
+                  limits.allows(width: width, height: height) else {
+                throw CoreError.message("图片不能超过 \(limits.maxPixels / 1_000_000) MP 或最长边 \(limits.maxEdge) px。")
+            }
             guard let raw = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw CoreError.message("无法读取该图片。") }
             let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
             if orientation == 1 { setImage(raw) }
@@ -436,12 +440,29 @@ enum ScreenshotOCRDestination {
             return false
         }
     }
-    func copyImage(_ snapshot: ImageDocument? = nil) {
+    func copyImage(_ snapshot: ImageDocument? = nil, to board: NSPasteboard = .general) {
         guard let document = snapshot ?? document else { return }
         document.commitPendingText?()
         guard let image = document.flattened() else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: document.size)]) {
+        imageCopyTask?.cancel()
+        // NSImage's uncompressed TIFF can exceed the pasteboard's per-item limit.
+        if image.width * image.height >= 64_000_000 {
+            let count = board.changeCount
+            let record = snapshot != nil
+            imageCopyTask = Task {
+                guard !Task.isCancelled else { return }
+                let data = await Task.detached(priority: .userInitiated) { ImageExport.encoded(image, jpeg: false) }.value
+                guard !Task.isCancelled, board.changeCount == count else { return }
+                guard let data else { error = "图片编码失败。"; return }
+                board.clearContents()
+                guard board.setData(data, forType: .png) else { error = "写入剪贴板失败，请保存为 PNG 文件。"; return }
+                status = "图片已复制"
+                if record { captureHistory.record(image) }
+            }
+            return
+        }
+        board.clearContents()
+        if board.writeObjects([NSImage(cgImage: image, size: document.size)]) {
             status = "图片已复制"
             if snapshot != nil { captureHistory.record(image) }
         } else { error = "写入剪贴板失败。" }
@@ -450,7 +471,11 @@ enum ScreenshotOCRDestination {
         guard let document = snapshot ?? document else { return }
         document.commitPendingText?()
         guard let image = document.flattened() else { return }
-        let panel = NSSavePanel(); panel.allowedContentTypes = [.png, .jpeg]; panel.nameFieldStringValue = "InkTray-\(Int(Date().timeIntervalSince1970)).\(settings.imageFormat)"; panel.canCreateDirectories = true
+        let panel = NSSavePanel()
+        let supportsJPEG = ImageExport.supportsJPEG(image)
+        panel.allowedContentTypes = supportsJPEG ? [.png, .jpeg] : [.png]
+        panel.nameFieldStringValue = "InkTray-\(Int(Date().timeIntervalSince1970)).\(supportsJPEG ? settings.imageFormat : "png")"
+        panel.canCreateDirectories = true
         let focus = DialogFocus()
         let response = panel.runModal()
         focus.restore()

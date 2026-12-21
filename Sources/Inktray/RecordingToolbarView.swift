@@ -61,6 +61,9 @@ struct RecordingToolbarView: View {
         Group {
             if let document = controller.annotationDocument {
                 MarkTools(document: document, includeCrop: false)
+                CaptureChromeButton(symbol: "trash", title: "清空标注", action: controller.clearAnnotations)
+                    .disabled(controller.isWorking)
+                    .accessibilityHint("保留遮挡和序号进度，可撤销，不影响已录画面")
                 CaptureToolbarDivider()
             }
             HStack(spacing: 6) {

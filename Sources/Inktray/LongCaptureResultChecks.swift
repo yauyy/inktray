@@ -32,6 +32,17 @@ import ImageIO
 
         let portrait = try fixture(width: 240, height: 2400, seed: 17)
         let landscape = try fixture(width: 2400, height: 240, seed: 193)
+        let limits = ScrollCaptureLimits()
+        try require(limits.allows(width: 2_000, height: 100_000) && limits.allows(width: 100_000, height: 2_000)
+                    && !limits.allows(width: 2_001, height: 100_000) && !limits.allows(width: 100_001, height: 16),
+                    "Long capture edge or pixel limit is incorrect")
+        let tall = try fixture(width: 16, height: limits.maxEdge, seed: 73)
+        guard let jpegEdge = tall.cropping(to: CGRect(x: 0, y: 0, width: 16, height: 65_535)),
+              ImageExport.supportsJPEG(jpegEdge), !ImageExport.supportsJPEG(tall),
+              ImageExport.encoded(tall, jpeg: true) == nil,
+              let png = ImageExport.encoded(tall, jpeg: false),
+              let decoded = NSBitmapImageRep(data: png)?.cgImage else { throw failure("Unexpected long image format support") }
+        try ScrollCaptureChecks.identical(decoded, tall, "Longest PNG lost pixels")
         let beforeWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
         guard let first = model.presentLongCaptureResult(portrait, region: region),
               let second = model.presentLongCaptureResult(landscape, region: region) else {
@@ -133,6 +144,7 @@ import ImageIO
         try require(store.items.isEmpty, "Closing the remaining completed result left retained pins")
 
         return ["completedResultsUseBorderlessImagePins": "passed", "noAdditionalTitledResultWindow": "passed",
+                "longestPNG": "passed: 100000 px round trip and JPEG guard",
                 "displayPreservesWorkspaceAndTranslation": "passed", "longAndWideAspectRatios": "passed",
                 "multipleIndependentResults": "passed", "contextCopySaveEditAndClose": "passed",
                 "copyAndSavePreserveFullResolutionPixels": "passed", "zoomDoesNotChangeExportPixels": "passed",

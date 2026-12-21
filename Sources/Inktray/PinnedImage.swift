@@ -100,6 +100,7 @@ import UniformTypeIdentifiers
     var disableCloseConfirmation: () -> Void = {}
     private(set) var appearance: PinAppearance
     private(set) var isExporting = false
+    private static weak var latestCopySource: PinnedImageController?
     private var exportTask: Task<Void, Never>?
     private var savePanel: NSSavePanel?
     private var isClosed = false
@@ -231,15 +232,19 @@ import UniformTypeIdentifiers
     @objc func copyImage() {
         guard !isClosed, !isExporting else { return }
         isExporting = true
+        Self.latestCopySource = self
         let image = image
+        let board = NSPasteboard.general
+        let count = board.changeCount
         exportTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let data = await Task.detached(priority: .userInitiated) { ImageExport.encoded(image, jpeg: false) }.value
             guard let self, !Task.isCancelled, !isClosed else { return }
             defer { isExporting = false; exportTask = nil }
+            guard Self.latestCopySource === self, board.changeCount == count else { return }
             guard let data else { NSSound.beep(); return }
-            NSPasteboard.general.clearContents()
-            if !NSPasteboard.general.setData(data, forType: .png) { NSSound.beep() }
+            board.clearContents()
+            if !board.setData(data, forType: .png) { NSSound.beep() }
         }
     }
 
@@ -260,7 +265,7 @@ import UniformTypeIdentifiers
         imageView.endDrag(restoreHover: false)
         isExporting = true
         let save = NSSavePanel()
-        save.allowedContentTypes = [.png, .jpeg]
+        save.allowedContentTypes = ImageExport.supportsJPEG(image) ? [.png, .jpeg] : [.png]
         save.nameFieldStringValue = "InkTray 贴图-\(Int(Date().timeIntervalSince1970)).png"
         save.canCreateDirectories = true
         savePanel = save

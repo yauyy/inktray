@@ -76,6 +76,18 @@ import AppKit
 
     func commitText() { textEditor.commit() }
 
+    func clearAnnotations() {
+        textEditor.commit()
+        let hadDraft = current != nil || shapeResize.isResizing
+        current = nil
+        shapeResize.cancel()
+        let revision = document.revision
+        document.clearRecordingMarks()
+        if hadDraft && revision == document.revision { publishMarks() }
+        window?.invalidateCursorRects(for: self)
+        updateNumberPreview()
+    }
+
     func escape() -> Bool {
         if textEditor.isEditing { textEditor.cancel(); return true }
         if cancelShapeResize() { return true }

@@ -107,8 +107,8 @@ import ImageIO
         try await checkAnnotationTimeline(directory: directory)
         return ["fixtureDirectory": directory.path, "encodedFiles": encoded, "audioSourcesAndMix": audioChecks, "pauseTimeline": "passed: 3-second fixture pause omitted",
                 "oddPixelPaddingAndConfiguredScaling": "passed", "emptyOutputAndCancel": "passed", "writeFailure": "passed",
-                "annotationTimeline": "passed: mark appears and disappears in the right position in MP4 and GIF",
-                "recordingMaskFromFirstFrame": "passed: scaled solid mask in decoded MP4 and GIF frame zero, retained until undo",
+                "annotationTimeline": "passed: clearing the canvas affects only subsequent MP4 and GIF frames",
+                "recordingMaskFromFirstFrame": "passed: inherited mask survives clearing, explicit removal still works",
                 "recordingMaskFailure": "passed: pending raw frame discarded on annotation failure",
                 "recordingClipboard": "passed: local file URLs remain valid after the original recording is removed",
                 "audioMixSampleAlignment": "passed", "source": "generated pixels and PCM; no desktop, microphone, audio playback or permissions"]
@@ -117,7 +117,6 @@ import ImageIO
     private static func checkAnnotationTimeline(directory: URL) async throws {
         let size = CGSize(width: 160, height: 120)
         let base = CIImage(cvPixelBuffer: try fixturePixel(index: 0))
-        guard let image = CIContext().createCGImage(base, from: base.extent) else { throw failure("Cannot read fixture background") }
         let retina = base.transformed(by: CGAffineTransform(scaleX: 2, y: 2))
         guard let largeImage = CIContext().createCGImage(retina, from: retina.extent) else { throw failure("Cannot create scaled fixture") }
         let document = ImageDocument(image: largeImage)
@@ -127,18 +126,22 @@ import ImageIO
         let initial = try canvas.configure(outputSize: size)
         try require(initial.layers.count == 1 && initial.layers.first?.rect == CGRect(x: 0, y: 6, width: 40, height: 20),
                     "An inherited mask did not scale and clip to the recording")
-        let rectangle = ImageMark(tool: .rectangle, points: [CGPoint(x: 98, y: 14), CGPoint(x: 144, y: 48)], color: .systemGreen, width: 8)
-        guard let layer = try RecordingAnnotationLayer.make(from: rectangle, base: image, outputSize: size) else {
-            throw failure("Cannot rasterize rectangle fixture")
-        }
+        var snapshot: RecordingAnnotationSnapshot?
+        canvas.onAnnotations = { snapshot = $0 }
+        document.append(ImageMark(tool: .rectangle, points: [CGPoint(x: 196, y: 28), CGPoint(x: 288, y: 96)], color: .systemGreen, width: 16))
+        guard let drawing = snapshot, drawing.layers.count == 2 else { throw failure("Missing recorded drawing") }
+        canvas.clearAnnotations()
+        guard let cleared = snapshot, cleared.layers.count == 1, let mask = document.marks.first,
+              mask.tool == .mosaic else { throw failure("Clear failed to retain the recording mask") }
+        document.remove(id: mask.id)
+        guard let empty = snapshot, empty.layers.isEmpty else { throw failure("Cannot remove retained mask") }
         for format in RecordingFormat.allCases {
             var options = RecordingOptions()
             options.format = format; options.fps = .fps24
             let artifact = try await encodeFixture(options: options, root: directory, pause: false, initialAnnotations: initial, annotationChanges: [
-                6: RecordingAnnotationSnapshot(revision: initial.revision + 1, layers: initial.layers + [layer]),
-                18: RecordingAnnotationSnapshot(revision: initial.revision + 2, layers: [])
+                6: drawing, 15: cleared, 18: empty
             ])
-            let points = [0, 3, 12, 21]
+            let points = [0, 3, 12, 16, 21]
             var marked: [Bool] = []
             var flipped: [Bool] = []
             for frame in points {
@@ -158,7 +161,7 @@ import ImageIO
                 let covered = maskPixel.prefix(3).allSatisfy { $0 < 24 }
                 try require(covered == (frame < 18), "\(format.title) inherited mask incorrect at frame \(frame)")
             }
-            try require(marked == [false, false, true, false] && flipped.allSatisfy { !$0 }, "\(format.title) marks did not follow the output timeline or were flipped")
+            try require(marked == [false, false, true, false, false] && flipped.allSatisfy { !$0 }, "\(format.title) marks did not follow the output timeline or were flipped")
             try checkClipboard(artifact)
         }
     }

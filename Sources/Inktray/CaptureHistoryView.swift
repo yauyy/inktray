@@ -215,21 +215,25 @@ struct CaptureHistoryView: View {
         guard let store = history.store else { return }
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main
         actionTask?.cancel()
+        let copyCount = action == .copy ? NSPasteboard.general.changeCount : nil
         actionTask = Task {
             do {
+                if let copyCount {
+                    let data = try await Task.detached(priority: .userInitiated) { try store.pngData(item.id) }.value
+                    let board = NSPasteboard.general
+                    guard !Task.isCancelled, board.changeCount == copyCount,
+                          history.entries.contains(where: { $0.id == item.id }) else { return }
+                    board.clearContents()
+                    feedback = board.setData(data, forType: .png) ? "图片已复制" : "写入剪贴板失败"
+                    return
+                }
                 let image = try await Task.detached(priority: .userInitiated) { try store.image(item.id) }.value
                 guard !Task.isCancelled, history.entries.contains(where: { $0.id == item.id }) else { return }
-                switch action {
-                case .copy:
-                    let board = NSPasteboard.general
-                    board.clearContents()
-                    let picture = NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height))
-                    feedback = board.writeObjects([picture]) ? "图片已复制" : "写入剪贴板失败"
-                case .edit:
+                if action == .edit {
                     guard !model.isBusy, !model.mediaActive, !model.isCapturing else { return }
                     model.setImage(image)
                     model.showWindow?()
-                case .pin:
+                } else {
                     guard !model.mediaActive, !model.isCapturing, let screen else { return }
                     let available = screen.visibleFrame
                     let scale = min(1 / screen.backingScaleFactor, 0.8 * available.width / CGFloat(image.width),

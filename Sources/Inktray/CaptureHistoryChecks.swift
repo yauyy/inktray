@@ -42,6 +42,9 @@ import InktrayCore
         }
         let reopened = try store.load(days: 1)
         let actual = try store.image(latest.id)
+        let storedPNG = try store.pngData(latest.id)
+        guard let copied = NSBitmapImageRep(data: storedPNG)?.cgImage else { throw failure("无法读取历史 PNG") }
+        try ScrollCaptureChecks.identical(copied, actual, "历史复制与原图像素不一致")
         let thumbnail = try store.image(latest.id, thumbnail: true)
         guard reopened == entries, actual.width == short.width, actual.height == short.height,
               thumbnail.width <= 168, thumbnail.height <= 168 else { throw failure("重开后截图、缩略图或文字索引异常。") }
