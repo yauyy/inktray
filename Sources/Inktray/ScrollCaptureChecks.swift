@@ -209,18 +209,69 @@ enum ScrollCaptureChecks {
                       "Repeated content stitched with lost or duplicated rows")
         await repeating.cancel()
         try await checkSimilarRows()
+        try await checkLongSeams()
 
         return ["verticalExactPixels": "passed", "horizontalExactPixels": "passed", "initialReverseDirection": "passed",
                 "viewportPositionAndMovementDirection": "passed", "negativeViewportPosition": "passed",
                 "rollbackAndRepeatedFrames": "passed", "failedAppendPreservesTrustedPixelsAndFiles": "passed",
                 "stickyHeaderAndScrollbarTolerated": "passed", "stickyEdgesAfterRewind": "passed in both directions",
                 "windowCornersExcludedAtSeams": "passed",
+                "longSeams": "passed: opaque scaled previews, exact output, tall footer and floating divider",
                 "fastLargeStepOverlapMatched": "passed", "repeatedContentResolvedByContinuity": "passed",
                 "similarNumberedRows": "passed: both axes, fine steps, whole rows, large steps and exact output",
                 "ambiguousMovement": "passed: no blind append, wheel tie break, rewind and idle",
                 "darkModeLowContrastExactPixels": "passed",
                 "noOverlapAndOffAxisRejected": "passed", "unrelatedDynamicSceneRejected": "passed", "reverseBeyondStartRejected": "passed", "pixelLimitsPreserveTrustedResult": "passed",
                 "cancelRejectsLateOutput": "passed", "stableFrames": "passed", "source": "generated page fragments; no desktop capture or input automation"]
+    }
+
+    private static func checkLongSeams() async throws {
+        let cross = 160, viewport = 720, step = 211, count = 20
+        let length = viewport + count * step
+        for axis in ScrollCaptureAxis.allCases {
+            let vertical = axis == .vertical
+            let page = try fixture(width: vertical ? cross : length, height: vertical ? length : cross, seed: 443)
+            func frame(_ index: Int) -> CGImage {
+                crop(page, x: vertical ? 0 : (count - index) * step, y: vertical ? index * step : 0,
+                     width: vertical ? cross : viewport, height: vertical ? viewport : cross)
+            }
+            let engine = try ScrollCaptureEngine(axis: axis)
+            _ = try await engine.begin(frame(0))
+            for index in 1...count { _ = try await engine.accept(frame(index)) }
+            guard let preview = await engine.snapshot().thumbnail else { throw failure("Missing long preview") }
+            let bytes = try pixels(preview)
+            try require(stride(from: 3, to: bytes.count, by: 4).allSatisfy { bytes[$0] == 255 },
+                        "A scaled \(axis) seam left a translucent line")
+            try identical(try await engine.finish(), page, "Scaling the \(axis) preview changed the full-size output")
+            await engine.cancel()
+        }
+
+        func divider(_ base: CGImage, row: Int) throws -> CGImage {
+            var data = try pixels(base)
+            for x in 0..<base.width {
+                let i = (row * base.width + x) * 4
+                data.resetBytes(in: i..<(i + 3))
+            }
+            return try image(data: data, width: base.width, height: base.height)
+        }
+        let page = try divider(fixture(width: cross, height: viewport + 3 * step, seed: 729), row: 650)
+        for footer in [0, 126] {
+            let delta = footer == 0 ? 8 : step
+            func overlay(_ base: CGImage) throws -> CGImage {
+                if footer == 0 { return try divider(base, row: base.height - 75) }
+                return try overlayFixedHeaderAndScrollbar(base, headerHeight: 0, thumbY: base.height - footer, footerHeight: footer)
+            }
+            let engine = try ScrollCaptureEngine(axis: .vertical)
+            // The floating line appears only after scrolling starts.
+            let first = crop(page, x: 0, y: 0, width: cross, height: viewport)
+            _ = try await engine.begin(footer == 0 ? first : overlay(first))
+            for index in 1...3 {
+                _ = try await engine.accept(overlay(crop(page, x: 0, y: index * delta, width: cross, height: viewport)))
+            }
+            let expected = try overlay(crop(page, x: 0, y: 0, width: cross, height: viewport + 3 * delta))
+            try identical(try await engine.finish(), expected, "A fixed edge repeated or a real black line was lost")
+            await engine.cancel()
+        }
     }
 
     private static func overlayFixedHeaderAndScrollbar(_ base: CGImage, headerHeight: Int, thumbY: Int, footerHeight: Int = 0) throws -> CGImage {

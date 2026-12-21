@@ -279,6 +279,7 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
         let key = event.charactersIgnoringModifiers?.lowercased()
         if key == "z", flags == .command || flags == [.command, .shift] {
+            guard isCollecting else { return nil }
             if flags.contains(.shift) { annotationDocument.redo() } else { annotationDocument.undo() }
             return nil
         }
@@ -533,9 +534,9 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
     }
 
     private func sampleColor(at point: CGPoint) {
-        let doc = annotationDocument
-        guard let image = doc.marks.isEmpty ? doc.image : doc.flattened(),
-              let color = CapturePixelSampler(image: image).color(atPixelX: Int(point.x), y: Int(point.y)),
+        let pixel = CGRect(x: Int(point.x), y: Int(point.y), width: 1, height: 1)
+        guard let image = annotationDocument.flattened(in: pixel),
+              let color = CapturePixelSampler(image: image).color(atPixelX: 0, y: 0),
               onPickColor?(color) == true else {
             error = "取色失败，请重新点击长图。"
             return
@@ -588,8 +589,9 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
         return output
     }
 
-    func requestFinish(action: ScrollCaptureCompletionAction = .preview) {
+    func requestFinish(action: ScrollCaptureCompletionAction = .preview, pasteboard: NSPasteboard = .general) {
         guard phase == .capturing || phase == .paused, let engine else { return }
+        let copyChangeCount = action == .copy ? pasteboard.changeCount : nil
         let pausedImage = annotationSurface == nil ? nil : annotationDocument.image
         closeAnnotation()
         completionAction = action
@@ -609,6 +611,20 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
                 }
                 try validateLifecycle(token)
                 let image = try outputImage(base)
+                if let copyChangeCount {
+                    let data = await Task.detached(priority: .userInitiated) {
+                        ImageExport.encoded(image, jpeg: false)
+                    }.value
+                    try validateLifecycle(token)
+                    guard let data else { throw ScrollCaptureError.message("长图编码失败，请重试。") }
+                    guard pasteboard.changeCount == copyChangeCount else {
+                        throw ScrollCaptureError.message("剪贴板已有新内容，长图已保留，请重新复制。")
+                    }
+                    pasteboard.clearContents()
+                    guard pasteboard.setData(data, forType: .png) else {
+                        throw ScrollCaptureError.message("写入剪贴板失败，请重新复制或保存长图。")
+                    }
+                }
                 phase = .finished; isBusy = false; closeControls()
                 onFinish?(image)
                 await engine.cancel(); self.engine = nil

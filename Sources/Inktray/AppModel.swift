@@ -266,7 +266,9 @@ enum ScreenshotOCRDestination {
                     let finalRegion = session.region
                     switch session.completionAction {
                     case .preview, .pin: self.presentLongCaptureResult(result, region: finalRegion)
-                    case .copy: self.copyImage(ImageDocument(image: result))
+                    case .copy:
+                        self.status = "图片已复制"
+                        self.captureHistory.record(result)
                     case .save: self.presentLongCaptureResult(result, region: finalRegion)?.saveImage()
                     }
                 }

@@ -80,11 +80,23 @@ import SwiftUI
         try require(document.marks.count == 7 && session.snapshot?.height == 470, "Redo changed stitched dimensions")
         var completed: CGImage?
         session.onFinish = { completed = $0 }
-        session.requestFinish(action: .copy)
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        session.requestFinish(action: .copy, pasteboard: clipboard)
+        clipboard.clearContents()
+        clipboard.setString("newer", forType: .string)
+        try await wait("newer clipboard content takes priority") { session.phase == .paused && !session.isBusy }
+        try require(completed == nil && clipboard.string(forType: .string) == "newer" && session.error != nil,
+                    "A delayed copy replaced the clipboard or discarded the capture")
+        session.requestFinish(action: .copy, pasteboard: clipboard)
         try await wait("finish annotated result") { session.phase == .finished && completed != nil }
         let source = page.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 470))!
         let expected = ImageRenderer.render(image: source, marks: document.marks)!
         try ScrollCaptureChecks.identical(completed!, expected, "Session completion lost annotations or changed stitched pixels")
+        guard let data = clipboard.data(forType: .png), let copied = NSBitmapImageRep(data: data)?.cgImage else {
+            throw failure("Missing long capture PNG on the isolated pasteboard")
+        }
+        try ScrollCaptureChecks.identical(copied, expected, "Long capture copy changed annotated pixels")
         for axis in ScrollCaptureAxis.allCases {
             try await checkPrepending(region: region, axis: axis)
         }
@@ -98,6 +110,10 @@ import SwiftUI
         try await wait("axis switch restart") { axisSession.phase == .capturing && axisSession.axis == .horizontal && axisFeed.calls >= 2 }
         try require(axisSession.snapshot?.width == 160 && axisSession.snapshot?.height == 200 && axisSession.error == nil,
                     "Switching axis on one segment did not restart from the current viewport")
+        let beforeCancel = clipboard.changeCount
+        var cancelledCopyFinished = false
+        axisSession.onFinish = { _ in cancelledCopyFinished = true }
+        axisSession.requestFinish(action: .copy, pasteboard: clipboard)
         axisSession.cancel()
 
         let delayed = DelayedViewport(image: crop(page, at: 0))
@@ -316,9 +332,12 @@ import SwiftUI
         try await wait("preview return to bottom") { !previewSession.isBusy && previewSession.snapshot?.position == 360 }
         let previewLayouts = try renderPreviewAndStatus(previewSession, directory: directory)
         previewSession.cancel()
+        try require(axisSession.phase == .cancelled && !cancelledCopyFinished && clipboard.changeCount == beforeCancel,
+                    "A cancelled copy finished or changed the pasteboard")
 
         return ["automaticStableSampling": "passed", "manualCaptureAppend": "passed",
                 "inlineAnnotations": "passed: all drawing tools, text commit, resume, undo and redo, precise export",
+                "copyOnIsolatedPasteboard": "passed: newer content preserved, retry, annotated PNG and cancel",
                 "prependPreservesAnnotations": "passed: both axes", "pauseAndResume": "passed",
                 "singleSegmentAxisRestart": "passed", "lateCaptureAfterCancelIgnored": "passed",
                 "missingPermissionIsReadOnly": "passed", "pointerOutsideWaits": "passed", "stableFrameEmitsInjectedWheel": "passed",

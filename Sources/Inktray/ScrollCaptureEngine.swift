@@ -89,19 +89,22 @@ actor ScrollCaptureEngine {
     private struct Candidate { let position: Int; let score: Double }
     private struct GrayPlane {
         let cross: Int, length: Int
-        let bytes: Data
+        let bytes: [UInt8]
         let strengths: [Double]
         let verticalGrad: [Double]
         let featureThreshold: Double
         let features: [Int]
     }
 
-    private static let previewMaximumEdge = 2200
+    // The preview panel is at most 240 pt across. Keep a 2x bitmap and
+    // halve its resolution only when it grows past two 2200-pixel spans.
+    private static let previewBreadth = 480
+    private static let previewMaximumEdge = 4400
     let axis: ScrollCaptureAxis
     private let limits: ScrollCaptureLimits
     private let directory: URL
     private var tiles: [Tile] = []
-    private var worldGray = Data()
+    private var worldGray = [UInt8]()
     private var worldStrengths: [Double] = []
     private var crossSamples = 0, crossPixels = 0, viewportLength = 0
     private var originalSize = CGSize.zero
@@ -137,13 +140,14 @@ actor ScrollCaptureEngine {
         viewportLength = axis == .vertical ? image.height : image.width
         try checkSize(width: image.width, height: image.height)
         let plane = try grayPlane(image)
+        let firstPreview = try extendingPreview(with: image, length: viewportLength, before: false)
         crossSamples = plane.cross
         let tile = try writeTile(image, start: 0, length: viewportLength)
         try checkActive()
         tiles = [tile]; worldGray = plane.bytes; worldStrengths = plane.strengths
         lower = 0; upper = viewportLength; currentPosition = 0; diskBytes = tile.bytes
         lastViewportPlane = plane; worldTopChrome = 0; worldBottomChrome = 0
-        preview = try render(maximumEdge: Self.previewMaximumEdge)
+        preview = firstPreview
         return snapshot()
     }
 
@@ -208,8 +212,23 @@ actor ScrollCaptureEngine {
         // Rounded window corners and overlay scrollers may cover only a few
         // columns and escape full-row detection. Prefer a seam inside the
         // shared body, leaving at least 16 pixels of verified overlap.
-        let inset = min(64, viewportLength / 12, max(0, overlap - 16))
-        let trim = min(tiles[index].length - 1, max(inset, edge <= overlap - 16 ? edge : 0))
+        // A divider that appears mid-scroll can land on the very first
+        // pixel of the previous strip. Allow replacing that strip in full.
+        let maxTrim = min(tiles[index].length, max(0, overlap - 16))
+        let inset = min(64, viewportLength / 12, maxTrim)
+        var trim = min(maxTrim, max(inset, edge <= overlap - 16 ? edge : 0))
+        // A thin floating divider need not have a solid bar behind it. Look
+        // for rows that disagree across the aligned body near the old edge.
+        // A line in the page itself agrees in both frames and stays intact.
+        let columns = matchingColumns(crossSamples)
+        for distance in stride(from: min(maxTrim, viewportLength / 4, overlap / 2), to: trim, by: -1) {
+            let oldRow = growsBefore ? distance - 1 : worldStrengths.count - distance
+            let newRow = growsBefore ? growth + distance - 1 : viewportLength - growth - distance
+            let changed = columns.count { column in
+                abs(Int(worldGray[oldRow * crossSamples + column]) - Int(plane.bytes[newRow * crossSamples + column])) > 32
+            }
+            if changed > columns.count / 2 { trim = distance; break }
+        }
         let amount = growth + trim
         let sourceStart = growsBefore ? 0 : viewportLength - amount
         let crop = axis == .vertical ? CGRect(x: 0, y: sourceStart, width: image.width, height: amount) :
@@ -232,7 +251,7 @@ actor ScrollCaptureEngine {
         }
         let nextPreview: CGImage
         do {
-            nextPreview = try render(tiles: nextTiles, lower: nextLower, upper: nextUpper, maximumEdge: Self.previewMaximumEdge)
+            nextPreview = try extendingPreview(with: piece, length: length, before: growsBefore)
             try checkActive()
         } catch {
             try? FileManager.default.removeItem(at: tile.url)
@@ -282,7 +301,7 @@ actor ScrollCaptureEngine {
     func finish() throws -> CGImage {
         try checkActive()
         guard !tiles.isEmpty else { throw ScrollCaptureError.message("当前没有可导出的长截图。") }
-        return try render(maximumEdge: nil)
+        return try render()
     }
 
     func cancel() {
@@ -330,13 +349,10 @@ actor ScrollCaptureEngine {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let source = context.data!.assumingMemoryBound(to: UInt8.self)
-        var bytes = Data(count: cross * length)
-        bytes.withUnsafeMutableBytes { storage in
-            let target = storage.bindMemory(to: UInt8.self)
-            for row in 0..<length { for column in 0..<cross {
-                target[row * cross + column] = axis == .vertical ? source[row * width + column] : source[column * width + row]
-            } }
-        }
+        var bytes = [UInt8](repeating: 0, count: cross * length)
+        for row in 0..<length { for column in 0..<cross {
+            bytes[row * cross + column] = axis == .vertical ? source[row * width + column] : source[column * width + row]
+        } }
         let columns = matchingColumns(cross)
         var strengths = [Double](repeating: 0, count: length)
         var verticalGrad = [Double](repeating: 0, count: length)
@@ -414,7 +430,7 @@ actor ScrollCaptureEngine {
             let stats = rowStats(row)
             return stats.meanDiff <= 0.014 && stats.changedFraction <= 0.04
         }
-        let maxChrome = min(110, viewportLength / 4)
+        let maxChrome = viewportLength / 3
         var rawTop = 0
         while rawTop < maxChrome, rowIsStatic(rawTop) { rawTop += 1 }
         var rawBottom = 0
@@ -714,22 +730,50 @@ actor ScrollCaptureEngine {
         return first
     }
 
-    private func render(maximumEdge: Int?) throws -> CGImage {
-        try render(tiles: tiles, lower: lower, upper: upper, maximumEdge: maximumEdge)
-    }
-
-    private func render(tiles: [Tile], lower: Int, upper: Int, maximumEdge: Int?) throws -> CGImage {
-        let width = axis == .vertical ? crossPixels : upper - lower
-        let height = axis == .vertical ? upper - lower : crossPixels
-        try checkSize(width: width, height: height)
-        let scale = maximumEdge.map { min(1, Double($0) / Double(max(width, height))) } ?? 1
-        let outputWidth = max(1, Int((Double(width) * scale).rounded())), outputHeight = max(1, Int((Double(height) * scale).rounded()))
-        guard let context = CGContext(data: nil, width: outputWidth, height: outputHeight, bitsPerComponent: 8, bytesPerRow: 0,
+    private func bitmap(cross: Int, length: Int) throws -> CGContext {
+        let width = axis == .vertical ? cross : length
+        let height = axis == .vertical ? length : cross
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ScrollCaptureError.message("无法生成长图，请结束其他大图任务后重试，已采集内容仍保留。")
         }
-        context.interpolationQuality = scale < 1 ? .medium : .none
-        for tile in tiles {
+        context.setBlendMode(.copy)
+        return context
+    }
+
+    private func stripRect(in context: CGContext, offset: Int, length: Int) -> CGRect {
+        axis == .vertical ? CGRect(x: 0, y: context.height - offset - length, width: context.width, height: length)
+                          : CGRect(x: offset, y: 0, width: length, height: context.height)
+    }
+
+    // Anchor both bitmaps at the end that never moves. Reuse the old preview
+    // at 1:1 between scale changes. The new strip overwrites the trimmed edge.
+    private func extendingPreview(with strip: CGImage, length: Int, before: Bool) throws -> CGImage {
+        var scale = min(1, Double(Self.previewBreadth) / Double(crossPixels))
+        while Double(length) * scale > Double(Self.previewMaximumEdge) { scale /= 2 }
+        func scaled(_ pixels: Int) -> Int { Int((Double(pixels) * scale).rounded()) }
+        let span = max(1, scaled(length))
+        let context = try bitmap(cross: max(1, scaled(crossPixels)), length: span)
+        context.interpolationQuality = .medium
+        if let preview {
+            let previousSpan = max(1, scaled(upper - lower))
+            context.draw(preview, in: stripRect(in: context, offset: before ? span - previousSpan : 0, length: previousSpan))
+        }
+        // Round the shared boundary once. Rounding each strip independently
+        // or drawing at fractional edges leaves translucent seams on dark UI.
+        let stripLength = axis == .vertical ? strip.height : strip.width
+        let kept = scaled(length - stripLength)
+        if kept < span {
+            context.draw(strip, in: stripRect(in: context, offset: before ? 0 : kept, length: span - kept))
+        }
+        guard let image = context.makeImage() else { throw ScrollCaptureError.message("无法生成长截图预览。") }
+        return image
+    }
+
+    private func render() throws -> CGImage {
+        let context = try bitmap(cross: crossPixels, length: upper - lower)
+        context.interpolationQuality = .none
+        for tile in tiles where tile.length > 0 {
             try checkActive()
             guard let source = CGImageSourceCreateWithURL(tile.url as CFURL, nil), let original = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw ScrollCaptureError.message("长截图的临时片段不可读，请保留会话后重试。")
@@ -746,10 +790,7 @@ actor ScrollCaptureEngine {
                 }
                 image = visible
             }
-            let offset = tile.start - lower
-            let rect = axis == .vertical ? CGRect(x: 0, y: height - offset - tile.length, width: crossPixels, height: tile.length) :
-                CGRect(x: offset, y: 0, width: tile.length, height: crossPixels)
-            context.draw(image, in: CGRect(x: Double(rect.minX) * scale, y: Double(rect.minY) * scale, width: Double(rect.width) * scale, height: Double(rect.height) * scale))
+            context.draw(image, in: stripRect(in: context, offset: tile.start - lower, length: tile.length))
         }
         guard let image = context.makeImage() else { throw ScrollCaptureError.message("无法生成长截图。") }
         return image
