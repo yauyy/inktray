@@ -53,6 +53,7 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
     private(set) var completionAction = ScrollCaptureCompletionAction.preview
 
     private let initialImage: CGImage
+    private let pasteboard: NSPasteboard
     private let captureRegion: @MainActor (CaptureMediaRegion) async throws -> CGImage
     private let autoScrollEnvironment: ScrollCaptureAutoScroller.Environment?
     private weak var targetApplication: NSRunningApplication?
@@ -105,9 +106,11 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
          toolbarSkin: CaptureSkin = .system,
          targetApplication: NSRunningApplication? = nil,
          autoScrollEnvironment: ScrollCaptureAutoScroller.Environment? = nil,
+         pasteboard: NSPasteboard = .general,
          captureRegion: @escaping @MainActor (CaptureMediaRegion) async throws -> CGImage) {
         self.region = region
         self.initialImage = document.image
+        self.pasteboard = pasteboard
         self.axis = defaultAxis
         self.toolbarSkin = toolbarSkin
         self.annotationDocument = document
@@ -157,12 +160,14 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
         let controls = MediaCapturePanel(contentRect: CGRect(x: 0, y: 0, width: 650, height: 50),
                                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         controls.title = "InkTray · 长截图"
-        controls.level = .floating; controls.hidesOnDeactivate = false
+        // Refocusing the annotation canvas must not cover controls dragged into the selection.
+        controls.level = .init(rawValue: NSWindow.Level.floating.rawValue + 1)
+        controls.hidesOnDeactivate = false
         controls.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         controls.isOpaque = false; controls.backgroundColor = .clear; controls.hasShadow = false
         controls.isMovableByWindowBackground = false
         controls.acceptsMouseMovedEvents = true
-        let host = NSHostingView(rootView: ScrollCaptureToolbar(session: self))
+        let host = CaptureToolbarHost(rootView: ScrollCaptureToolbar(session: self))
         host.sizingOptions = [.intrinsicContentSize]
         controls.contentView = host; panel = controls; hosting = host
 
@@ -589,7 +594,7 @@ enum ScrollCaptureCompletionAction { case preview, pin, save, copy }
         return output
     }
 
-    func requestFinish(action: ScrollCaptureCompletionAction = .preview, pasteboard: NSPasteboard = .general) {
+    func requestFinish(action: ScrollCaptureCompletionAction = .preview) {
         guard phase == .capturing || phase == .paused, let engine else { return }
         let copyChangeCount = action == .copy ? pasteboard.changeCount : nil
         let pausedImage = annotationSurface == nil ? nil : annotationDocument.image

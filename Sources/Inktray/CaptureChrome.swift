@@ -314,9 +314,28 @@ struct CaptureFloatingToolbarInsets: ViewModifier {
     func body(content: Content) -> some View {
         let glass = floating && skin == .glass
         content
+            .background {
+                if glass { FloatingGlassBacking().allowsHitTesting(false).accessibilityHidden(true) }
+            }
             .padding(.horizontal, glass ? CaptureChromeLayout.glassExpansionInset : 0)
             .padding(.vertical, glass ? CaptureChromeLayout.glassVerticalInset : 0)
             .environment(\.captureFloatingGlass, glass)
+    }
+}
+
+/// WindowServer can pass clicks through SwiftUI's glass layers. Back each
+/// visible row separately so its animation insets and the gap stay transparent.
+private struct FloatingGlassBacking: NSViewRepresentable {
+    func makeNSView(context: Context) -> Plate { Plate() }
+    func updateNSView(_ view: Plate, context: Context) {}
+
+    final class Plate: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            let radius = min(bounds.height, CaptureChromeLayout.glassTrackHeight) / 2
+            NSColor.black.withAlphaComponent(1.0 / 255).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        }
     }
 }
 

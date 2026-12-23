@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+/// Floating controls must respond while the app being captured is still active.
+@MainActor final class CaptureToolbarHost<Content: View>: NSHostingView<Content> {
+    var onSizeChange: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onSizeChange?()
+    }
+}
+
 /// One row for screenshots, the image editor, scrolling capture, recording and playback.
 /// A separate panel reserves room for the animated glass edge. The capture canvas
 /// already reserves that space and supplies the width of its travelling lens.

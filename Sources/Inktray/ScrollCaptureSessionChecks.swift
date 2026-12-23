@@ -14,7 +14,9 @@ import SwiftUI
         let page = try fixture(width: 160, height: 720)
         let feed = ViewportFeed(image: crop(page, at: 0))
         let environment = WheelEnvironment(region: region)
-        let session = makeSession(region: region, feed: feed, environment: environment)
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        let session = makeSession(region: region, feed: feed, environment: environment, pasteboard: clipboard)
         defer { session.cancel() }
         session.start()
         try await wait("initial sampling") { session.phase == .capturing && !session.isBusy && feed.calls >= 2 }
@@ -80,15 +82,13 @@ import SwiftUI
         try require(document.marks.count == 7 && session.snapshot?.height == 470, "Redo changed stitched dimensions")
         var completed: CGImage?
         session.onFinish = { completed = $0 }
-        let clipboard = NSPasteboard.withUniqueName()
-        defer { clipboard.releaseGlobally() }
-        session.requestFinish(action: .copy, pasteboard: clipboard)
+        session.requestFinish(action: .copy)
         clipboard.clearContents()
         clipboard.setString("newer", forType: .string)
         try await wait("newer clipboard content takes priority") { session.phase == .paused && !session.isBusy }
         try require(completed == nil && clipboard.string(forType: .string) == "newer" && session.error != nil,
                     "A delayed copy replaced the clipboard or discarded the capture")
-        session.requestFinish(action: .copy, pasteboard: clipboard)
+        session.requestFinish(action: .copy)
         try await wait("finish annotated result") { session.phase == .finished && completed != nil }
         let source = page.cropping(to: CGRect(x: 0, y: 0, width: 160, height: 470))!
         let expected = ImageRenderer.render(image: source, marks: document.marks)!
@@ -102,7 +102,7 @@ import SwiftUI
         }
 
         let axisFeed = ViewportFeed(image: crop(page, at: 0))
-        let axisSession = makeSession(region: region, feed: axisFeed, environment: WheelEnvironment(region: region))
+        let axisSession = makeSession(region: region, feed: axisFeed, environment: WheelEnvironment(region: region), pasteboard: clipboard)
         defer { axisSession.cancel() }
         axisSession.setAutomatic(false); axisSession.start()
         try await wait("single-segment direction fixture") { axisSession.phase == .capturing }
@@ -113,7 +113,7 @@ import SwiftUI
         let beforeCancel = clipboard.changeCount
         var cancelledCopyFinished = false
         axisSession.onFinish = { _ in cancelledCopyFinished = true }
-        axisSession.requestFinish(action: .copy, pasteboard: clipboard)
+        axisSession.requestFinish(action: .copy)
         axisSession.cancel()
 
         let delayed = DelayedViewport(image: crop(page, at: 0))
@@ -407,8 +407,10 @@ import SwiftUI
         try ScrollCaptureChecks.identical(result!, expected, "Reopened canvas did not match the \(axis) stitched output")
     }
 
-    private static func makeSession(region: CaptureMediaRegion, feed: ViewportFeed, environment: WheelEnvironment) -> ScrollCaptureSession {
-        ScrollCaptureSession(region: region, initialImage: feed.image, autoScrollEnvironment: environment.value) {
+    private static func makeSession(region: CaptureMediaRegion, feed: ViewportFeed, environment: WheelEnvironment,
+                                    pasteboard: NSPasteboard = .general) -> ScrollCaptureSession {
+        ScrollCaptureSession(region: region, document: ImageDocument(image: feed.image),
+                             autoScrollEnvironment: environment.value, pasteboard: pasteboard) { _ in
             feed.calls += 1; return feed.image
         }
     }

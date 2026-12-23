@@ -30,7 +30,7 @@ import SwiftUI
         }
         panel = makePanel("InkTray · 长截图标注", frame: region.rect)
         options = makePanel("InkTray · 长截图标注选项", frame: .zero)
-        optionsHost = NSHostingView(rootView: CaptureAnnotationOptionsView(document: document,
+        optionsHost = CaptureToolbarHost(rootView: CaptureAnnotationOptionsView(document: document,
             skinOverride: skin, floatingPanel: true, mainToolbarFrame: toolbarFrame))
         optionsHost.sizingOptions = [.intrinsicContentSize]
         options.contentView = optionsHost
@@ -66,9 +66,9 @@ import SwiftUI
     @objc private func viewportChanged() { onViewportChange?(visiblePixels) }
 
     func show(below toolbar: NSWindow) {
+        options.level = toolbar.level
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(canvas)
-        toolbar.order(.above, relativeTo: panel.windowNumber)
     }
 
     func optionsSize(skin: CaptureSkin) -> CGSize? {

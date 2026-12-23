@@ -266,10 +266,8 @@ import UniformTypeIdentifiers
     func updateToolbarSkin(_ skin: CaptureSkin) {
         guard toolbarSkin != skin else { return }
         toolbarSkin = skin
-        panel?.contentView?.needsDisplay = true
         if let host = annotationOptionsPanel?.contentView as? NSHostingView<CaptureAnnotationOptionsView> {
             host.rootView.skinOverride = skin
-            host.needsDisplay = true
         }
         scheduleToolbarLayout()
     }
@@ -582,7 +580,7 @@ import UniformTypeIdentifiers
         updateAnnotationPanels()
     }
     private func toolbarHost<Content: View>(_ content: Content) -> NSHostingView<Content> {
-        let host = RecordingToolbarHost(rootView: content)
+        let host = CaptureToolbarHost(rootView: content)
         host.sizingOptions = [.intrinsicContentSize]
         host.onSizeChange = { [weak self] in self?.scheduleToolbarLayout() }
         return host
@@ -672,31 +670,6 @@ import UniformTypeIdentifiers
         // removed before the new file has been completely copied.
         if manager.fileExists(atPath: destination.path) { _ = try manager.replaceItemAt(destination, withItemAt: staging) }
         else { try manager.moveItem(at: staging, to: destination) }
-    }
-}
-
-/// SwiftUI may resolve a different intrinsic size after a state change or the
-/// first layout in a window. Re-anchor the window when that measurement arrives.
-@MainActor private final class RecordingToolbarHost<Content: View>: NSHostingView<Content> {
-    var onSizeChange: (() -> Void)?
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        // WindowServer can pass clicks through SwiftUI's glass layers to the
-        // recorded app. Give only the visible plate a nonzero backing alpha.
-        if (window as? RecordingControlPanel)?.controller?.toolbarSkin == .glass {
-            let plate = RecordingToolbarLayout.visibleToolbar(bounds, skin: .glass)
-            let radius = min(plate.height, CaptureChromeLayout.glassTrackHeight) / 2
-            NSColor.black.withAlphaComponent(1.0 / 255).setFill()
-            NSBezierPath(roundedRect: plate, xRadius: radius, yRadius: radius).fill()
-        }
-        super.draw(dirtyRect)
-    }
-
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        onSizeChange?()
     }
 }
 

@@ -184,7 +184,8 @@ import Vision
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let previousKey = NSApp.keyWindow
 
-        let winFrame = CGRect(x: floor(screen.visibleFrame.midX - 210), y: floor(screen.visibleFrame.midY - 190),
+        // Leave room to drag the trailing actions over the canvas even on a narrow display.
+        let winFrame = CGRect(x: floor(screen.visibleFrame.maxX - 450), y: floor(screen.visibleFrame.midY - 190),
                               width: 420, height: 380)
         let window = NSWindow(contentRect: winFrame, styleMask: [.titled], backing: .buffered, defer: false, screen: screen)
         window.title = "InkTray · 真实长截图检查"
@@ -230,8 +231,10 @@ import Vision
         let verticalROI = window.convertToScreen(root.convert(root.bounds, to: nil))
         let verticalRegion = try CaptureMediaRegion(globalFrame: verticalROI)
         let initialV = try await ScreenCaptureService.capture(region: verticalRegion)
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
         let vSession = ScrollCaptureSession(region: verticalRegion, document: ImageDocument(image: initialV), defaultAxis: .vertical, toolbarSkin: .glass,
-                                            targetApplication: nil) { r in
+                                            pasteboard: clipboard) { r in
             try await ScreenCaptureService.capture(region: r)
         }
         var verticalResult: CGImage?
@@ -252,10 +255,7 @@ import Vision
         guard let toolbar = NSApp.windows.first(where: { $0.title == "InkTray · 长截图" && $0.isVisible }),
               let controls = toolbar.contentView else { throw failure("未找到长截图主栏。") }
         let annotations = vSession.annotationDocument
-        guard let shape = CaptureSkinChecks.element("形状", in: controls),
-              AXUIElementPerformAction(shape, kAXPressAction as CFString) == .success else {
-            throw failure("无法点按长截图形状按钮。")
-        }
+        try RecordingToolbarChecks.click("形状", in: toolbar)
         try await wait("live stitched canvas") { !vSession.isBusy && vSession.annotationSurface != nil }
         guard let surface = vSession.annotationSurface, surface.panel.isVisible else { throw failure("长图原位标注未显示。") }
         surface.scrollView.contentView.scroll(to: CGPoint(x: 0, y: 236))
@@ -292,9 +292,28 @@ import Vision
             try savePNG(image, to: directory.appendingPathComponent("live-scroll-\(name).png"))
         }
         let expectedSize = annotations.size
-        vSession.requestFinish(action: .preview)
+        let copyLabel = "复制长截图并关闭 (⌘C)"
+        let copy = try CaptureSkinChecks.controlCenter(copyLabel, in: controls, window: toolbar)
+        let position = toolbar.convertPoint(toScreen: copy)
+        vSession.dragToolbar(CGPoint(x: verticalROI.midX - position.x, y: position.y - verticalROI.midY), beginning: true)
+        vSession.focus()
+        try await Task.sleep(for: .milliseconds(250))
+        try require(verticalROI.contains(toolbar.convertPoint(toScreen: copy)) && controls.acceptsFirstMouse(for: nil),
+                    "长截图复制按钮未移入画布或不能接收第一次点击。")
+        for label in ["贴图 (⌘T)", "保存长截图 (⌘S)", copyLabel, "取消长截图 (Esc)"] {
+            let center = try CaptureSkinChecks.controlCenter(label, in: controls, window: toolbar)
+            for dx: CGFloat in [-14, 0, 14] {
+                let point = toolbar.convertPoint(toScreen: CGPoint(x: center.x + dx, y: center.y))
+                try require(NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == toolbar.windowNumber,
+                            "画布重新获得焦点后「\(label)」发生点击穿透。")
+            }
+        }
+        try RecordingToolbarChecks.click(copyLabel, in: toolbar)
         try await wait("live vertical finish") { vSession.phase == .finished && verticalResult != nil }
         guard let vImage = verticalResult else { throw failure("真实纵向长截图未产出图像。") }
+        guard !toolbar.isVisible, vSession.completionAction == .copy, let data = clipboard.data(forType: .png),
+              let copied = NSBitmapImageRep(data: data)?.cgImage else { throw failure("点击复制未关闭长截图并写入 PNG。") }
+        try ScrollCaptureChecks.identical(copied, vImage, "剪贴板中的长图与标注结果不一致。")
         try require(CGSize(width: vImage.width, height: vImage.height) == expectedSize &&
                     annotations.marks.map(\.tool) == [.rectangle, .arrow, .text, .pen, .mosaic],
                     "标注改变了长图尺寸或丢失图层。")
@@ -418,6 +437,7 @@ import Vision
             "horizontalSize": ["width": hImage.width, "height": hImage.height, "initialWidth": initialH.width],
             "dragExtendedSize": ["width": dImage.width, "height": dImage.height, "initialHeight": initialD.height],
             "verticalOCRMatchedTopAndScrolledRows": true,
+            "toolbarCopy": "WindowServer hit checks after refocusing canvas, local click and isolated PNG pixel match",
             "repeatedListPositionsInPoints": offsets,
             "repeatedListBodyPixels": "matched every captured viewport, including after rewind",
             "inlineAnnotation": "real stitched background with in-process canvas events and native inline text",

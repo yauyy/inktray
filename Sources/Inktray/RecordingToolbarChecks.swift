@@ -459,7 +459,7 @@ import Vision
 
     // AXPress bypasses WindowServer, so it succeeds even if a click would
     // pass through the toolbar. Route events only to our own verified window.
-    private static func click(_ label: String, in window: NSWindow, at point: CGPoint? = nil) throws {
+    static func click(_ label: String, in window: NSWindow, at point: CGPoint? = nil) throws {
         guard let root = window.contentView else { throw failure("按钮容器未就绪。") }
         let location = try point ?? CaptureSkinChecks.controlCenter(label, in: root, window: window)
         let screenPoint = window.convertPoint(toScreen: location)
