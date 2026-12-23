@@ -1242,27 +1242,16 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         ShapeResizeGeometry.Handle.allCases[index].cursor
     }
     private static let catHandle = SkinResources.url("cat-handle", extension: "svg").flatMap(NSImage.init(contentsOf:))
-    private var selectionColor: NSColor {
-        if settings.captureSelectionColor.caseInsensitiveCompare("#2F80E7") != .orderedSame {
-            return PinAppearance.color(settings.captureSelectionColor)
-        }
-        switch settings.captureToolbarSkin {
-        case .system: return PinAppearance.color(settings.captureSelectionColor)
-        case .glass: return NSColor(white: 0.98, alpha: 0.94)
-        case .cat: return NSColor(srgbRed: 1, green: 0.86, blue: 0.66, alpha: 1)
-        }
+    private var selectionBorder: CaptureSelectionBorder {
+        CaptureSelectionBorder(skin: settings.captureToolbarSkin, hex: settings.captureSelectionColor)
     }
 
     private func strokeSelection(_ border: NSBezierPath) {
-        let skin = settings.captureToolbarSkin
-        if skin != .system {
-            (skin == .glass ? NSColor.black.withAlphaComponent(0.42) : NSColor(srgbRed: 0.47, green: 0.32, blue: 0.21, alpha: 0.85)).setStroke()
-            border.lineWidth = skin == .glass ? 2.2 : 3
+        selectionBorder.draw { color, width in
+            color.setStroke()
+            border.lineWidth = width
             border.stroke()
         }
-        selectionColor.setStroke()
-        border.lineWidth = skin == .cat ? 1.8 : 1
-        border.stroke()
     }
 
     private func drawGlassHandle(at center: CGPoint, index: Int, size: CGFloat) {
@@ -1286,12 +1275,12 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         NSColor.black.withAlphaComponent(0.57).setStroke()
         path.lineWidth = stroke + 1.7
         path.stroke()
-        selectionColor.setStroke()
+        selectionBorder.color.setStroke()
         path.lineWidth = stroke
         path.stroke()
     }
     private func drawSelectionHandles() {
-        let color = selectionColor
+        let color = selectionBorder.color
         let rgb = color.usingColorSpace(.sRGB) ?? color
         let light = rgb.redComponent * 0.2126 + rgb.greenComponent * 0.7152 + rgb.blueComponent * 0.0722 > 0.8
         // A contrasting outline keeps the squares visible on any screenshot.

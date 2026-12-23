@@ -1,21 +1,30 @@
 import AppKit
 import SwiftUI
 
-struct PinnedHighlightOverlay: View {
+/// Use the same backing-pixel grid as PinnedImageView, including for small GIFs.
+struct PinnedHighlightOverlay: NSViewRepresentable {
     let appearance: PinAppearance
     let selected: Bool
     var includeRegularBorder = false
-    @Environment(\.displayScale) private var displayScale
 
-    var body: some View {
-        Canvas { context, size in
-            context.withCGContext {
-                appearance.drawBorder(in: $0, bounds: CGRect(origin: .zero, size: size),
-                                      scale: displayScale, selected: selected, includeRegularBorder: includeRegularBorder)
-            }
+    func makeNSView(context: Context) -> BorderView { BorderView() }
+    func updateNSView(_ view: BorderView, context: Context) {
+        view.overlay = self
+        view.needsDisplay = true
+    }
+
+    final class BorderView: NSView {
+        var overlay: PinnedHighlightOverlay?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            needsDisplay = true
         }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        override func draw(_ dirtyRect: NSRect) {
+            guard let overlay, let window, let context = NSGraphicsContext.current?.cgContext else { return }
+            overlay.appearance.drawBorder(in: context, bounds: bounds, scale: window.backingScaleFactor,
+                                          selected: overlay.selected, includeRegularBorder: overlay.includeRegularBorder)
+        }
     }
 }
 
@@ -39,10 +48,14 @@ extension PinAppearance {
 
         func stroke(_ color: NSColor, pixels: Double) {
             let lineWidth = CGFloat(pixels) / max(1, scale)
-            let rect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
-            guard rect.width > 0, rect.height > 0 else { return }
-            context.setStrokeColor(color.cgColor)
-            context.stroke(rect, width: lineWidth)
+            guard min(bounds.width, bounds.height) > lineWidth else { return }
+            // Keep both edges on pixel boundaries instead of stroking a half-pixel path.
+            let inside = bounds.insetBy(dx: lineWidth, dy: lineWidth)
+            context.setFillColor(color.cgColor)
+            context.beginPath()
+            context.addRect(bounds)
+            if !inside.isEmpty { context.addRect(inside) }
+            context.fillPath(using: .evenOdd)
         }
     }
 }

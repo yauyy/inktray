@@ -28,6 +28,7 @@ import UniformTypeIdentifiers
     @Published private(set) var isSelectedPin = false
     @Published private(set) var pinAppearance: PinAppearance
     @Published private(set) var toolbarSkin: CaptureSkin
+    @Published var selectionColor = CaptureSelectionBorder.defaultHex
     weak var shortcuts: GlobalShortcuts?
     var onClose: (() -> Void)?
     var onReselect: (() -> Void)?
@@ -257,7 +258,6 @@ import UniformTypeIdentifiers
         if playback?.isPlaying == true { playback?.toggle() }
         isPinned = true
         panel?.orderOut(nil)
-        previewPanel.hasShadow = pinAppearance.shadowEnabled
         previewPanel.makeKeyAndOrderFront(nil)
         syncPinSelection(for: previewPanel)
         onPin?()
@@ -278,7 +278,7 @@ import UniformTypeIdentifiers
         let normalized = appearance.normalized
         if pinAppearance != normalized {
             pinAppearance = normalized
-            if isPinned { previewPanel?.hasShadow = normalized.shadowEnabled }
+            previewPanel?.hasShadow = normalized.shadowEnabled
         }
     }
 
@@ -449,7 +449,7 @@ import UniformTypeIdentifiers
         preview.controller = self; preview.delegate = self; preview.title = "录制预览"
         preview.isPreviewSurface = true
         preview.isReleasedWhenClosed = false; preview.hidesOnDeactivate = false; preview.level = .floating
-        preview.backgroundColor = .black; preview.hasShadow = false; preview.isMovableByWindowBackground = true
+        preview.backgroundColor = .black; preview.hasShadow = pinAppearance.shadowEnabled; preview.isMovableByWindowBackground = true
         preview.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let playback = RecordingPlayback(artifact: artifact)
         let surface = NSHostingView(rootView: RecordingPreviewView(artifact: artifact, playback: playback, controller: self))

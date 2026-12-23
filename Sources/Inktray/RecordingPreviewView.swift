@@ -84,8 +84,30 @@ struct RecordingPreviewView: View {
                 }
                 .clipped()
                 .overlay {
-                    if controller.isSelectedPin {
-                        PinnedHighlightOverlay(appearance: controller.pinAppearance, selected: true)
+                    if controller.isPinned {
+                        PinnedHighlightOverlay(appearance: controller.pinAppearance, selected: controller.isSelectedPin,
+                                               includeRegularBorder: true)
+                    } else {
+                        let border = CaptureSelectionBorder(skin: controller.toolbarSkin, hex: controller.selectionColor)
+                        Canvas { context, size in
+                            let inset = border.outerWidth / 2
+                            let path = Path(CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset))
+                            border.draw { color, width in
+                                context.stroke(path, with: .color(Color(nsColor: color)), lineWidth: width)
+                            }
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if controller.isPinned, !playback.isPlaying, geometry.size.width >= 80, geometry.size.height >= 48 {
+                        InterfaceIcon(symbol: "pin", size: 13)
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(.black.opacity(0.6), in: Circle())
+                            .padding(7)
+                            .allowsHitTesting(false)
                     }
                 }
         }

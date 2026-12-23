@@ -41,6 +41,9 @@ enum ScreenshotOCRDestination {
             recordingController?.updateToolbarSkin(skin)
             for recording in pinnedRecordings { recording.updateToolbarSkin(skin) }
         }
+        if settings.captureSelectionColor != oldValue.captureSelectionColor {
+            recordingController?.selectionColor = settings.captureSelectionColor
+        }
         if oldValue.pinAppearance != settings.pinAppearance {
             recordingController?.updatePinAppearance(settings.pinAppearance)
             for recording in pinnedRecordings { recording.updatePinAppearance(settings.pinAppearance) }
@@ -301,6 +304,7 @@ enum ScreenshotOCRDestination {
                 controller.disableCloseConfirmation = { [weak self] in self?.disablePinCloseConfirmation() }
                 controller.shouldConfirmDiscard = { [weak self] in self?.settings.confirmBeforeDiscardingRecording ?? true }
                 controller.disableDiscardConfirmation = { [weak self] in self?.disableRecordingDiscardConfirmation() }
+                controller.selectionColor = settings.captureSelectionColor
                 controller.shortcuts = shortcuts
                 recordingController = controller
                 controller.onClose = { [weak self, weak controller] in

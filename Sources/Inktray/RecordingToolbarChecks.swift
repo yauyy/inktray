@@ -50,7 +50,7 @@ import Vision
             let result = try await workflow(name: name, rect: rect, skin: skin, screen: screen, fixture: fixture, directory: directory)
             cases.append(result)
         }
-        return ["cases": cases, "capture": "ScreenCaptureKit included owned windows only in evidence; MP4 recorded from opaque fixture via RecordingController"]
+        return ["cases": cases, "capture": "ScreenCaptureKit included owned windows only in evidence; recorded from opaque fixture via RecordingController"]
     }
 
     private static func workflow(name: String, rect: CGRect, skin: CaptureSkin, screen: NSScreen, fixture: NSWindow,
@@ -65,6 +65,9 @@ import Vision
                                       color: .black, width: 10, obscureStyle: .solid))
         }
         var settings = RecordingOptions()
+        if name == "glass-dark-small-bottom-right", CommandLine.arguments.contains("--check-gif-preview") {
+            settings.format = .gif
+        }
         settings.showsCursor = false
         settings.fps = .fps24
         let controller = RecordingController(region: region, annotationDocument: document, options: settings, toolbarSkin: skin)
@@ -274,23 +277,105 @@ import Vision
         }
         try await press("播放录制", in: playback)
         try await wait("点击播放", controller) { controller.isPreviewPlaying }
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: artifact.url))
-        generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        let first = try await generator.image(at: .zero).image
+        let first: CGImage
+        if artifact.format == .gif {
+            guard let source = CGImageSourceCreateWithURL(artifact.url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw failure("无法读取 GIF 首帧。") }
+            first = image
+        } else {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: artifact.url))
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            first = try await generator.image(at: .zero).image
+        }
         guard first.width == Int(region.pixelSize.width + 1) / 2 * 2,
               first.height == Int(region.pixelSize.height + 1) / 2 * 2 else { throw failure("视频解码尺寸与选区不一致。") }
         if checkMask { try verifyBlackMask(first) }
         let error = try colorDifference(background, first)
         guard error < 0.06 else { throw failure("回读视频与自有底图不符，颜色均差 \(error)。") }
         try save(first, to: directory.appendingPathComponent(name + "-decoded-frame.png"))
-        return ["name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
+        let edges = try await checkPreviewBorder(controller, preview: preview, frame: first, toolbar: playback, fixture: fixture,
+                                                 screen: screen, directory: directory, name: name)
+        return ["previewEdges": edges, "format": artifact.format.rawValue, "name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
                 "verifiedClearShortcutWithAnotherAppActive": checkShortcut,
                 "mouseHitAndNumberAfterClear": "passed: WindowServer hit checks and local mouse events",
                 "toolbarSkin": skin.rawValue, "appearance": NSApp.effectiveAppearance.name.rawValue, "positionsBeforePause": beforePause, "positionsAfterPause": afterPause,
                 "inheritedMaskVerifiedBeforeStartAndAtFrameZero": checkMask,
                 "decodedFixtureRGBError": error, "previewBounds": NSStringFromRect(preview.frame)]
+    }
+
+    private static func checkPreviewBorder(_ controller: RecordingController, preview: NSWindow, frame: CGImage, toolbar: NSWindow,
+                                           fixture: NSWindow, screen: NSScreen, directory: URL, name: String) async throws -> [String: String] {
+        let rect = preview.frame
+        var edges: [String: String] = [:]
+        var badgeBrightness: [String: CGFloat] = [:]
+        func sample(_ stage: String, expected: String? = nil, window: NSWindow? = nil) async throws {
+            try await settle()
+            let surface = window ?? preview
+            guard surface.frame == rect, surface.hasShadow == controller.pinAppearance.shadowEnabled else {
+                throw failure("预览尺寸或阴影不符合预期，\(stage)。")
+            }
+            let image = try await pixels(in: rect, screen: screen, windows: [fixture, surface])
+            try save(image, to: directory.appendingPathComponent(name + "-" + stage + ".png"))
+            let sampler = CapturePixelSampler(image: image)
+            let colors = (0..<8).compactMap { sampler.color(atPixelX: $0, y: image.height / 2) }
+            edges[stage] = colors.map(PinAppearance.hex).joined(separator: " ")
+            let scale = screen.backingScaleFactor
+            badgeBrightness[stage] = sampler.color(atPixelX: image.width - Int(11 * scale), y: Int(18 * scale))?.brightnessComponent
+            if let expected {
+                let target = PinAppearance.color(expected)
+                guard colors.contains(where: {
+                    max(abs($0.redComponent - target.redComponent), abs($0.greenComponent - target.greenComponent),
+                        abs($0.blueComponent - target.blueComponent)) < 0.035
+                }) else { throw failure("录制预览边框颜色异常，\(name) \(stage) 预期 \(expected)。") }
+            }
+        }
+        try await sample("result")
+        if controller.toolbarSkin == .system {
+            controller.selectionColor = "#57B979"
+            try await sample("custom-selection", expected: controller.selectionColor)
+        }
+        try click("贴到屏幕", in: toolbar)
+        try await wait("固定预览", controller) { controller.isPinned && !toolbar.isVisible }
+        guard !controller.isPreviewPlaying else { throw failure("固定录制未暂停播放。") }
+        try await sample("pinned", expected: controller.pinAppearance.highlightColor)
+        var style = PinAppearance()
+        style.borderEnabled = true
+        style.borderColor = "#FF8800"
+        style.borderWidth = 4
+        style.highlightColor = "#6633CC"
+        style.highlightWidth = 3
+        controller.updatePinAppearance(style)
+        try await sample("highlighted", expected: style.highlightColor)
+        fixture.makeKey()
+        try await wait("切换固定窗口焦点", controller) { !controller.isSelectedPin }
+        try await sample("inactive", expected: style.borderColor)
+        // Compare with a screenshot pin at the exact same screen coordinates and scale.
+        let reference = PinnedImageController(image: frame, frame: rect, appearance: style)
+        reference.show()
+        defer { reference.closeWithoutConfirmation() }
+        fixture.makeKey()
+        try await sample("image-pin", expected: style.borderColor, window: reference.panel)
+        reference.panel.orderOut(nil)
+        func borderWidth(_ stage: String) -> Int {
+            edges[stage]?.split(separator: " ").prefix { $0 == style.borderColor }.count ?? 0
+        }
+        guard borderWidth("inactive") == borderWidth("image-pin") else {
+            throw failure("录制与截图贴图的边框宽度不同，\(name) \(edges)。")
+        }
+        style.borderEnabled = false
+        style.shadowEnabled = false
+        controller.updatePinAppearance(style)
+        controller.togglePreviewPlayback()
+        try await sample("playing")
+        guard edges["playing"]?.contains(style.borderColor) == false, controller.isPreviewPlaying else {
+            throw failure("关闭边框后仍有残留或已停止播放。")
+        }
+        guard let pinned = badgeBrightness["pinned"], let playing = badgeBrightness["playing"], playing - pinned > 0.15 else {
+            throw failure("固定图钉未在右上角显示或未在播放时隐藏。")
+        }
+        return edges
     }
 
     private static func clearByShortcut(_ controller: RecordingController, directory: URL) async throws {
