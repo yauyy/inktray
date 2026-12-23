@@ -30,6 +30,7 @@ import AppKit
 
     static func refresh() async throws -> [String: Any] {
         guard let screen = NSScreen.main else { throw failure("Missing display") }
+        let testedDisplays = try await concurrentStartup()
         let old = try solid(.systemRed,width:240,height:160), latest = try solid(.systemBlue,width:240,height:160)
         var request: CheckedContinuation<CGImage, Error>?
         var calls = 0
@@ -63,7 +64,47 @@ import AppKit
         coordinator.cancel(); request?.resume(returning:old); request = nil
         try await wait { !view.presentation.isRefreshing }
         try require(view.image === latest && coordinator.currentSelectionView == nil,"Late refresh revived canceled capture")
-        return ["duplicateRefreshSuppressed":"passed","preservesRegionMarksRadiusAndToolbar":"passed","undoRedoKeepLatestBackground":"passed","failureRetainsPreviousImage":"passed","lateResultAfterCancelIgnored":"passed","source":"injected fixtures, not native screen capture"]
+        return ["startupDisplays":testedDisplays,"duplicateRefreshSuppressed":"passed","preservesRegionMarksRadiusAndToolbar":"passed","undoRedoKeepLatestBackground":"passed","failureRetainsPreviousImage":"passed","lateResultAfterCancelIgnored":"passed","source":"injected fixtures, not native screen capture"]
+    }
+
+    private static func concurrentStartup() async throws -> Int {
+        var requests: [CGDirectDisplayID] = []
+        var ready: [CGDirectDisplayID: CGImage] = [:]
+        var settings = UserSettings()
+        settings.captureWindowDetection = false
+        let session = CaptureCoordinator(settings: settings, capturer: { screen, _ in
+            let id = ScreenCaptureService.screenID(screen)
+            requests.append(id)
+            try await wait { ready[id] != nil }
+            guard let image = ready[id] else { throw failure("Missing startup pixels") }
+            return image
+        })
+        defer { session.cancel() }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        session.preloadToolbar()
+        let prepared = NSApp.windows.first { !existing.contains(ObjectIdentifier($0)) && $0 is CaptureWindow }
+        try require(requests.isEmpty && prepared?.isVisible == false && prepared?.contentView?.subviews.contains {
+            $0.identifier?.rawValue == "capture-toolbar" && $0.isHidden
+        } == true, "Preloading must only prepare hidden controls")
+        try session.prepare()
+        let views = NSApp.windows.filter { !existing.contains(ObjectIdentifier($0)) }.compactMap { $0.contentView as? SelectionView }
+        try require(prepared?.isVisible == true, "Prepared input surface was discarded")
+        let startup = Task { try await session.start() }
+        defer { startup.cancel() }
+        try await wait { requests.count == views.count }
+        try require(views.count == NSScreen.screens.count && !views.isEmpty, "Missing display input surfaces")
+        // Release displays in reverse order. No earlier request may hold up a ready view.
+        for id in requests.reversed() {
+            guard let view = views.first(where: { ScreenCaptureService.screenID($0.screen) == id }) else { throw failure("Unknown display") }
+            let image = try solid(.systemBlue, width: view.image.width, height: view.image.height)
+            ready[id] = image
+            try await wait { view.isImageReady }
+            try require(view.image === image && session.currentSelectionView == nil &&
+                        !view.subviews.contains { !$0.isHidden && $0.identifier?.rawValue.hasPrefix("capture-") == true },
+                        "Startup replaced the wrong display or exposed controls without a selection")
+        }
+        try await startup.value
+        return views.count
     }
 
     private static func wait(_ condition: () -> Bool) async throws {

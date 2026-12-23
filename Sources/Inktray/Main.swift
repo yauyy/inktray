@@ -276,6 +276,7 @@ enum AppVersion {
     private let transientFeedback = TransientFeedback()
     private let screenCapturePermissionGuide = ScreenCapturePermissionGuide()
     private var editorObservation: AnyCancellable?
+    private var captureObservation: AnyCancellable?
     private let pins = PinnedImageStore()
     private var quitPolicy = ApplicationQuitPolicy()
     private var pendingScreenCaptureRestart = false
@@ -396,6 +397,9 @@ enum AppVersion {
         } else {
             show()
         }
+        captureObservation = model.$isCapturing.combineLatest(model.$settings, model.$mediaActive)
+            .debounce(for: .milliseconds(350), scheduler: RunLoop.main)
+            .sink { [weak model] _ in model?.preloadCapture() }
     }
     private func makeWindow(title: String, size: CGSize, minimum: CGSize, type: NSWindow.Type = NSWindow.self) -> NSWindow {
         let w = type.init(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -455,18 +459,32 @@ enum AppVersion {
             recording.focus(); recording.closeSafely()
             if model.pinnedRecordingRequiringAttention === recording { return .terminateCancel }
         }
-        if restartAfterExit {
+        func readyToQuit() -> Bool {
+            guard restartAfterExit else { return true }
             do {
                 try ApplicationRelaunch.scheduleAfterExit(bundleURL: Bundle.main.bundleURL)
+                return true
             } catch {
-                model.error = "未能自动重启。请从录屏权限助手显示的位置重新打开 InkTray。"
-                return .terminateCancel
+                self.model.error = "未能自动重启。请从录屏权限助手显示的位置重新打开 InkTray。"
+                return false
             }
         }
-        return .terminateNow
+        let save = ImageExport.pendingSave
+        if save != nil || model.captureHistory.mutation != nil {
+            Task {
+                let saved = await save?.value ?? true
+                // The save callback may have just enqueued a history write.
+                // Wait for it, without waiting for the separate OCR indexer.
+                await model.captureHistory.mutation?.value
+                sender.reply(toApplicationShouldTerminate: saved && ImageExport.pendingSave == nil && readyToQuit())
+            }
+            return .terminateLater
+        }
+        return readyToQuit() ? .terminateNow : .terminateCancel
     }
     private func updateBlocker() -> String? {
-        if model.isCapturing || model.mediaActive || model.isBusy || model.pinnedRecordingRequiringAttention != nil {
+        if model.isCapturing || model.mediaActive || model.isBusy || model.pinnedRecordingRequiringAttention != nil ||
+            ImageExport.pendingSave != nil || model.captureHistory.mutation != nil {
             return "请先完成截图、录屏或正在运行的任务，再安装更新。"
         }
         if editorWindow?.isVisible == true && (model.document?.revision ?? 0) > 0 {
@@ -493,8 +511,14 @@ enum AppVersion {
         model.speech.stop(); model.flushAnnotationDefaults(); shortcuts.stop(); pins.closeAll(); model.closePinnedRecordings()
     }
     @objc func quitApplication() {
-        quitPolicy.requestExplicitQuit()
-        NSApp.terminate(nil)
+        // terminateLater runs a nested event loop. Enter it outside any
+        // main-queue callback so a pending save can resume on the main actor.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.quitPolicy.requestExplicitQuit()
+                NSApp.terminate(nil)
+            }
+        }
     }
     private func restartForScreenCapturePermission() {
         pendingScreenCaptureRestart = true

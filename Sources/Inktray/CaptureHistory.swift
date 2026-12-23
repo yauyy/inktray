@@ -199,13 +199,14 @@ struct CaptureHistoryStore: Sendable {
     @Published private(set) var enabled = false
     @Published private(set) var days = 7
     private(set) var store: CaptureHistoryStore?
-    private var mutation: Task<Void, Never>?
+    private(set) var mutation: Task<Void, Never>?
     private var writes: [UUID: Task<Void, Never>] = [:]
     private var lastOperation: UUID?
     private var indexing: Task<Void, Never>?
     private var indexingID: UUID?
     private var expiry: Task<Void, Never>?
     private var generation = 0
+    private var writeGeneration = 0
 
     deinit {
         indexing?.cancel()
@@ -227,6 +228,16 @@ struct CaptureHistoryStore: Sendable {
         guard enabled else { return }
         let date = Date()
         perform(isWrite: true) { try $0.save(image, at: date) }
+    }
+
+    // Clearing or disabling history also invalidates screenshots still being exported.
+    func recordAfterSave(_ image: CGImage) -> (@MainActor () -> Void)? {
+        guard enabled else { return nil }
+        let revision = writeGeneration
+        return { [weak self] in
+            guard let self, self.writeGeneration == revision else { return }
+            self.record(image)
+        }
     }
 
     func remove(_ id: UUID) {
@@ -261,6 +272,7 @@ struct CaptureHistoryStore: Sendable {
     }
 
     private func cancelWrites() {
+        writeGeneration += 1
         for task in writes.values { task.cancel() }
         writes.removeAll()
     }
@@ -290,6 +302,7 @@ struct CaptureHistoryStore: Sendable {
     private func receive(_ result: Result<[CaptureHistoryEntry], Error>, operation: UUID) {
         writes[operation] = nil
         guard operation == lastOperation else { return }
+        mutation = nil
         do {
             entries = try result.get()
             error = nil

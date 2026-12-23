@@ -71,8 +71,11 @@ import ScreenCaptureKit
         let coordinator = CaptureCoordinator()
         var canceled = false
         coordinator.onCancel = { canceled = true }
-        coordinator.startFixture(first)
+        try coordinator.prepare(prefetch: true)
         coordinator.cancel()
+        try await coordinator.start()
+        try require(!NSApp.windows.contains { $0 is CaptureWindow && $0.isVisible },
+                    "Delayed startup reopened a canceled capture")
         try require(canceled && pins.allSatisfy { $0.panel.isVisible }, "Canceling the capture coordinator hid or closed a fixture pin")
         try require(pins.map { $0.panel.frame } == originalFrames && pins.map { $0.panel.level } == originalLevels,
                     "Capture coordinator changed pin geometry or level")
@@ -87,6 +90,8 @@ import ScreenCaptureKit
         // Change a known fixture behind a still-open capture overlay. The refresh
         // must see the new desktop composition, not its own frozen screenshot.
         let refresh = CaptureCoordinator(initialDisplayID:ScreenCaptureService.screenID(screen))
+        refresh.preloadToolbar()
+        try refresh.prepare(prefetch: true)
         try await refresh.start()
         defer { refresh.cancel() }
         guard let selection = refresh.currentSelectionView else { throw failure("Refresh selection was not installed") }

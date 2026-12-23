@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import InktrayCore
 
 /// Per-capture appearance and activity; never shared with translation windows.
 @MainActor final class CapturePresentation: ObservableObject {
@@ -39,6 +40,37 @@ enum CaptureImageOutput {
 }
 
 enum ImageExport {
+    @MainActor private(set) static var pendingSave: Task<Bool, Never>?
+    @MainActor private static var saveCount = 0
+
+    // Queue confirmed saves in order, including when a pin and a screenshot
+    // target the same file. Quitting waits for both the write and its UI result.
+    @MainActor static func save(_ image: CGImage, to url: URL, completion: @escaping @MainActor (Error?) -> Void) {
+        let previous = pendingSave
+        saveCount += 1
+        pendingSave = Task {
+            defer {
+                saveCount -= 1
+                if saveCount == 0 { pendingSave = nil }
+            }
+            let succeeded = await previous?.value ?? true
+            do {
+                try await Task.detached(priority: .userInitiated) { try write(image, to: url) }.value
+                completion(nil)
+                return succeeded
+            } catch {
+                completion(error)
+                return false
+            }
+        }
+    }
+
+    static func write(_ image: CGImage, to url: URL) throws {
+        let jpeg = ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
+        guard let data = encoded(image, jpeg: jpeg) else { throw CoreError.message("图片编码失败。") }
+        try data.write(to: url, options: .atomic)
+    }
+
     static func supportsJPEG(_ image: CGImage) -> Bool {
         max(image.width, image.height) <= Int(UInt16.max)
     }

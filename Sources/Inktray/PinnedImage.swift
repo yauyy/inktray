@@ -249,15 +249,7 @@ import UniformTypeIdentifiers
     }
 
     func write(to url: URL) throws {
-        try Self.write(image, to: url)
-    }
-
-    nonisolated private static func write(_ image: CGImage, to url: URL) throws {
-        let jpeg = ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
-        guard let data = ImageExport.encoded(image, jpeg: jpeg) else {
-            throw NSError(domain: "Inktray.Pin", code: 1, userInfo: [NSLocalizedDescriptionKey: "图片编码失败。"])
-        }
-        try data.write(to: url, options: .atomic)
+        try ImageExport.write(image, to: url)
     }
 
     @objc func saveImage() {
@@ -284,18 +276,12 @@ import UniformTypeIdentifiers
     }
 
     private func exportImage(to url: URL) {
-        let image = image
-        exportTask = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                do { try Self.write(image, to: url); return nil }
-                catch { return error.localizedDescription }
-            }.value
-            guard let self, !Task.isCancelled, !isClosed else { return }
-            defer { isExporting = false; exportTask = nil }
-            if let failure {
+        ImageExport.save(image, to: url) { [weak self] error in
+            guard let self, !isClosed else { return }
+            isExporting = false
+            if let error {
                 let focus = DialogFocus()
-                let alert = NSAlert(); alert.messageText = "图片保存失败"; alert.informativeText = failure
+                let alert = NSAlert(); alert.messageText = "图片保存失败"; alert.informativeText = error.localizedDescription
                 alert.beginSheetModal(for: panel) { _ in focus.restore() }
             }
         }

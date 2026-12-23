@@ -7,7 +7,7 @@ import Combine
 enum CaptureAction { case edit, copy, ocr, translate, save, pin, scrollCapture, recording }
 
 @MainActor enum ScreenCaptureService {
-    static func preserveWindowFraming(_ configuration: SCStreamConfiguration) {
+    nonisolated static func preserveWindowFraming(_ configuration: SCStreamConfiguration) {
         // ScreenshotManager's display path can still apply the single-window
         // framing defaults. Leaving those true removes borders and shadows.
         configuration.ignoreShadowsDisplay = false
@@ -30,31 +30,39 @@ enum CaptureAction { case edit, copy, ocr, translate, save, pin, scrollCapture, 
     }
     static func capture(_ screen: NSScreen, showsCursor: Bool = false) async throws -> CGImage {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        return try await capture(screen, showsCursor: showsCursor, content: content)
+        return try await request(for: screen, showsCursor: showsCursor)(content)
     }
-    static func capture(_ screen: NSScreen, showsCursor: Bool, content: SCShareableContent) async throws -> CGImage {
-        guard let display = content.displays.first(where: { $0.displayID == screenID(screen) }) else { throw CoreError.message("显示器已断开，请重新选择。") }
+    // Read AppKit state on the main actor. The resulting capture can run
+    // while the input panels are being ordered and drawn.
+    static func request(for screen: NSScreen, showsCursor: Bool) -> @Sendable (SCShareableContent) async throws -> CGImage {
+        let id = screenID(screen)
+        let width = Int(screen.frame.width * screen.backingScaleFactor)
+        let height = Int(screen.frame.height * screen.backingScaleFactor)
         let windows = NSApp.windows
         let excludedIDs = excludedCaptureWindowIDs(in: windows)
-        let filter: SCContentFilter
-        if !excludedIDs.isEmpty,
-           let application = content.applications.first(where: { $0.processID == ProcessInfo.processInfo.processIdentifier }) {
-            // An overlay can appear or disappear between the window list and
-            // the captured frame. Keep the app's ordinary windows and pins by ID.
-            let retainedIDs = Set(windows.compactMap { captureWindowID(for: $0.windowNumber) }).subtracting(excludedIDs)
-            let retainedWindows = content.windows.filter { retainedIDs.contains($0.windowID) }
-            filter = SCContentFilter(display: display, excludingApplications: [application], exceptingWindows: retainedWindows)
-        } else {
-            filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { excludedIDs.contains($0.windowID) })
+        let retainedIDs = Set(windows.compactMap { captureWindowID(for: $0.windowNumber) }).subtracting(excludedIDs)
+        return { content in
+            guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CoreError.message("显示器已断开，请重新选择。") }
+            let filter: SCContentFilter
+            if !excludedIDs.isEmpty,
+               let application = content.applications.first(where: { $0.processID == ProcessInfo.processInfo.processIdentifier }) {
+                // An overlay can appear or disappear between the window list and
+                // the captured frame. Keep the app's ordinary windows and pins by ID.
+                let retainedWindows = content.windows.filter { retainedIDs.contains($0.windowID) }
+                filter = SCContentFilter(display: display, excludingApplications: [application], exceptingWindows: retainedWindows)
+            } else {
+                filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { excludedIDs.contains($0.windowID) })
+            }
+            let config = SCStreamConfiguration()
+            preserveWindowFraming(config)
+            config.width = width
+            config.height = height
+            config.showsCursor = showsCursor
+            config.captureDynamicRange = .SDR
+            config.colorSpaceName = CGColorSpace.sRGB
+            try Task.checkCancellation()
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
-        let config = SCStreamConfiguration()
-        preserveWindowFraming(config)
-        config.width = Int(screen.frame.width * screen.backingScaleFactor)
-        config.height = Int(screen.frame.height * screen.backingScaleFactor)
-        config.showsCursor = showsCursor
-        config.captureDynamicRange = .SDR
-        config.colorSpaceName = CGColorSpace.sRGB
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 }
 
@@ -127,6 +135,9 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     private let capturer: (@MainActor (NSScreen, Bool) async throws -> CGImage)?
     private let windowSource: @MainActor () async -> [CaptureWindowInfo]
     private var windowTask: Task<Void, Never>?
+    private var inventory: Task<SCShareableContent?, Never>?
+    private var priorityCapture: (id: CGDirectDisplayID, task: Task<CGImage?, Error>)?
+    private var preparedWindow: CaptureWindow?
     private var refreshTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
     private var windows: [CaptureWindow] = []
@@ -177,26 +188,36 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             view.setDetectedWindows(detected)
         }
     }
+    // Build the next selection's controls while idle, without showing a window,
+    // listening for input or reading any pixels from the desktop.
+    func preloadToolbar() {
+        guard active, windows.isEmpty, preparedWindow == nil, settings.captureMainToolbar || settings.captureSideToolbar,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }),
+              let view = try? blankView(screen) else { return }
+        preparedWindow = makeWindow(for: view)
+        prepareChrome(for: view)
+    }
+    private func blankView(_ screen: NSScreen) throws -> SelectionView {
+        let width = Int(screen.frame.width * screen.backingScaleFactor)
+        let height = Int(screen.frame.height * screen.backingScaleFactor)
+        if let view = preparedWindow?.contentView as? SelectionView, view.screen === screen, preparedWindow?.frame == screen.frame,
+           view.image.width == width, view.image.height == height { return view }
+        guard let image = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
+        else { throw CoreError.message("无法创建截图画布。") }
+        return SelectionView(image: image, screen: screen, settings: settings, isImageReady: false)
+    }
     /// Outside menu tracking, install the input surface synchronously so an
     /// early drag still belongs to this capture while pixels are loading.
-    func prepare(preserving menu: GlobalShortcuts.MenuTracking? = nil) throws {
+    func prepare(preserving menu: GlobalShortcuts.MenuTracking? = nil, prefetch: Bool = false) throws {
         guard active, windows.isEmpty else { return }
         if let menu {
+            preparedWindow = nil
             pendingMenu = menu
             menu.cancelPendingCapture = { [weak self] in self?.cancel() }
             return
         }
-        let snapshots = try NSScreen.screens.map { screen -> (NSScreen, CGImage) in
-            guard let context = CGContext(data:nil,
-                width:Int(screen.frame.width * screen.backingScaleFactor),
-                height:Int(screen.frame.height * screen.backingScaleFactor),
-                bitsPerComponent:8,bytesPerRow:0,space:CGColorSpace(name:CGColorSpace.sRGB)!,
-                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue), let image = context.makeImage() else {
-                throw CoreError.message("无法创建截图画布。")
-            }
-            return (screen,image)
-        }
-        install(snapshots, imageReady:false)
+        install(try NSScreen.screens.map(blankView), prefetch: prefetch)
     }
     private func stopWaitingForMenu() {
         pendingMenu?.cancelPendingCapture = nil
@@ -208,57 +229,110 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         let screens = NSScreen.screens
         let layout = Self.displayLayout(screens)
         var snapshots: [(NSScreen, CGImage)] = []
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        for screen in screens {
-            guard active, !Task.isCancelled else { return }
-            let image = try await ScreenCaptureService.capture(screen, showsCursor: settings.captureCursor, content: content)
-            snapshots.append((screen, image))
+        try await captureDisplays(screens) { index, image in
+            snapshots.append((screens[index], image))
         }
         guard active, !Task.isCancelled else { return }
         guard !snapshots.isEmpty, Self.displayLayout() == layout else { throw CoreError.message("显示器已变化，请重新截图。") }
         stopWaitingForMenu()
         menu.cancelTrackingWithoutAnimation()
-        install(snapshots)
+        install(snapshots.map { SelectionView(image: $0.1, screen: $0.0, settings: settings) })
     }
     func start() async throws {
         if let pendingMenu { return try await start(preserving: pendingMenu.menu) }
         try prepare()
         // Populate each existing view in place, preserving any early drag.
-        // The display already being selected, then the one under the pointer,
-        // receives pixels first so other monitors never delay its toolbar.
+        // Give the selected display or the one under the pointer the first request.
         let mouse = NSEvent.mouseLocation
         let selected = selectedView
         let pending = views.filter { !$0.isImageReady }
             .map { view in (view, view === selected ? 0 : view.screen.frame.contains(mouse) ? 1 : 2) }
             .sorted { $0.1 < $1.1 }.map(\.0)
-        guard !pending.isEmpty else { return }
+        guard let first = pending.first else { return }
+        try await captureDisplays(pending.map(\.screen)) { index, image in
+            let view = pending[index]
+            guard !view.isImageReady else { return }
+            guard view.replaceInitialBackground(image) else { throw CoreError.message("显示器尺寸已变化，请重新截图。") }
+            if view === first, chromeOwner !== first {
+                DispatchQueue.main.async { [weak self, weak first] in
+                    guard let self, let first, self.active, self.selectedView == nil else { return }
+                    self.prepareChrome(for: first)
+                }
+            }
+        }
+    }
+    private func captureDisplays(_ screens: [NSScreen], receive: (Int, CGImage) throws -> Void) async throws {
         // A frozen capture shares the WindowServer inventory, but a refresh
         // must fetch a new one. Custom capture sources never touch the desktop.
         let captureDisplay: @MainActor (NSScreen, Bool) async throws -> CGImage
         if let capturer { captureDisplay = capturer }
         else {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            captureDisplay = { try await ScreenCaptureService.capture($0, showsCursor: $1, content: content) }
+            let content: SCShareableContent
+            let early = await inventory?.value
+            inventory = nil
+            guard active, !Task.isCancelled else { return }
+            if let early { content = early }
+            else { content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
+            let priority = early == nil ? nil : priorityCapture
+            captureDisplay = { screen, cursor in
+                if let priority, priority.id == ScreenCaptureService.screenID(screen) {
+                    guard let image = try await priority.task.value else { throw CancellationError() }
+                    return image
+                }
+                return try await ScreenCaptureService.request(for: screen, showsCursor: cursor)(content)
+            }
         }
-        for view in pending where !view.isImageReady {
-            guard active, !Task.isCancelled else { return }
-            let image = try await captureDisplay(view.screen, settings.captureCursor)
-            guard active, !Task.isCancelled else { return }
-            guard view.replaceInitialBackground(image) else { throw CoreError.message("显示器尺寸已变化，请重新截图。") }
+        guard active, !Task.isCancelled else { return }
+        defer { priorityCapture = nil }
+        let showsCursor = settings.captureCursor
+        // ScreenCaptureKit can freeze the displays concurrently. Deliver each
+        // result to its original view as soon as it's ready, in any order.
+        try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+            for (index, screen) in screens.enumerated() {
+                group.addTask { @MainActor in
+                    guard self.active, !Task.isCancelled else { throw CancellationError() }
+                    return (index, try await captureDisplay(screen, showsCursor))
+                }
+            }
+            for try await (index, image) in group {
+                guard active, !Task.isCancelled else { group.cancelAll(); return }
+                try receive(index, image)
+            }
         }
     }
     // Controlled local fixture entry for automated interaction checks; never substitutes for a real screen capture.
-    func startFixture(_ image: CGImage) { if let screen = NSScreen.main { install([(screen,image)]) } }
-    private func install(_ snapshots: [(NSScreen,CGImage)], imageReady: Bool = true) {
+    func startFixture(_ image: CGImage) { if let screen = NSScreen.main { install([SelectionView(image: image, screen: screen, settings: settings)]) } }
+    private func makeWindow(for view: SelectionView) -> CaptureWindow {
+        let screen = view.screen, imageReady = view.isImageReady
+        let window = CaptureWindow(contentRect:screen.frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        window.level = .screenSaver; window.isOpaque = imageReady
+        window.backgroundColor = imageReady ? .black : CaptureWindow.waitingForSnapshotFill
+        window.hidesOnDeactivate = false; window.becomesKeyOnlyIfNeeded = false
+        window.acceptsMouseMovedEvents = true
+        window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
+        window.contentView = view; window.initialFirstResponder = view
+        return window
+    }
+    private func prefetchCapture(on screen: NSScreen, displays: [CGDirectDisplayID]) {
+        // The first panel already has a WindowServer ID. Only use the early
+        // inventory if we can exclude the whole app except for retained windows.
+        let lookup = Task.detached(priority: .userInitiated) { () -> SCShareableContent? in
+            guard !Task.isCancelled, let content = try? await SCShareableContent.currentProcess,
+                  content.applications.contains(where: { $0.processID == ProcessInfo.processInfo.processIdentifier }),
+                  displays.allSatisfy({ id in content.displays.contains { $0.displayID == id } }) else { return nil }
+            return content
+        }
+        inventory = lookup
+        let request = ScreenCaptureService.request(for: screen, showsCursor: settings.captureCursor)
+        priorityCapture = (ScreenCaptureService.screenID(screen), Task.detached(priority: .userInitiated) {
+            guard let content = await lookup.value, !Task.isCancelled else { return nil }
+            return try await request(content)
+        })
+    }
+    private func install(_ surfaces: [SelectionView], prefetch: Bool = false) {
         guard active, windows.isEmpty else { return }
-        for (screen,image) in snapshots {
-            let window = CaptureWindow(contentRect:screen.frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-            window.level = .screenSaver; window.isOpaque = imageReady
-            window.backgroundColor = imageReady ? .black : CaptureWindow.waitingForSnapshotFill
-            window.hidesOnDeactivate = false; window.becomesKeyOnlyIfNeeded = false
-            window.acceptsMouseMovedEvents = true
-            window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
-            let view = SelectionView(image:image,screen:screen,settings:settings,isImageReady:imageReady)
+        for view in surfaces {
+            let window = (view.window as? CaptureWindow) ?? makeWindow(for: view)
             view.onChange = { [weak self,weak view] in if let view { self?.selectionChanged(view) } }
             view.onEscape = { [weak self, weak window] in self?.handleEscape(in: window) ?? false }
             view.onSelectionInvalidated = { [weak self, weak view] in
@@ -287,9 +361,14 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                 guard let self, let document = view?.document else { return }
                 self.onAnnotationDefaultsChange?(document.annotationDefaults)
             }
-            window.contentView = view; window.initialFirstResponder = view
-            windows.append(window); views.append(view); window.orderFrontRegardless()
+            windows.append(window); views.append(view)
+            if prefetch, capturer == nil, windows.count == 1 {
+                let target = surfaces.first { $0.screen.frame.contains(NSEvent.mouseLocation) } ?? view
+                prefetchCapture(on: target.screen, displays: surfaces.map { ScreenCaptureService.screenID($0.screen) })
+            }
+            window.orderFrontRegardless()
         }
+        preparedWindow = nil
         focus()
         loadWindows()
         if let initialDisplayID, let view = views.first(where: { ScreenCaptureService.screenID($0.screen) == initialDisplayID }) { view.selection = view.bounds; view.needsDisplay = true; selectionChanged(view) }
@@ -405,6 +484,9 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     }
     private func close() {
         active = false
+        preparedWindow = nil
+        inventory?.cancel(); inventory = nil
+        priorityCapture?.task.cancel(); priorityCapture = nil
         stopWaitingForMenu()
         refreshTask?.cancel(); refreshTask = nil
         cancelTranslation()
@@ -591,10 +673,11 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
     }
     private func selectionChanged(_ view: SelectionView) {
         guard active, views.contains(where: { $0 === view }) else { return }
-        let changedScreen = selectedView !== view
-        if changedScreen { selectedView?.privacyReview.reset(); selectedView?.commitTextEditing(); selectedView?.clearTranslationOverlay() }
+        if let previous = selectedView, previous !== view {
+            previous.privacyReview.reset(); previous.commitTextEditing(); previous.clearTranslationOverlay()
+            previous.setColorPicking(false); previous.selection = .zero; previous.needsDisplay = true
+        }
         selectedView = view
-        views.filter { $0 !== view }.forEach { $0.setColorPicking(false); $0.selection = .zero; $0.needsDisplay = true }
         view.privacyReview.prepare(in: view)
         if pendingMediaCompletion, view.isImageReady, !view.isDraggingSelection {
             complete(primaryAction); return
@@ -604,7 +687,11 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
             toolbar?.isHidden = true; optionsBar?.isHidden = true; sideToolbar?.isHidden = true; radiusPanel?.isHidden = true
             return
         }
-        if chromeOwner !== view || changedScreen {
+        prepareChrome(for: view)
+        layoutChrome()
+    }
+    private func prepareChrome(for view: SelectionView) {
+        if chromeOwner !== view {
             if let chromeOwner { ToolbarHoverTarget.clear(in: chromeOwner) }
             toolbar?.removeFromSuperview(); optionsBar?.removeFromSuperview(); sideToolbar?.removeFromSuperview(); radiusPanel?.removeFromSuperview()
             toolbar = nil; optionsBar = nil; sideToolbar = nil; radiusPanel = nil; radiusPanelObservation = nil
@@ -671,8 +758,16 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
                     }
                 }
             }
+            // Only warm the first visible controls. Hidden hosts cannot intercept
+            // input or show up in the screen image while the pixels are pending.
+            toolbar?.isHidden = true; optionsBar?.isHidden = true; radiusPanel?.isHidden = true
+            if selectedView == nil {
+                let frames = CaptureChromeLayout.arrange(selection: .zero, bounds: view.bounds, manualOrigin: nil,
+                    showsSide: sideToolbar != nil, showsMain: toolbar != nil, configuration: configuration, skin: settings.captureToolbarSkin)
+                toolbar?.frame = frames.toolbar; sideToolbar?.frame = frames.side
+                toolbar?.layoutSubtreeIfNeeded(); sideToolbar?.layoutSubtreeIfNeeded()
+            }
         }
-        layoutChrome()
     }
     private func dragToolbar(_ delta: CGPoint, beginning: Bool) {
         guard let toolbar else { return }
@@ -681,7 +776,8 @@ private extension NSHostingView where Content: SkinnableCaptureChrome {
         layoutChrome()
     }
     private func layoutChrome() {
-        guard let view = selectedView, !view.selection.isEmpty else { return }
+        guard let view = selectedView, chromeOwner === view, view.isImageReady,
+              view.selection.width >= 2, view.selection.height >= 2 else { return }
         let frames = CaptureChromeLayout.arrange(selection:view.selection, bounds:view.bounds, manualOrigin:manualToolbarOrigin,
                                                 showsSide: sideToolbar != nil, showsMain: toolbar != nil, configuration: settings.captureToolbar, skin: settings.captureToolbarSkin)
         toolbar?.isHidden = false

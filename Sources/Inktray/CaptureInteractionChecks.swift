@@ -30,6 +30,7 @@ import SwiftUI
         try require(finishes == 0 && pendingView.croppedImage() == nil && pendingView.window?.isVisible == true,
                     "Pending capture completed using placeholder pixels")
         var otherDisplayResult = "skipped: only one display available"
+        var idleView: SelectionView?
         if let otherScreen = NSScreen.screens.first(where: { ScreenCaptureService.screenID($0) != ScreenCaptureService.screenID(screen) }) {
             guard let otherView = newSelectionView(after: existingBeforePending, screen: otherScreen) else {
                 throw failure("Missing second display input surface")
@@ -39,6 +40,7 @@ import SwiftUI
             try require(otherView.replaceInitialBackground(try fixture(for: otherView)), "Second display initial pixels failed")
             try require(pendingView.selection == initialSelection && pending.currentSelectionView === pendingView,
                         "Loading an unselected display discarded the first drag on another display")
+            idleView = otherView
             otherDisplayResult = "passed"
         }
         let image = try fixture(for: pendingView)
@@ -48,6 +50,20 @@ import SwiftUI
                     "Captured pixels discarded the first completed drag")
         try require(visibleChrome(in: pendingView).contains { $0.identifier?.rawValue == "capture-toolbar" },
                     "Ready capture did not expose its existing selection toolbar")
+        if let other = idleView {
+            // Flush the initial image. Setting needsDisplay to false doesn't
+            // clear the dirty region queued by AppKit on this window.
+            other.window?.displayIfNeeded()
+            try require(!other.needsDisplay, "Initial display is still pending")
+            try drag(pendingView, from: end, to: CGPoint(x: 350, y: 290))
+            try require(!other.needsDisplay, "Dragging a selection invalidated the idle display")
+            pendingView.setColorPicking(true)
+            try drag(other, from: start, to: end)
+            try require(pending.currentSelectionView === other && other.selection == initialSelection &&
+                        pendingView.selection.isEmpty && !pendingView.presentation.isColorPicking &&
+                        visibleChrome(in: pendingView).isEmpty && !visibleChrome(in: other).isEmpty,
+                        "Switching displays left selection or toolbar state on the previous display")
+        }
         pending.cancel()
         pendingView.onChange?()
         try require(pending.currentSelectionView == nil && visibleChrome(in: pendingView).isEmpty,

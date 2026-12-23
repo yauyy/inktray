@@ -32,7 +32,22 @@ import InktrayCore
         let saved = try SettingsStore(directory: folder).load()
         guard saved.captureHistoryEnabled, saved.captureHistoryDays == 1 else { throw failure("历史设置未保存。") }
         history.record(long)
-        history.record(short)
+        let png = folder.appendingPathComponent("overwritten.png")
+        model.saveImage(long, to: png, record: false)
+        model.saveImage(short, to: png, record: true)
+        model.settings.captureHistoryDays = 7
+        guard await ImageExport.pendingSave?.value == true, ImageExport.pendingSave == nil,
+              model.status == "已保存：overwritten.png",
+              let final = NSBitmapImageRep(data: try Data(contentsOf: png))?.cgImage else {
+            throw failure("连续保存图片未正确完成。")
+        }
+        try ScrollCaptureChecks.identical(final, short, "同名文件没有保留最后一次保存的内容")
+        model.settings.captureHistoryDays = 1
+        model.saveImage(short, to: folder.appendingPathComponent("missing/failure.png"), record: true)
+        guard await ImageExport.pendingSave?.value == false, model.error != nil else {
+            throw failure("写入失败未反馈错误。")
+        }
+        model.error = nil
         await history.waitUntilIdle()
         let entries = history.entries
         guard history.error == nil, entries.count == 2, let latest = entries.first, latest.height == short.height,
@@ -68,7 +83,15 @@ import InktrayCore
         guard history.entries == [entries[1]] else { throw failure("停用后历史仍在新增或丢失。") }
         model.settings.captureHistoryEnabled = true
         history.record(long)
+        let jpg = folder.appendingPathComponent("cleared.jpg")
+        model.saveImage(short, to: jpg, record: true)
+        model.status = "正在识别截图…"
         history.clear()
+        guard await ImageExport.pendingSave?.value == true,
+              model.status == "正在识别截图…",
+              try Data(contentsOf: jpg).starts(with: [0xff, 0xd8]) else {
+            throw failure("清空历史中断了用户要求保存的 JPEG。")
+        }
         await history.waitUntilIdle()
         guard history.entries.isEmpty, history.error == nil, !manager.fileExists(atPath: store.root.path) else {
             throw failure("清空后仍有图片、索引或迟到写入。")
@@ -76,7 +99,8 @@ import InktrayCore
 
         let report = ["defaultOff": true, "settingsPersistence": true, "disabledNoWrites": true,
                       "localVisionSearch": true, "finalPixelsOnly": true, "longCaptureSearch": true,
-                      "reopen": true, "remove": true, "expiry": true, "clearDuringSave": true]
+                      "reopen": true, "remove": true, "expiry": true, "clearDuringSave": true,
+                      "orderedImageSaves": true, "saveFailure": true, "clearDuringExport": true]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appendingPathComponent("capture-history.json"))
     }

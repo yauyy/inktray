@@ -27,6 +27,7 @@ enum ScreenshotOCRDestination {
     @Published var shortcutFailure = false
     @Published var document: ImageDocument?
     @Published var settings = UserSettings() { didSet {
+        preparedCapture = nil
         if settings.captureHistoryEnabled != oldValue.captureHistoryEnabled || settings.captureHistoryDays != oldValue.captureHistoryDays {
             configureCaptureHistory()
         }
@@ -66,8 +67,9 @@ enum ScreenshotOCRDestination {
         if speech.activeTarget == .translation { speech.stop() }
         translationInputsChanged()
     } }
-    @Published var status = "就绪"
-    @Published var error: String? { didSet { screenCapturePermissionIssue = false } }
+    private var saveFeedbackID: UUID?
+    @Published var status = "就绪" { didSet { saveFeedbackID = nil } }
+    @Published var error: String? { didSet { saveFeedbackID = nil; screenCapturePermissionIssue = false } }
     @Published private(set) var screenCapturePermissionIssue = false
     @Published var isBusy = false
     @Published var isCapturing = false
@@ -100,6 +102,7 @@ enum ScreenshotOCRDestination {
     private var taskKind = ""
     private var inputRevision = 0
     private var coordinator: CaptureCoordinator?
+    private var preparedCapture: CaptureCoordinator?
     private var scrollSession: ScrollCaptureSession?
     private var previousFrontmostApp: NSRunningApplication?
     private(set) var recordingController: RecordingController?
@@ -133,6 +136,12 @@ enum ScreenshotOCRDestination {
     private func configureCaptureHistory() {
         captureHistory.configure(directory: store?.directory, enabled: settings.captureHistoryEnabled, days: settings.captureHistoryDays)
     }
+    func preloadCapture() {
+        guard !isCapturing, !mediaActive, preparedCapture == nil else { return }
+        let session = CaptureCoordinator(settings: settings)
+        session.preloadToolbar()
+        preparedCapture = session
+    }
     func captureRegion(intent: CaptureAction = .edit, selectDisplay: Bool = false, ocrDestination: ScreenshotOCRDestination = .clipboard,
                        preserving menu: GlobalShortcuts.MenuTracking? = nil) {
         guard !screenColorPicker.isSampling else { return }
@@ -148,7 +157,7 @@ enum ScreenshotOCRDestination {
         if screenCapturePermissionIssue { error = nil }
         let display = selectDisplay ? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }).map { ScreenCaptureService.screenID($0) } : nil
         let capture = prepareCaptureSession(intent: intent, display: display, ocrDestination: ocrDestination)
-        do { try capture.prepare(preserving: menu) }
+        do { try capture.prepare(preserving: menu, prefetch: true) }
         catch { captureFailed(error, session:capture); return }
         // Keep existing application windows on the desktop. The capture layer
         // covers them temporarily and excludes only its own input surface.
@@ -164,7 +173,10 @@ enum ScreenshotOCRDestination {
         setScreenCapturePermissionGuideVisible?(false)
         onTransientFeedback?(nil)
         isCapturing = true
-        let capture = CaptureCoordinator(settings: settings, primaryAction: intent, initialDisplayID: display); coordinator = capture
+        let prepared = intent == .edit && display == nil ? preparedCapture : nil
+        preparedCapture = nil
+        let capture = prepared ?? CaptureCoordinator(settings: settings, primaryAction: intent, initialDisplayID: display)
+        coordinator = capture
         capture.onAnnotationDefaultsChange = { [weak self] defaults in self?.rememberAnnotationDefaults(defaults) }
         capture.onCopiedImage = { [weak self] in self?.captureHistory.record($0) }
         capture.onCopySampledColor = { [weak self] color in self?.copyText(color) ?? false }
@@ -480,13 +492,24 @@ enum ScreenshotOCRDestination {
         let response = panel.runModal()
         focus.restore()
         guard response == .OK, let url = panel.url else { return }
-        do {
-            let isJPEG = ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
-            guard let data = ImageExport.encoded(image, jpeg: isJPEG) else { throw CoreError.message("图片编码失败。") }
-            try data.write(to: url, options: .atomic); status = "已保存：\(url.lastPathComponent)"
-            if snapshot != nil { captureHistory.record(image) }
-        } catch { self.error = error.localizedDescription }
+        saveImage(image, to: url, record: snapshot != nil)
     }
+    func saveImage(_ image: CGImage, to url: URL, record: Bool) {
+        let recordHistory = record ? captureHistory.recordAfterSave(image) : nil
+        let id = UUID()
+        saveFeedbackID = id
+        ImageExport.save(image, to: url) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                if saveFeedbackID == id && !screenCapturePermissionIssue { self.error = error.localizedDescription }
+                else { onTransientFeedback?("保存失败：\(error.localizedDescription)") }
+                return
+            }
+            if saveFeedbackID == id { status = "已保存：\(url.lastPathComponent)" }
+            recordHistory?()
+        }
+    }
+
     func recognize(thenTranslate: Bool = false) {
         recognize(document, screenshotDestination: nil, thenTranslate: thenTranslate)
     }
