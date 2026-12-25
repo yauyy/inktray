@@ -81,18 +81,46 @@ struct ApplicationQuitPolicy {
     static func restore() {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
     }
+
+    static func orderOutWithoutPromoting(_ window: NSWindow, otherWindows: [WorkspaceWindow], returningFocus focus: DialogFocus) {
+        let suppressed = otherWindows.filter { $0 !== window }
+        suppressed.forEach { $0.suppressesAutomaticFocus = true }
+        defer { suppressed.forEach { $0.suppressesAutomaticFocus = false } }
+        window.orderOut(nil)
+        focus.restore()
+    }
+}
+
+/// Prevents AppKit from promoting another background workspace window when a
+/// transient window closes back to the caller's application.
+@MainActor class WorkspaceWindow: NSWindow {
+    var suppressesAutomaticFocus = false
+    required override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask,
+                           backing backingStoreType: NSWindow.BackingStoreType, defer flag: Bool) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
+    }
+    override var canBecomeKey: Bool { !suppressesAutomaticFocus && super.canBecomeKey }
+    override var canBecomeMain: Bool { !suppressesAutomaticFocus && super.canBecomeMain }
 }
 
 /// AppKit can activate InkTray for a dialog on a nonactivating media panel.
 /// Return focus before closing the panel so another workspace window is not raised.
 @MainActor struct DialogFocus {
-    private let previous = NSWorkspace.shared.frontmostApplication
+    private let previous: NSRunningApplication?
 
-    func restore() {
-        guard let previous, !previous.isTerminated, !previous.isHidden,
-              previous.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier else { return }
+    init(previous: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
+        self.previous = previous
+    }
+
+    var hasExternalTarget: Bool {
+        guard let previous, !previous.isTerminated, !previous.isHidden else { return false }
+        return previous.processIdentifier != ProcessInfo.processInfo.processIdentifier
+    }
+
+    @discardableResult func restore() -> Bool {
+        guard hasExternalTarget, let previous,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier else { return false }
         NSApp.yieldActivation(to: previous)
-        previous.activate()
+        return previous.activate()
     }
 }

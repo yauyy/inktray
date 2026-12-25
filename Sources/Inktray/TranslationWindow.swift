@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-@MainActor final class TranslationWindow: NSWindow {
+@MainActor final class TranslationWindow: WorkspaceWindow {
     weak var dragArea: NSView?
     private var pointerOffset: CGPoint?
 

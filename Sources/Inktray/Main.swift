@@ -267,10 +267,10 @@ enum AppVersion {
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     let model = AppModel()
-    private var translationWindow: NSWindow!
-    private var preferencesWindow: NSWindow!
-    private var editorWindow: NSWindow!
-    private var historyWindow: NSWindow?
+    private var translationWindow: WorkspaceWindow!
+    private var preferencesWindow: WorkspaceWindow!
+    private var editorWindow: WorkspaceWindow!
+    private var historyWindow: WorkspaceWindow?
     private var statusItem: NSStatusItem!
     private var shortcuts: GlobalShortcuts { model.shortcuts }
     private let transientFeedback = TransientFeedback()
@@ -282,7 +282,22 @@ enum AppVersion {
     private var pendingScreenCaptureRestart = false
     private var pendingUpdate: PreparedAppUpdate?
     private var updateExitSignal: FileHandle?
+    private var lastExternalApplication: NSRunningApplication?
+    private var translationReturnFocus: DialogFocus?
+    private var pendingTranslationReturnFocus: DialogFocus?
+    private var workspaceActivationObserver: NSObjectProtocol?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            lastExternalApplication = frontmost
+        }
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            MainActor.assumeIsolated { self?.lastExternalApplication = app }
+        }
         let launchEvent = NSAppleEventManager.shared().currentAppleEvent
         let startsInBackground = ApplicationBackgroundMode.shouldEnterAtLaunch(
             arguments: CommandLine.arguments, event: launchEvent,
@@ -368,7 +383,8 @@ enum AppVersion {
             case .captureHistory: showCaptureHistory()
             case .clearRecordingAnnotations: model.recordingController?.clearAnnotations()
             case .translation:
-                if NSApp.isHidden { NSApp.unhide(nil) }
+                captureTranslationReturnFocus()
+                if NSApp.isHidden { NSApp.unhideWithoutActivation() }
                 if translationWindow.isMiniaturized { translationWindow.deminiaturize(nil) }
                 translate()
                 // Raise over other floating windows without toggling the user's pin.
@@ -401,7 +417,7 @@ enum AppVersion {
             .debounce(for: .milliseconds(350), scheduler: RunLoop.main)
             .sink { [weak model] _ in model?.preloadCapture() }
     }
-    private func makeWindow(title: String, size: CGSize, minimum: CGSize, type: NSWindow.Type = NSWindow.self) -> NSWindow {
+    private func makeWindow(title: String, size: CGSize, minimum: CGSize, type: WorkspaceWindow.Type = WorkspaceWindow.self) -> WorkspaceWindow {
         let w = type.init(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         w.title = title; w.minSize = minimum; w.center(); w.delegate = self; w.isReleasedWhenClosed = false
         w.titlebarAppearsTransparent = true; w.backgroundColor = .windowBackgroundColor
@@ -492,6 +508,27 @@ enum AppVersion {
         }
         return nil
     }
+    func applicationWillBecomeActive(_ notification: Notification) {
+        guard translationReturnFocus == nil, let lastExternalApplication else { return }
+        let focus = DialogFocus(previous: lastExternalApplication)
+        if focus.hasExternalTarget { pendingTranslationReturnFocus = focus }
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        translationReturnFocus = nil
+        pendingTranslationReturnFocus = nil
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === translationWindow {
+            if let pending = pendingTranslationReturnFocus {
+                translationReturnFocus = pending
+                pendingTranslationReturnFocus = nil
+            }
+        } else if window === preferencesWindow || window === editorWindow || window === historyWindow {
+            translationReturnFocus = nil
+            pendingTranslationReturnFocus = nil
+        }
+    }
     func windowDidResignKey(_ notification: Notification) {
         if notification.object as? NSWindow === translationWindow, !model.translationPinned {
             translationWindow.level = .normal
@@ -499,15 +536,28 @@ enum AppVersion {
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === translationWindow { model.speech.stop() }
-        sender.orderOut(nil)
-        if sender === historyWindow { sender.contentView = nil }
         let ordinaryWindows = [translationWindow, preferencesWindow, editorWindow, historyWindow].compactMap { $0 }
+        let returnFocus = sender === translationWindow ? translationReturnFocus : nil
+        if sender === translationWindow {
+            translationReturnFocus = nil
+            pendingTranslationReturnFocus = nil
+        }
+        if let returnFocus, returnFocus.hasExternalTarget {
+            ApplicationBackgroundMode.orderOutWithoutPromoting(sender, otherWindows: ordinaryWindows, returningFocus: returnFocus)
+        } else {
+            sender.orderOut(nil)
+        }
+        if sender === historyWindow { sender.contentView = nil }
         if !ordinaryWindows.contains(where: \.isVisible) {
             ApplicationBackgroundMode.enter(windows: [])
         }
         return false
     }
     func applicationWillTerminate(_ notification: Notification) {
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+            self.workspaceActivationObserver = nil
+        }
         model.speech.stop(); model.flushAnnotationDefaults(); shortcuts.stop(); pins.closeAll(); model.closePinnedRecordings()
     }
     @objc func quitApplication() {
@@ -524,13 +574,21 @@ enum AppVersion {
         pendingScreenCaptureRestart = true
         quitApplication()
     }
+    private func captureTranslationReturnFocus() {
+        let focus = DialogFocus()
+        if focus.hasExternalTarget {
+            translationReturnFocus = focus
+            pendingTranslationReturnFocus = nil
+        }
+    }
     @objc func show() {
         if model.page == .settings {
             showSettings(on: nil)
             return
         }
-        ApplicationBackgroundMode.restore()
         let window = model.page == .image ? editorWindow : translationWindow
+        if window === translationWindow { captureTranslationReturnFocus() }
+        ApplicationBackgroundMode.restore()
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
     }
 

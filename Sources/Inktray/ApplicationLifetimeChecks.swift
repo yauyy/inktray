@@ -70,10 +70,10 @@ import Carbon
         let pinImage = try fixture()
         let originalPolicy = NSApp.activationPolicy()
         NSApp.setActivationPolicy(.regular)
-        let ordinary = (0..<3).map { index -> NSWindow in
-            let window = NSWindow(contentRect: CGRect(x: CGFloat(40 + index * 35), y: CGFloat(80 + index * 35),
-                                                      width: 220, height: 120),
-                                  styleMask: .titled, backing: .buffered, defer: false)
+        let ordinary = (0..<3).map { index -> WorkspaceWindow in
+            let window = WorkspaceWindow(contentRect: CGRect(x: CGFloat(40 + index * 35), y: CGFloat(80 + index * 35),
+                                                             width: 220, height: 120),
+                                         styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.title = "退出生命周期检查 \(index + 1)"
             let text = NSTextView(frame: CGRect(x: 0, y: 0, width: 220, height: 120))
@@ -127,6 +127,22 @@ import Carbon
         ApplicationBackgroundMode.restore()
         try require(NSApp.activationPolicy() == .regular, "Repeated restore changed the regular activation policy")
 
+        ordinary[1].orderFront(nil)
+        ordinary[0].makeKeyAndOrderFront(nil)
+        ordinary[1].suppressesAutomaticFocus = true
+        try require(!ordinary[1].canBecomeKey && !ordinary[1].canBecomeMain,
+                    "WorkspaceWindow still accepted automatic focus while suppressed")
+        ordinary[1].suppressesAutomaticFocus = false
+        try require(ordinary[1].canBecomeKey && ordinary[1].canBecomeMain,
+                    "WorkspaceWindow did not restore focus capability after clearing suppression")
+        try require(!DialogFocus(previous: nil).hasExternalTarget && !DialogFocus(previous: .current).hasExternalTarget,
+                    "DialogFocus treated an absent or self application as an external return target")
+        ApplicationBackgroundMode.orderOutWithoutPromoting(ordinary[0], otherWindows: ordinary,
+                                                           returningFocus: DialogFocus(previous: nil))
+        try require(!ordinary[0].isVisible && ordinary[1].isVisible && !ordinary[1].isKeyWindow &&
+                    !ordinary[1].isMainWindow && !ordinary[1].suppressesAutomaticFocus,
+                    "Closing a transient window promoted or left a background workspace window suppressed")
+
         return [
             "ordinaryDockAndAbsentQuitRetainTray": "passed",
             "explicitTopQuitConsumedOnce": "passed",
@@ -143,6 +159,7 @@ import Carbon
             "accessoryAndRegularActivationPolicies": "passed",
             "backgroundAndReopenPreserveWindowText": "passed",
             "repeatedBackgroundAndRestore": "passed",
+            "transientCloseSuppressesBackgroundWindowPromotion": "passed",
             "topMenuAndTrayQuitWiring": "source reviewed: both target AppDelegate.quitApplication; private menu construction was not invoked",
             "physicalDockQuitAndTopMenuInput": "not executed: requires native UI verification",
             "physicalSystemLogoutRestartShutdown": "not executed: only constructed Apple-event descriptors were classified",
