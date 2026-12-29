@@ -52,8 +52,14 @@ import InktrayCore
         let entries = history.entries
         guard history.error == nil, entries.count == 2, let latest = entries.first, latest.height == short.height,
               latest.matches("  4827 "), !latest.matches("90764"), !latest.matches("9643"),
-              entries[1].matches("4827"), entries[1].matches("9643"), !entries[1].matches("90764") else {
-            throw failure("本机文字识别、遮挡隔离、长图分片或搜索失败。\(history.error ?? "")")
+              entries[1].matches("4827"), entries[1].matches("9643"), !entries[1].matches("90764"),
+              entries[1].matches("4827 9643"), !latest.matches("4827 9643"),
+              history.search("4827 9643").map(\.id) == [entries[1].id] else {
+            throw failure("本机文字识别、遮挡隔离、长图分片或多词搜索失败。\(history.error ?? "")")
+        }
+        let pinyinSample = CaptureHistoryEntry(id: UUID(), date: Date(), width: 100, height: 100, bytes: 10, text: "订单发票 2026")
+        guard pinyinSample.matches("dingdan 2026"), pinyinSample.matches("ddfp"), !pinyinSample.matches("fapiao 9999") else {
+            throw failure("中文拼音或首字母搜索失败。")
         }
         let reopened = try store.load(days: 1)
         let actual = try store.image(latest.id)
@@ -96,6 +102,7 @@ import InktrayCore
         guard history.entries.isEmpty, history.error == nil, !manager.fileExists(atPath: store.root.path) else {
             throw failure("清空后仍有图片、索引或迟到写入。")
         }
+        try await preview(model, output: output, prefix: "capture-history-empty")
 
         let report = ["defaultOff": true, "settingsPersistence": true, "disabledNoWrites": true,
                       "localVisionSearch": true, "finalPixelsOnly": true, "longCaptureSearch": true,
@@ -105,26 +112,26 @@ import InktrayCore
             .write(to: output.appendingPathComponent("capture-history.json"))
     }
 
-    private static func preview(_ model: AppModel, output: URL) async throws {
+    private static func preview(_ model: AppModel, output: URL, prefix: String = "capture-history") async throws {
         for (name, appearance, size) in [
-            ("light", NSAppearance.Name.aqua, CGSize(width: 810, height: 520)),
-            ("dark", NSAppearance.Name.darkAqua, CGSize(width: 660, height: 430))
+            ("light", NSAppearance.Name.aqua, CGSize(width: 820, height: 520)),
+            ("dark", NSAppearance.Name.darkAqua, CGSize(width: 660, height: 440))
         ] {
             let rect = CGRect(origin: .zero, size: size)
-            let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             defer { window.close() }
             window.appearance = NSAppearance(named: appearance)
-            let host = NSHostingView(rootView: CaptureHistoryView(model: model).tint(AppStyle.accent))
-            window.contentView = host
+            CaptureHistoryView.install(in: window, model: model)
             window.setContentSize(size)
+            guard let host = window.contentView else { throw failure("无法获取历史窗口内容视图。") }
             host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(250))
             host.layoutSubtreeIfNeeded()
             guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw failure("无法生成历史窗口预览。") }
             host.cacheDisplay(in: host.bounds, to: bitmap)
             guard let data = bitmap.representation(using: .png, properties: [:]) else { throw failure("历史窗口预览编码失败。") }
-            try data.write(to: output.appendingPathComponent("capture-history-\(name).png"))
+            try data.write(to: output.appendingPathComponent("\(prefix)-\(name).png"))
         }
         await model.captureHistory.waitUntilIdle()
     }

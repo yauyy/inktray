@@ -36,7 +36,7 @@ struct RecordingToolbarView: View {
                 ForEach(RecordingFormat.allCases) { Text($0.title).tag($0) }
             }
             pickerMenu("帧率", value: controller.options.fps.title, selection: $controller.options.fps) {
-                ForEach(RecordingFrameRate.allCases) { Text($0.title).tag($0) }
+                ForEach(RecordingFrameRate.supported(for: controller.options.format)) { Text($0.title).tag($0) }
             }
             pickerMenu("分辨率", value: controller.options.maxLongEdge.map { "最长边 \($0)" } ?? "原尺寸",
                        selection: resolutionLimited) {

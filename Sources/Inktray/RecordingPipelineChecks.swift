@@ -17,14 +17,18 @@ import ImageIO
         try require(try options.encodedPixelSize(for: retinaSelection) == retinaSelection,
                     "Default video resolution changed the selected pixel size")
         options.format = .gif
-        try require(try options.encodedPixelSize(for: retinaSelection) == CGSize(width: 1920, height: 1080),
-                    "Switching to GIF did not choose its supported default resolution")
+        try require(options.fps == .fps24 && (try options.encodedPixelSize(for: retinaSelection)) == CGSize(width: 1920, height: 1080),
+                    "Switching to GIF did not choose its supported default resolution and frame rate")
+        options.fps = .fps60
+        do { _ = try options.encodedPixelSize(for: CGSize(width: 320, height: 200)); throw failure("60 FPS GIF was accepted") }
+        catch { try require(error.localizedDescription.contains("30 FPS"), "60 FPS GIF did not explain the frame rate limit") }
+        options.fps = .fps24
         options.maxLongEdge = nil
         do { _ = try options.encodedPixelSize(for: retinaSelection); throw failure("Oversized original GIF was accepted") }
         catch { try require(error.localizedDescription.contains("1920"), "Oversized GIF did not explain the size limit") }
         options.format = .mp4
-        try require(try options.encodedPixelSize(for: retinaSelection) == retinaSelection,
-                    "Switching back to MP4 lost the original recording resolution")
+        try require(options.fps == .fps60 && (try options.encodedPixelSize(for: retinaSelection)) == retinaSelection,
+                    "Switching back to MP4 lost the original recording resolution or frame rate")
         options.maxLongEdge = 1920
         try require(try options.encodedPixelSize(for: retinaSelection) == CGSize(width: 1920, height: 1080),
                     "Configured maximum edge did not keep the selected aspect ratio")
@@ -55,7 +59,7 @@ import ImageIO
 
         var encoded: [[String: Any]] = []
         for format in RecordingFormat.allCases {
-            for fps in RecordingFrameRate.allCases {
+            for fps in RecordingFrameRate.supported(for: format) {
                 var settings = RecordingOptions(); settings.format = format; settings.fps = fps
                 let artifact = try await encodeFixture(options: settings, root: directory, pause: true)
                 let name = "fixture-\(format.rawValue)-\(fps.rawValue).\(format.fileExtension)"
@@ -104,6 +108,40 @@ import ImageIO
         do { _ = try RecordingEncoder(options: RecordingOptions(), pixelSize: CGSize(width: 160, height: 120), temporaryRoot: blockedRoot) }
         catch { creationFailed = true }
         try require(creationFailed && (try String(contentsOf: blockedRoot, encoding: .utf8)) == "fixture", "Write failure overwrote an unrelated file")
+
+        // Verify GIF finalize memory budget stops recording early and preserves recorded frames.
+        var gifBudgetOptions = RecordingOptions(); gifBudgetOptions.format = .gif
+        let budgetClock = RecordingFixtureClock()
+        let perFrame = RecordingEncoder.estimatedGIFFinalizeBytes(frameCount: 1, pixelSize: CGSize(width: 160, height: 120))
+        let budgeted = try RecordingEncoder(options: gifBudgetOptions, pixelSize: CGSize(width: 160, height: 120),
+                                            gifFinalizeByteBudget: perFrame * 3, clock: { budgetClock.now })
+        let budgetPixel = RecordingFixtureBuffers(pixel: try fixturePixel(index: 0), system: nil, microphone: nil)
+        for index in 0..<6 {
+            budgetClock.now = Double(index) / Double(gifBudgetOptions.fps.rawValue)
+            await budgeted.perform {
+                budgeted.receiveVideo(budgetPixel.pixel, sourceTime: budgetClock.now)
+                budgeted.tick()
+            }
+        }
+        let budgetedArtifact = try await budgeted.finish()
+        try require(budgetedArtifact.frameCount == 3 && budgetedArtifact.warning?.contains("内存") == true,
+                    "GIF finalize memory budget did not stop early with a preserved artifact: \(budgetedArtifact.frameCount)")
+        try budgetedArtifact.removeTemporaryFiles()
+
+        // Verify a finalize failure after frames were appended still cleans up its temp directory.
+        let failingGIF = try RecordingEncoder(options: gifBudgetOptions, pixelSize: CGSize(width: 160, height: 120))
+        let failingDir = failingGIF.directory
+        await failingGIF.perform {
+            failingGIF.receiveVideo(budgetPixel.pixel, sourceTime: 0)
+            failingGIF.tick()
+        }
+        try FileManager.default.removeItem(at: failingDir)
+        var finalizeFailed = false
+        do { _ = try await failingGIF.finish() }
+        catch { finalizeFailed = true }
+        try require(finalizeFailed && !FileManager.default.fileExists(atPath: failingDir.path),
+                    "Failed finalize did not report failure or left temporary files behind")
+
         try await checkAnnotationTimeline(directory: directory)
         return ["fixtureDirectory": directory.path, "encodedFiles": encoded, "audioSourcesAndMix": audioChecks, "pauseTimeline": "passed: 3-second fixture pause omitted",
                 "oddPixelPaddingAndConfiguredScaling": "passed", "emptyOutputAndCancel": "passed", "writeFailure": "passed",
@@ -248,7 +286,7 @@ import ImageIO
                 let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
                 let gif = properties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
                 let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime as String] ?? gif?[kCGImagePropertyGIFDelayTime as String]) as? Double ?? 0
-                try require(delay >= 0.01 && abs(delay * 100 - (delay * 100).rounded()) < 0.001, "GIF frame delay was not represented in centiseconds")
+                try require(delay >= 0.02 && abs(delay * 100 - (delay * 100).rounded()) < 0.001, "GIF frame delay was below 20ms or not represented in centiseconds")
                 duration += delay
             }
             try require(count == frameCount && abs(duration - 1) <= 0.011, "GIF FPS quantization changed its total duration")

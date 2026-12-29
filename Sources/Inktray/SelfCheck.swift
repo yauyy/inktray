@@ -53,6 +53,12 @@ import Carbon
                   migrated.captureMainToolbar, migrated.captureSideToolbar,
                   migrated.scrollCaptureAxis == .vertical, !migrated.scrollCaptureAutomaticCrop,
                   migrated.captureToolbar == CaptureToolbarConfiguration() else { throw StoreError.database }
+            // An unknown enum value in one field must fall back for that field only without resetting other settings.
+            let partialUnknown = Data("{\"ocr\":{\"mode\":\"futureMode\",\"baseURL\":\"http://127.0.0.1:1234/v1\",\"model\":\"x\",\"instruction\":\"\"},\"translation\":{\"mode\":\"localService\",\"baseURL\":\"http://127.0.0.1:1234/v1\",\"model\":\"kept-model\",\"instruction\":\"\"},\"scrollCaptureAxis\":\"diagonal\",\"copyClosesCapture\":false}".utf8)
+            let resilient = try JSONDecoder().decode(UserSettings.self, from: partialUnknown)
+            guard resilient.ocr == .ocr, resilient.translation.model == "kept-model", resilient.scrollCaptureAxis == .vertical, !resilient.copyClosesCapture else {
+                throw StoreError.database
+            }
             settings.captureMainToolbar = false
             settings.captureSideToolbar = false
             settings.scrollCaptureAxis = .horizontal
@@ -104,6 +110,9 @@ import Carbon
             guard shortcutManager.recordingClearBinding == combination else { throw StoreError.database }
             shortcutManager.setRecordingActive(false)
             guard shortcutManager.registeredCount == 0 else { throw StoreError.database }
+            // Best-effort registration at launch must keep non-conflicting shortcuts active even if one is occupied.
+            let partialFailures = shortcutManager.applyBestEffort(["capture": occupied, colorShortcut: combination])
+            guard partialFailures.count == 1, shortcutManager.registeredCount == 1 else { throw StoreError.database }
             let model = AppModel(storeDirectory:directory.appendingPathComponent("ui-database")); model.setImage(restored); model.page = .home
             render(NSHostingView(rootView:TranslationView(model:model)),size:CGSize(width:740,height:440),to:directory.appendingPathComponent("translation.png"))
             model.settingsSection = .shortcuts

@@ -67,16 +67,31 @@ final class RecordingEncoder: @unchecked Sendable {
     private var systemSamples: Int64 = 0
     private var microphoneSamples: Int64 = 0
     private let residentBaseline: UInt64
+    private let gifFinalizeByteBudget: UInt64
+    /// ImageIO encodes all GIF frames at finalize time (~11–12 bytes/pixel/frame peak).
+    static let defaultGIFFinalizeByteBudget: UInt64 = 2 * 1024 * 1024 * 1024
     private var audioMixer = RecordingAudioMixer()
     private var audioConverters: [RecordingAudioSource: AVAudioConverter] = [:]
     /// Read only from queue; used by the deterministic encoder fixture checks.
     var encodedFrameCount: Int { frameCount }
 
+    static func estimatedGIFFinalizeBytes(frameCount: Int, pixelSize: CGSize) -> UInt64 {
+        guard frameCount > 0, pixelSize.width > 0, pixelSize.height > 0 else { return 0 }
+        let pixels = UInt64(pixelSize.width).multipliedReportingOverflow(by: UInt64(pixelSize.height))
+        guard !pixels.overflow else { return .max }
+        let perFrame = pixels.partialValue.multipliedReportingOverflow(by: 12)
+        guard !perFrame.overflow else { return .max }
+        let total = perFrame.partialValue.multipliedReportingOverflow(by: UInt64(frameCount))
+        return total.overflow ? .max : total.partialValue
+    }
+
     init(options: RecordingOptions, pixelSize: CGSize,
          initialAnnotations: RecordingAnnotationSnapshot? = nil,
          temporaryRoot: URL = FileManager.default.temporaryDirectory,
+         gifFinalizeByteBudget: UInt64 = RecordingEncoder.defaultGIFFinalizeByteBudget,
          clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
         self.options = options; self.pixelSize = pixelSize; self.clock = clock
+        self.gifFinalizeByteBudget = gifFinalizeByteBudget
         annotations = OSAllocatedUnfairLock(initialState: initialAnnotations)
         residentBaseline = Self.residentBytes()
         guard pixelSize.width >= 2, pixelSize.height >= 2, pixelSize.width.isFinite, pixelSize.height.isFinite,
@@ -199,6 +214,10 @@ final class RecordingEncoder: @unchecked Sendable {
         do {
             while frameCount <= targetIndex {
                 guard try appendVideo(pixel, annotations: snapshot) else { break }
+                if options.format == .gif,
+                   Self.estimatedGIFFinalizeBytes(frameCount: frameCount, pixelSize: pixelSize) >= gifFinalizeByteBudget {
+                    fail("GIF 录制内存已达到上限，已停止并保留当前部分。"); return
+                }
             }
             try flushAudio(through: max(0, Int64((active - 0.5) * 48_000)))
             if now - lastResourceCheckAt >= 1 {
@@ -302,9 +321,12 @@ final class RecordingEncoder: @unchecked Sendable {
         await freeze()
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
-                guard frameCount > 0 else {
-                    writer?.cancelWriting(); gif = nil
+                func cleanup() {
+                    writer?.cancelWriting(); gif = nil; latestVideo = nil
                     try? FileManager.default.removeItem(at: directory)
+                }
+                guard frameCount > 0 else {
+                    cleanup()
                     let message = externalWarning ?? warning ?? "没有收到可编码的屏幕画面，请检查权限后重试。"
                     continuation.resume(throwing: RecordingFailure(message)); return
                 }
@@ -323,13 +345,21 @@ final class RecordingEncoder: @unchecked Sendable {
                         writer.endSession(atSourceTime: CMTime(value: Int64(frameCount), timescale: Int32(options.fps.rawValue)))
                         writer.finishWriting { [self] in
                             queue.async { [self] in
-                                latestVideo = nil
-                                if writer.status == .completed { continuation.resume(returning: result) }
-                                else { continuation.resume(throwing: RecordingFailure(writer.error?.localizedDescription ?? "MP4 文件封装失败。")) }
+                                if writer.status == .completed {
+                                    latestVideo = nil
+                                    continuation.resume(returning: result)
+                                } else {
+                                    let message = writer.error?.localizedDescription ?? "MP4 文件封装失败。"
+                                    cleanup()
+                                    continuation.resume(throwing: RecordingFailure(message))
+                                }
                             }
                         }
                     } else { throw RecordingFailure(writer?.error?.localizedDescription ?? "录制编码器已停止。") }
-                } catch { continuation.resume(throwing: error) }
+                } catch {
+                    cleanup()
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }

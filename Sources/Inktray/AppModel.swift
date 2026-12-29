@@ -132,7 +132,7 @@ enum ScreenshotOCRDestination {
         self.speech = speech ?? TranslationSpeechController()
         self.textPasteboard = textPasteboard
         self.screenColorPicker = screenColorPicker ?? ScreenColorPicker()
-        do { let store = try SettingsStore(directory: storeDirectory); self.store = store; settings = try store.load() }
+        do { let store = try SettingsStore(directory: storeDirectory); settings = try store.load(); self.store = store }
         catch { self.error = error.localizedDescription }
         configureCaptureHistory()
     }
@@ -611,7 +611,7 @@ enum ScreenshotOCRDestination {
             return result
         }
 
-        func visionLines() async throws -> [RecognizedTextBlock] {
+        @Sendable func visionLines() async throws -> [RecognizedTextBlock] {
             let recognition = Task.detached(priority: .userInitiated) {
                 try SystemOCR.recognizeBlocks(image, languageHint: source, mergeParagraphs: false)
             }
@@ -628,11 +628,15 @@ enum ScreenshotOCRDestination {
             original = blocks.map(\.text).joined(separator: "\n")
         } else {
             let ocrKey = try modelCredential("ocr")
-            let recognized = try await client.recognize(image, config: ocrConfig, credential: ocrKey,
-                                                        localOnly: localOnly, languageHint: source)
+            // Run Vision line geometry in parallel with the local OCR model so
+            // positioning adds no serial latency once the model responds.
+            async let modelRecognition = client.recognize(image, config: ocrConfig, credential: ocrKey,
+                                                          localOnly: localOnly, languageHint: source)
+            async let layoutLines = try? await visionLines()
+            let recognized = try await modelRecognition
             try Task.checkCancellation()
             let modelText = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lines = (try? await visionLines()) ?? []
+            let lines = await layoutLines ?? []
             if let located = SystemOCR.locateModelText(modelText, using: lines) {
                 blocks = located
                 original = modelText
@@ -820,7 +824,7 @@ enum ScreenshotOCRDestination {
             try store.save(updated); settings = updated
             shortcutFailure = false; shortcutMessage = "\(action.title)：\(binding == nil ? "已清除" : "已注册并保存")"
         } catch {
-            try? shortcuts.apply(old); shortcutFailure = true; shortcutMessage = error.localizedDescription
+            _ = shortcuts.applyBestEffort(old); shortcutFailure = true; shortcutMessage = error.localizedDescription
         }
     }
     func swapLanguages() {

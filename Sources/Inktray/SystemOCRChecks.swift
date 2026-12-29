@@ -78,6 +78,12 @@ import AppKit
         try require(SystemOCR.locateModelText("The reeding cost 12 dollars。", using: passage)?.first?.text == "The reeding cost 12 dollars。" &&
                     SystemOCR.locateModelText("The reading cost 17 dollars.", using: passage) == nil,
                     "OCR text alignment mishandled a typographic variant, a local correction or a conflicting number")
+        let lookalike = [RecognizedTextBlock(normalizedRect: lines[0].normalizedRect,
+                                             text: "Enable Al credit overages to use your Al credits before using Al quota.")]
+        let correctedLookalike = "Enable AI credit overages to use your AI credits before using AI quota."
+        try require(SystemOCR.locateModelText(correctedLookalike, using: lookalike)?.first?.text == correctedLookalike &&
+                    SystemOCR.locateModelText("Enable XY credit overages to use your Al credits before using Al quota.", using: lookalike) == nil,
+                    "OCR text alignment mishandled repeated I/l lookalikes or allowed adjacent mismatches")
 
         // Target-language guard: Chinese text with code tokens under auto -> zh-Hans must not be reverse-translated to English.
         try require(EngineClient.isAlreadyTargetLanguage(
@@ -97,6 +103,14 @@ import AppKit
                     "Translation prompt lacked explicit target-language guard")
         try require(EngineClient.parseTranslatedJSONArray("```json\n[\"你好\", \"世界\"]\n```", expectedCount: 2) == ["你好", "世界"],
                     "Batch block translation JSON parser failed on fenced JSON array")
+        try require(EngineClient.parseTranslatedJSONArray("[\"你好\", \"世界\"", expectedCount: 2) == ["你好", "世界"],
+                    "Batch block translation JSON parser failed when trailing bracket was omitted")
+        var streamParser = EngineClient.StreamingJSONStringArrayParser()
+        try require(streamParser.feed("```json\n[\"第一").isEmpty &&
+                    streamParser.feed("段 \\\"A\\\"").isEmpty &&
+                    streamParser.feed("\", \"第二段\"").count == 2 &&
+                    streamParser.hasCompleteElements && !streamParser.isInvalid,
+                    "Streaming JSON array parser failed on incremental chunks or omitted closing bracket")
 
         return ["mixedChineseEnglishNumbers": "passed", "ninePixelText": "passed", "transparentBlackAndWhiteText": "passed",
                 "explicitLanguageHints": "passed", "largeImageKeepsOriginalResolution": "passed", "opaqueRedactionPreserved": "passed",

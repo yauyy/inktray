@@ -234,6 +234,7 @@ import Translation
         try await verifyFileNamesAndVocabulary(model: targetModel, image: image)
         try await verifyPositionedScreenshotTranslation(model: targetModel, client: client, config: inferenceConfig)
         try await verifyIncrementalBatches(client: client, config: inferenceConfig)
+        try await verifyStreamingBatchTranslation(client: client, config: inferenceConfig)
         let systemResult = try await verifySystemTranslation(directory: directory, client: client)
 
         return ["systemTranslation": systemResult, "requestAndCredentialFormat": "passed", "trimAndDeduplicateIDs": "passed", "localizedConnectionAndProtocolErrors": "passed",
@@ -248,6 +249,7 @@ import Translation
                 "systemOCRPixelFixtureRoutesToClipboardAndTranslation": "passed",
                 "matchedLocalOCRBoundsAndSerialBatchRecovery": "passed",
                 "boundedScreenshotBatchesPreserveProgressOnFailure": "passed",
+                "streamingBatchTranslationAndMissingBracketRecovery": "passed",
                 "fieldNamesTranslateWithoutChangingSourceOrEmbeddedCode": "passed",
                 "automaticTargetManualOverrideAndOCR": "passed",
                 "translationHistoryRecordsCompletedResultsAndRestoresOffline": "passed",
@@ -299,7 +301,8 @@ import Translation
         var progress: [String] = []
         let batch = try await client.translateBlocks(["Good morning!", "123", "Good night!"], source: "auto", target: "zh-Hans",
                                                       config: .translation, credential: "", localOnly: true) { progress = $0 }
-        try require(batch.count == 3 && progress == [batch[0], "123", ""] && batch[1] == "123" && !batch[2].isEmpty &&
+        let validProgress = progress == [batch[0], "123", ""] || progress == ["", "123", batch[2]]
+        try require(batch.count == 3 && validProgress && batch[1] == "123" && !batch[0].isEmpty && !batch[2].isEmpty &&
                     CatalogFixtureProtocol.count == count, "系统分段翻译顺序、进度或网络隔离异常")
         return "passed: installed en/zh-Hans, automatic direction, history, generated image OCR and positioned translation, progress"
     }
@@ -740,6 +743,68 @@ import Translation
                     CatalogFixtureProtocol.count == first + 2, "后续批次失败后丢失了已完成的段落，或重复请求")
     }
 
+    private static func verifyStreamingBatchTranslation(client: EngineClient, config: EngineConfig) async throws {
+        func sseEvent(_ delta: String) -> String {
+            let payload = try! JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": delta]]]])
+            return "data: " + String(decoding: payload, as: UTF8.self) + "\n\n"
+        }
+
+        // Incremental SSE progress: first element displays before the second arrives,
+        // and an omitted trailing `]` still completes without redundant serial retries.
+        let index = CatalogFixtureProtocol.count
+        var snapshots: [[String]] = []
+        let streaming = Task {
+            try await client.translateBlocks(["First paragraph.", "Second paragraph."], source: "en", target: "zh-Hans",
+                                             config: config, credential: "", localOnly: true) { snapshots.append($0) }
+        }
+        defer { streaming.cancel() }
+        try await wait { CatalogFixtureProtocol.count > index }
+        CatalogFixtureProtocol.beginStream(at: index)
+        CatalogFixtureProtocol.sendChunk(at: index, text: sseEvent("[\"第一段\", "))
+        try await wait { snapshots.contains(["第一段", ""]) }
+        CatalogFixtureProtocol.sendChunk(at: index, text: sseEvent("\"第二段\"") + "data: [DONE]\n\n")
+        CatalogFixtureProtocol.finishStream(at: index)
+        let translated = try await streaming.value
+        try require(translated == ["第一段", "第二段"] && CatalogFixtureProtocol.count == index + 1,
+                    "流式批量翻译未能逐段上屏，或在缺尾括号时多余重试")
+
+        // If a stream finishes with the wrong element count, fall back cleanly to serial single-block translation.
+        let mismatchIndex = CatalogFixtureProtocol.count
+        let mismatched = Task {
+            try await client.translateBlocks(["Alpha", "Beta"], source: "en", target: "zh-Hans",
+                                             config: config, credential: "", localOnly: true)
+        }
+        defer { mismatched.cancel() }
+        try await wait { CatalogFixtureProtocol.count > mismatchIndex }
+        CatalogFixtureProtocol.beginStream(at: mismatchIndex)
+        CatalogFixtureProtocol.sendChunk(at: mismatchIndex, text: sseEvent("[\"合并成一段\"]") + "data: [DONE]\n\n")
+        CatalogFixtureProtocol.finishStream(at: mismatchIndex)
+        try await wait { CatalogFixtureProtocol.count > mismatchIndex + 1 }
+        try require(try chatMessage(at: mismatchIndex + 1, role: "user") == "Alpha", "流式项数不匹配未回退首段重译")
+        respondWithText("阿尔法", at: mismatchIndex + 1)
+        try await wait { CatalogFixtureProtocol.count > mismatchIndex + 2 }
+        try require(try chatMessage(at: mismatchIndex + 2, role: "user") == "Beta", "流式项数不匹配未回退次段重译")
+        respondWithText("贝塔", at: mismatchIndex + 2)
+        try require(try await mismatched.value == ["阿尔法", "贝塔"], "流式项数不匹配回退后的结果不正确")
+
+        // A stream that fails midway must not keep unverified items as finished paragraphs.
+        let brokenIndex = CatalogFixtureProtocol.count
+        var brokenProgress: [[String]] = []
+        let broken = Task {
+            try await client.translateBlocks(["One", "Two"], source: "en", target: "zh-Hans",
+                                             config: config, credential: "", localOnly: true) { brokenProgress.append($0) }
+        }
+        defer { broken.cancel() }
+        try await wait { CatalogFixtureProtocol.count > brokenIndex }
+        CatalogFixtureProtocol.beginStream(at: brokenIndex)
+        CatalogFixtureProtocol.sendChunk(at: brokenIndex, text: sseEvent("[\"一\", "))
+        try await wait { brokenProgress.contains(["一", ""]) }
+        CatalogFixtureProtocol.fail(at: brokenIndex, code: .timedOut)
+        let brokenMessage = await failureMessage(broken)
+        try require(brokenMessage.contains("超时") && brokenProgress.last == ["", ""],
+                    "流式中途失败后仍保留了未经校验的译文")
+    }
+
     private static func respondWithText(_ text: String, at index: Int) {
         CatalogFixtureProtocol.respond(at: index, json: #"{"choices":[{"message":{"content":"\#(text)"},"finish_reason":"stop"}]}"#)
     }
@@ -828,6 +893,20 @@ private final class CatalogFixtureProtocol: URLProtocol {
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
         instance.client?.urlProtocol(instance, didReceive: response, cacheStoragePolicy: .notAllowed)
         instance.client?.urlProtocol(instance, didLoad: Data(json.utf8))
+        instance.client?.urlProtocolDidFinishLoading(instance)
+    }
+    static func beginStream(at index: Int, status: Int = 200) {
+        guard let instance = active(at: index), let url = instance.request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Type": "text/event-stream; charset=utf-8"]) else { return }
+        instance.client?.urlProtocol(instance, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+    static func sendChunk(at index: Int, text: String) {
+        guard let instance = active(at: index) else { return }
+        instance.client?.urlProtocol(instance, didLoad: Data(text.utf8))
+    }
+    static func finishStream(at index: Int) {
+        guard let instance = active(at: index) else { return }
         instance.client?.urlProtocolDidFinishLoading(instance)
     }
     static func fail(at index: Int, code: URLError.Code) {

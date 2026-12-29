@@ -400,8 +400,13 @@ enum AppVersion {
         }
         shortcuts.onFailure = { [weak self] message in self?.model.shortcutFailure = true; self?.model.shortcutMessage = message }
         shortcuts.install()
-        do { try shortcuts.apply(model.settings.shortcuts); model.hotkeyStatus = "已注册的快捷键可在其他应用中使用。" }
-        catch { model.hotkeyStatus = error.localizedDescription; model.shortcutFailure = true; model.shortcutMessage = error.localizedDescription }
+        let shortcutFailures = shortcuts.applyBestEffort(model.settings.shortcuts)
+        if shortcutFailures.isEmpty {
+            model.hotkeyStatus = "已注册的快捷键可在其他应用中使用。"
+        } else {
+            let summary = shortcutFailures.joined(separator: "；")
+            model.hotkeyStatus = summary; model.shortcutFailure = true; model.shortcutMessage = summary
+        }
         if CommandLine.arguments.contains(AppUpdateInstaller.updatedArgument) {
             model.updates.installationCompleted()
             model.openSettings(.about)
@@ -416,6 +421,10 @@ enum AppVersion {
         captureObservation = model.$isCapturing.combineLatest(model.$settings, model.$mediaActive)
             .debounce(for: .milliseconds(350), scheduler: RunLoop.main)
             .sink { [weak model] _ in model?.preloadCapture() }
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(1500))
+            SystemOCR.warmUp()
+        }
     }
     private func makeWindow(title: String, size: CGSize, minimum: CGSize, type: WorkspaceWindow.Type = WorkspaceWindow.self) -> WorkspaceWindow {
         let w = type.init(contentRect:CGRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -626,14 +635,15 @@ enum AppVersion {
     @objc private func showCaptureHistory() {
         guard !model.isCapturing, !model.mediaActive else { NSSound.beep(); return }
         if historyWindow == nil {
-            let window = makeWindow(title: "InkTray · 截图历史", size: CGSize(width: 810, height: 520),
-                                    minimum: CGSize(width: 660, height: 430))
+            let window = makeWindow(title: "InkTray · 截图历史", size: CGSize(width: 820, height: 520),
+                                    minimum: CGSize(width: 660, height: 440))
+            CaptureHistoryView.install(in: window, model: model)
             historyWindow = window
             applyAppearance()
         }
         guard let window = historyWindow else { return }
         if !window.isVisible {
-            window.contentView = NSHostingView(rootView: CaptureHistoryView(model: model).tint(AppStyle.accent))
+            CaptureHistoryView.install(in: window, model: model)
         }
         if let screen = pointerScreen, window.screen != screen {
             let frame = screen.visibleFrame

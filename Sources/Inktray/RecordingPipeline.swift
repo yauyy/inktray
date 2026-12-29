@@ -14,6 +14,11 @@ enum RecordingFrameRate: Int, Codable, CaseIterable, Identifiable {
     case fps24 = 24, fps30 = 30, fps60 = 60
     var id: Int { rawValue }
     var title: String { "\(rawValue) FPS" }
+    /// GIF delays are quantized to centiseconds; 60 FPS yields 0.01s frames that
+    /// browsers and chat clients clamp to 0.10s. Cap GIF to 24/30 FPS.
+    static func supported(for format: RecordingFormat) -> [Self] {
+        format == .gif ? [.fps24, .fps30] : allCases
+    }
 }
 
 struct RecordingOptions: Equatable, Codable {
@@ -21,6 +26,7 @@ struct RecordingOptions: Equatable, Codable {
         didSet {
             if format != oldValue {
                 swap(&maxLongEdge, &otherFormatMaxLongEdge)
+                swap(&fps, &otherFormatFPS)
             }
         }
     }
@@ -29,8 +35,9 @@ struct RecordingOptions: Equatable, Codable {
     var systemAudio = false
     var microphone = false
     var maxLongEdge: Int?
-    // Keep each format's resolution choice when toggling between MP4 and GIF.
+    // Keep each format's resolution and frame rate when toggling between MP4 and GIF.
     private var otherFormatMaxLongEdge: Int? = 1920
+    private var otherFormatFPS = RecordingFrameRate.fps24
 
     func encodedPixelSize(for source: CGSize) throws -> CGSize {
         let content = try contentPixelSize(for: source)
@@ -46,6 +53,9 @@ struct RecordingOptions: Equatable, Codable {
         let size = CGSize(width: ceil(source.width * scale), height: ceil(source.height * scale))
         if format == .gif, max(size.width, size.height) > 1920 {
             throw RecordingFailure("GIF 最长边限 1920 像素，请选择缩放尺寸。")
+        }
+        if format == .gif, !RecordingFrameRate.supported(for: .gif).contains(fps) {
+            throw RecordingFailure("GIF 最高支持 30 FPS，请降低帧率。")
         }
         if format == .gif, systemAudio || microphone { throw RecordingFailure("GIF 不支持声音，请关闭音源后开始。") }
         return size

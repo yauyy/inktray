@@ -127,7 +127,21 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
             }
             suspended = false
         }
-        catch { clear(); bindings = previous; do { try registerAll() } catch { onFailure?("原快捷键恢复失败：\(error.localizedDescription)") }; throw error }
+        catch {
+            clear(); bindings = previous
+            let failures = registerBestEffort()
+            if !failures.isEmpty { onFailure?("原快捷键恢复失败：\(failures.joined(separator: "；"))") }
+            throw error
+        }
+    }
+    /// Registers each configured shortcut independently so one occupied key
+    /// does not disable unrelated shortcuts at launch or after resuming.
+    @discardableResult func applyBestEffort(_ proposed: [String: ShortcutBinding]) -> [String] {
+        do { try ShortcutBinding.validate(proposed) }
+        catch { return [error.localizedDescription] }
+        guard handler != nil else { return ["无法安装全局快捷键监听，请重新打开应用。"] }
+        clear(); bindings = proposed; suspended = false
+        return registerBestEffort()
     }
     func setRecordingActive(_ active: Bool) {
         guard active != recordingActive else { return }
@@ -147,6 +161,14 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
             try register(action)
         }
     }
+    private func registerBestEffort() -> [String] {
+        var failures: [String] = []
+        for action in ShortcutAction.allCases where action != .clearRecordingAnnotations || recordingActive {
+            do { try register(action) }
+            catch { failures.append("\(action.title)：\(error.localizedDescription)") }
+        }
+        return failures
+    }
     private func register(_ action: ShortcutAction) throws {
         guard let b = bindings[action.rawValue] else { return }
         var reference: EventHotKeyRef?
@@ -156,7 +178,11 @@ struct ShortcutBinding: Codable, Equatable, Hashable {
     }
     func suspend(_ flag: Bool) {
         if flag && !suspended { clear(); suspended = true }
-        else if !flag && suspended { suspended = false; do { try registerAll() } catch { onFailure?(error.localizedDescription) } }
+        else if !flag && suspended {
+            suspended = false
+            let failures = registerBestEffort()
+            if !failures.isEmpty { onFailure?(failures.joined(separator: "；")) }
+        }
     }
     func stop() {
         NotificationCenter.default.removeObserver(self)

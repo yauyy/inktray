@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import UniformTypeIdentifiers
 import Vision
 
@@ -15,6 +16,8 @@ struct RecognizedTextBlock: Equatable, Sendable {
 /// from before annotations/redactions were composited.
 enum SystemOCR {
     static let preparationPadding = 16
+    private static let warmUpLock = NSLock()
+    private static var hasRecognized = false
     private static let listEntryMarker = try! NSRegularExpression(pattern:
         #"^\s*(?:[-+*]\s+|[•◦▪▫‣●○·①-⑳]\s*|(?:\p{Nd}{1,4}|[A-Za-z])(?:[.．](?=\s|\p{Han}|$)|[)）、])|[（(](?:\p{Nd}{1,4}|[一二三四五六七八九十]+)[)）]|[一二三四五六七八九十]+、)"#)
     private static let filePath = try! NSRegularExpression(pattern:
@@ -34,8 +37,43 @@ enum SystemOCR {
         return mergeParagraphs ? mergeParagraphBlocks(checked) : checked
     }
 
+    /// Primes Vision's accurate text recognizer off the main thread so the first
+    /// screenshot translation does not hit a multi-second cold-start stall.
+    static func warmUp() {
+        let shouldRun = warmUpLock.withLock { () -> Bool in
+            guard !hasRecognized else { return false }
+            hasRecognized = true
+            return true
+        }
+        guard shouldRun,
+              let context = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 18, nil)
+        let attr = NSAttributedString(string: "A中", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+        ])
+        context.textMatrix = .identity
+        context.textPosition = CGPoint(x: 8, y: 9)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), context)
+        guard let image = context.makeImage() else { return }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        if let supported = try? request.supportedRecognitionLanguages() {
+            request.recognitionLanguages = languages(for: "auto", supported: supported)
+        }
+        request.automaticallyDetectsLanguage = false
+        request.usesLanguageCorrection = true
+        try? VNImageRequestHandler(cgImage: image).perform([request])
+    }
+
     private static func recognizeLines(_ image: CGImage, languageHint: String, usesLanguageCorrection: Bool) throws -> [RecognizedTextBlock] {
         try Task.checkCancellation()
+        warmUpLock.withLock { hasRecognized = true }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let supported = try request.supportedRecognitionLanguages()
@@ -190,20 +228,30 @@ enum SystemOCR {
         func match(_ blocks: [RecognizedTextBlock]) -> [RecognizedTextBlock]? {
             var offset = 0
             var positioned: [RecognizedTextBlock] = []
-            var usedLetterCorrection = false
             for block in blocks {
                 let start = offset
                 let letters = block.text.filter { !$0.isWhitespace }
                 let count = letters.count
+                let maxCorrections = max(1, count / 16)
+                var corrections = 0
+                var lastCorrectionIndex: Int?
                 for (index, char) in letters.enumerated() {
                     guard offset < positions.count else { return nil }
                     let modelChar = text[positions[offset]]
                     if modelChar != char && equivalentGlyph(modelChar) != equivalentGlyph(char) {
-                        // One interior letter in a longer block may differ. The rest of the
-                        // screenshot, including numbers and the text on both sides, must agree.
-                        guard !usedLetterCorrection, count >= 8, index >= 2, index + 2 < count,
-                              char.isLetter, modelChar.isLetter, !char.isNumber, !modelChar.isNumber else { return nil }
-                        usedLetterCorrection = true
+                        guard char.isLetter, modelChar.isLetter, !char.isNumber, !modelChar.isNumber,
+                              corrections < maxCorrections else { return nil }
+                        if isConfusableGlyphPair(char, modelChar) {
+                            // Common OCR lookalikes (e.g. I vs l) can appear near block edges
+                            // or multiple times in a long paragraph, as long as they are isolated.
+                            guard count >= 2, lastCorrectionIndex.map({ index - $0 >= 2 }) ?? true else { return nil }
+                        } else {
+                            // General single-letter discrepancies remain strictly interior and isolated.
+                            guard count >= 8, index >= 2, index + 2 < count,
+                                  lastCorrectionIndex.map({ index - $0 >= 4 }) ?? true else { return nil }
+                        }
+                        corrections += 1
+                        lastCorrectionIndex = index
                     }
                     offset += 1
                 }
@@ -216,6 +264,13 @@ enum SystemOCR {
         }
         // Vision's observation order can interleave columns differently from its paragraphs.
         return match(mergeParagraphBlocks(lines)) ?? match(lines)
+    }
+
+    private static func isConfusableGlyphPair(_ lhs: Character, _ rhs: Character) -> Bool {
+        switch (lhs, rhs) {
+        case ("I", "l"), ("l", "I"), ("O", "o"), ("o", "O"): return true
+        default: return false
+        }
     }
 
     private static func equivalentGlyph(_ character: Character) -> String {
@@ -278,6 +333,10 @@ enum SystemOCR {
     /// contrasting matte for transparent white text as well, without altering
     /// opaque screenshot pixels. A tiny preview only selects the matte color.
     private static func prefersDarkMatte(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: break
+        }
         let size = 64
         guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,

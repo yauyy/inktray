@@ -1,6 +1,7 @@
 import AppKit
 import Vision
 import NaturalLanguage
+import Translation
 import InktrayCore
 
 private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -17,7 +18,7 @@ actor EngineClient {
         #"(?<![\p{L}\p{M}\p{N}_./\\@:%?#=-])"# + filePathPattern + #"(?![\p{L}\p{M}\p{N}_/\\%?#=-])"#)
     private static let pathMarkerInstruction = "\nKeep all [[number]] placeholders verbatim, with the same digits and brackets."
 
-    private struct ProtectedPaths {
+    private struct ProtectedPaths: Sendable {
         let text: String
         let replacements: [(marker: String, path: String)]
 
@@ -287,25 +288,66 @@ actor EngineClient {
         }
         if from == target { return blocks }
         return try await SystemTranslation.withSession(source: from, target: target) { session in
-            var results = blocks
-            for item in items { results[item.index] = "" }
-            for (position, item) in items.enumerated() {
-                var translated = ""
-                for chunk in TextChunks.split(item.text, limit: Self.translationChunkLimit) {
-                    try Task.checkCancellation()
-                    let body = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !body.isEmpty else { translated += chunk; continue }
-                    let protected = ProtectedPaths(body, enabled: true)
-                    let response = try await session.translate(protected.text)
-                    try Task.checkCancellation()
-                    guard let answer = protected.restore(in: response.targetText)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !answer.isEmpty else { throw CoreError.message("系统未返回完整译文，请分段翻译。") }
-                    translated += String(chunk.prefix(while: { $0.isWhitespace })) + answer +
-                        String(chunk.reversed().prefix(while: { $0.isWhitespace }).reversed())
-                }
-                results[item.index] = translated + item.suffix
-                if position + 1 < items.count { await onProgress?(results) }
+            struct ChunkJob: Sendable {
+                let itemPos: Int
+                let chunkPos: Int
+                let leading: String
+                let trailing: String
+                let protected: ProtectedPaths
             }
+            var results = blocks
+            var chunkParts: [[String]] = []
+            var remaining = Array(repeating: 0, count: items.count)
+            var jobs: [ChunkJob] = []
+            var completedItems = 0
+            for (itemPos, item) in items.enumerated() {
+                results[item.index] = ""
+                let chunks = TextChunks.split(item.text, limit: Self.translationChunkLimit)
+                chunkParts.append(chunks)
+                for (chunkPos, chunk) in chunks.enumerated() {
+                    let body = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else { continue }
+                    let leading = String(chunk.prefix(while: { $0.isWhitespace }))
+                    let trailing = String(chunk.reversed().prefix(while: { $0.isWhitespace }).reversed())
+                    jobs.append(ChunkJob(itemPos: itemPos, chunkPos: chunkPos, leading: leading, trailing: trailing,
+                                         protected: ProtectedPaths(body, enabled: true)))
+                    remaining[itemPos] += 1
+                }
+                if remaining[itemPos] == 0 {
+                    results[item.index] = chunks.joined() + item.suffix
+                    completedItems += 1
+                }
+            }
+            guard !jobs.isEmpty else { return results }
+            func apply(_ targetText: String, for job: ChunkJob) async throws {
+                try Task.checkCancellation()
+                guard let answer = job.protected.restore(in: targetText)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !answer.isEmpty else { throw CoreError.message("系统未返回完整译文，请分段翻译。") }
+                chunkParts[job.itemPos][job.chunkPos] = job.leading + answer + job.trailing
+                remaining[job.itemPos] -= 1
+                if remaining[job.itemPos] == 0 {
+                    let item = items[job.itemPos]
+                    results[item.index] = chunkParts[job.itemPos].joined() + item.suffix
+                    completedItems += 1
+                    if completedItems < items.count { await onProgress?(results) }
+                }
+            }
+            if jobs.count == 1 {
+                try Task.checkCancellation()
+                let response = try await session.translate(jobs[0].protected.text)
+                try await apply(response.targetText, for: jobs[0])
+                return results
+            }
+            let requests = jobs.enumerated().map {
+                TranslationSession.Request(sourceText: $0.element.protected.text, clientIdentifier: "\($0.offset)")
+            }
+            var handled = 0
+            for try await response in session.translate(batch: requests) {
+                guard let id = response.clientIdentifier, let jobIndex = Int(id), jobs.indices.contains(jobIndex) else { continue }
+                handled += 1
+                try await apply(response.targetText, for: jobs[jobIndex])
+            }
+            guard handled == jobs.count else { throw CoreError.message("系统未返回完整译文，请分段翻译。") }
             return results
         }
     }
@@ -401,6 +443,15 @@ actor EngineClient {
         if pending.isEmpty { return results }
         let prompt = Self.translationSystemPrompt(source: promptSource, target: target, domain: domain, customInstruction: config.instruction)
         var start = 0
+        var lastReported: [String]?
+        // Streamed items are shown before the model proves the array length.
+        // Drop them if the batch later turns out malformed or the request fails.
+        var provisional: [Int] = []
+        func reportProgress() async {
+            guard !Task.isCancelled, lastReported != results else { return }
+            lastReported = results
+            await onProgress?(results)
+        }
         do {
             while start < pending.count {
                 try Task.checkCancellation()
@@ -412,23 +463,47 @@ actor EngineClient {
                     if length > 3000 { break }
                     end += 1
                 }
-                let batch = pending[start..<end]
+                let batch = Array(pending[start..<end])
                 if batch.count > 1 {
                     let texts = batch.map { $0.payload.text }
                     let data = try JSONSerialization.data(withJSONObject: texts)
                     let paths = batch.contains { !$0.payload.replacements.isEmpty } ? Self.pathMarkerInstruction : ""
                     let batchPrompt = prompt + paths + "\nThe user message is a JSON array of \(texts.count) text strings. Translate each element independently and return ONLY a valid JSON array of exactly \(texts.count) translated strings in the same order."
-                    let raw = try await chat(messages: [["role": "system", "content": batchPrompt],
-                                                        ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
-                                             config: config, credential: credential, localOnly: localOnly)
-                    if let parsed = Self.parseTranslatedJSONArray(raw, expectedCount: texts.count) {
-                        for (item, text) in zip(batch, parsed) where !text.isEmpty {
-                            if let translated = item.payload.restore(in: text) { results[item.index] = translated }
+                    var parser = StreamingJSONStringArrayParser()
+                    var streamedCount = 0
+                    var streamValid = true
+                    let raw = try await chatStream(
+                        messages: [["role": "system", "content": batchPrompt],
+                                   ["role": "user", "content": String(decoding: data, as: UTF8.self)]],
+                        config: config, credential: credential, localOnly: localOnly
+                    ) { delta in
+                        let items = parser.feed(delta)
+                        if parser.isInvalid { streamValid = false }
+                        guard streamValid, !items.isEmpty else { return }
+                        var updated = false
+                        for text in items {
+                            guard streamedCount < batch.count else { streamValid = false; break }
+                            let entry = batch[streamedCount]
+                            streamedCount += 1
+                            if !text.isEmpty, let translated = entry.payload.restore(in: text) {
+                                results[entry.index] = translated
+                                provisional.append(entry.index)
+                                updated = true
+                            }
                         }
-                        if batch.contains(where: { results[$0.index].isEmpty }), !Task.isCancelled {
-                            await onProgress?(results)
-                        }
+                        if updated, results.contains("") { await reportProgress() }
                     }
+                    if !streamValid || streamedCount != batch.count || !parser.hasCompleteElements {
+                        for entry in batch { results[entry.index] = "" }
+                        if let parsed = Self.parseTranslatedJSONArray(raw, expectedCount: texts.count) {
+                            for (item, text) in zip(batch, parsed) where !text.isEmpty {
+                                if let translated = item.payload.restore(in: text) { results[item.index] = translated }
+                            }
+                        }
+                        // Replace any misaligned streamed text before the serial retries.
+                        await reportProgress()
+                    }
+                    provisional.removeAll()
                 }
                 let unresolved = batch.map(\.index).filter { results[$0].isEmpty }
                 for index in unresolved {
@@ -437,17 +512,109 @@ actor EngineClient {
                                                    credential: credential, localOnly: localOnly, domain: domain)
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CoreError.message("模型没有返回译文。") }
                     results[index] = text
-                    if index != unresolved.last, !Task.isCancelled { await onProgress?(results) }
+                    if index != unresolved.last { await reportProgress() }
                 }
                 start = end
-                if start < pending.count, !Task.isCancelled { await onProgress?(results) }
+                if start < pending.count { await reportProgress() }
             }
             return results
         } catch {
             // Preserve successful batches on a connection failure, including
             // any successfully recovered positions from the current batch.
+            for index in provisional { results[index] = "" }
             if !Task.isCancelled { await onProgress?(results) }
             throw error
+        }
+    }
+
+    struct StreamingJSONStringArrayParser {
+        enum Phase { case beforeArray, expectingValueOrEnd, inString, afterString, finished, invalid }
+        private(set) var phase: Phase = .beforeArray
+        private var skippingFenceLine = false
+        private var current = ""
+        private var escaped = false
+        private(set) var count = 0
+
+        var isInvalid: Bool { phase == .invalid }
+        /// True when the array closed cleanly, or when all emitted strings closed
+        /// cleanly and only the final `]` was omitted by a small model.
+        var hasCompleteElements: Bool { phase == .finished || (phase == .afterString && count > 0) }
+
+        mutating func feed(_ chunk: String) -> [String] {
+            guard phase != .invalid, phase != .finished else { return [] }
+            var emitted: [String] = []
+            for scalar in chunk.unicodeScalars {
+                if phase == .invalid || phase == .finished { break }
+                switch phase {
+                case .beforeArray:
+                    if skippingFenceLine {
+                        if scalar == "\n" || scalar == "\r" { skippingFenceLine = false }
+                    } else if Self.isJSONWhitespace(scalar) {
+                        continue
+                    } else if scalar == "`" {
+                        skippingFenceLine = true
+                    } else if scalar == "[" {
+                        phase = .expectingValueOrEnd
+                    } else {
+                        phase = .invalid
+                    }
+                case .expectingValueOrEnd:
+                    if Self.isJSONWhitespace(scalar) {
+                        continue
+                    } else if scalar == "\"" {
+                        current = "\""
+                        escaped = false
+                        phase = .inString
+                    } else if scalar == "]", count == 0 {
+                        phase = .finished
+                    } else {
+                        phase = .invalid
+                    }
+                case .inString:
+                    current.unicodeScalars.append(scalar)
+                    if escaped {
+                        escaped = false
+                    } else if scalar == "\\" {
+                        escaped = true
+                    } else if scalar == "\"" {
+                        guard let decoded = Self.decodeJSONString(current) else {
+                            phase = .invalid
+                            break
+                        }
+                        count += 1
+                        emitted.append(decoded.trimmingCharacters(in: .whitespacesAndNewlines))
+                        current = ""
+                        phase = .afterString
+                    }
+                case .afterString:
+                    if Self.isJSONWhitespace(scalar) {
+                        continue
+                    } else if scalar == "," {
+                        phase = .expectingValueOrEnd
+                    } else if scalar == "]" {
+                        phase = .finished
+                    } else {
+                        phase = .invalid
+                    }
+                case .finished, .invalid:
+                    break
+                }
+            }
+            return emitted
+        }
+
+        private static func isJSONWhitespace(_ scalar: UnicodeScalar) -> Bool {
+            scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
+        }
+
+        private static func decodeJSONString(_ literal: String) -> String? {
+            if let value = try? JSONDecoder().decode(String.self, from: Data(literal.utf8)) { return value }
+            let sanitized = literal
+                .replacingOccurrences(of: "\r\n", with: "\\n")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\t", with: "\\t")
+            return try? JSONDecoder().decode(String.self, from: Data(sanitized.utf8))
         }
     }
 
@@ -460,8 +627,12 @@ actor EngineClient {
             if cleaned.hasSuffix("```") { cleaned = String(cleaned.dropLast(3)) }
             cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let start = cleaned.firstIndex(of: "["), let end = cleaned.lastIndex(of: "]"), start <= end {
-            cleaned = String(cleaned[start...end])
+        if let start = cleaned.firstIndex(of: "[") {
+            if let end = cleaned.lastIndex(of: "]"), start <= end {
+                cleaned = String(cleaned[start...end])
+            } else if cleaned.hasSuffix("\"") {
+                cleaned = String(cleaned[start...]) + "]"
+            }
         }
         guard let data = cleaned.data(using: .utf8),
               let array = (try? JSONSerialization.jsonObject(with: data)) as? [String],
@@ -489,55 +660,129 @@ actor EngineClient {
         guard config.mode != .remoteAPI else { throw CoreError.message(EngineMode.remoteUnavailableMessage) }
         return try EndpointPolicy.normalizedBase(config.baseURL, localOnly: localOnly)
     }
-    private func chat(messages: [[String: Any]], config: EngineConfig, credential: String, localOnly: Bool) async throws -> String {
-        try Task.checkCancellation()
+    private func chatRequest(messages: [[String: Any]], config: EngineConfig, credential: String, localOnly: Bool, stream: Bool) throws -> URLRequest {
         let base = try endpoint(config, localOnly: localOnly)
         var request = URLRequest(url: base.appendingPathComponent("chat/completions"))
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !credential.isEmpty { request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": config.model, "messages": messages, "temperature": 0.1, "max_tokens": 4096, "stream": false])
-        let object = try await json(request, config: config, operation: "模型请求")
-        try Task.checkCancellation()
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": config.model, "messages": messages, "temperature": 0.1, "max_tokens": 4096, "stream": stream])
+        return request
+    }
+    private func extractChatContent(from object: [String: Any]) throws -> String {
         guard let choices = object["choices"] as? [[String: Any]], let choice = choices.first,
-              let message = choice["message"] as? [String: Any], let content = message["content"] as? String else { throw CoreError.message("模型没有返回有效文字，请检查接口协议与模型能力。") }
+              let message = choice["message"] as? [String: Any], let content = message["content"] as? String else {
+            throw CoreError.message("模型没有返回有效文字，请检查接口协议与模型能力。")
+        }
         if choice["finish_reason"] as? String == "length" { throw CoreError.message("模型输出达到上下文上限，本次结果不完整；请减小输入或调整模型。") }
         return content
+    }
+    private func chat(messages: [[String: Any]], config: EngineConfig, credential: String, localOnly: Bool) async throws -> String {
+        try Task.checkCancellation()
+        let request = try chatRequest(messages: messages, config: config, credential: credential, localOnly: localOnly, stream: false)
+        let object = try await json(request, config: config, operation: "模型请求")
+        try Task.checkCancellation()
+        return try extractChatContent(from: object)
+    }
+    private func chatStream(messages: [[String: Any]], config: EngineConfig, credential: String, localOnly: Bool,
+                            onDelta: (String) async -> Void) async throws -> String {
+        try Task.checkCancellation()
+        let request = try chatRequest(messages: messages, config: config, credential: credential, localOnly: localOnly, stream: true)
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do { (bytes, response) = try await session(for: request.url).bytes(for: request) }
+        catch let error as URLError { throw mappedNetworkError(error, config: config, operation: "模型请求") }
+        guard let http = response as? HTTPURLResponse else { throw CoreError.message("服务未返回 HTTP 响应。") }
+        guard (200..<300).contains(http.statusCode) else {
+            let errorData = try await collectData(from: bytes, limit: 65_536, config: config, operation: "模型请求")
+            throw mappedHTTPError(statusCode: http.statusCode, data: errorData)
+        }
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("text/event-stream") {
+            var content = ""
+            var sawChoice = false
+            do {
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    guard line.hasPrefix("data:") else { continue }
+                    let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if payload == "[DONE]" { break }
+                    guard let data = payload.data(using: .utf8),
+                          let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let choices = object["choices"] as? [[String: Any]],
+                          let choice = choices.first else { continue }
+                    sawChoice = true
+                    if let delta = (choice["delta"] as? [String: Any])?["content"] as? String, !delta.isEmpty {
+                        content += delta
+                        await onDelta(delta)
+                    }
+                    if choice["finish_reason"] as? String == "length" {
+                        throw CoreError.message("模型输出达到上下文上限，本次结果不完整；请减小输入或调整模型。")
+                    }
+                }
+            } catch let error as URLError {
+                throw mappedNetworkError(error, config: config, operation: "模型请求")
+            }
+            try Task.checkCancellation()
+            guard sawChoice else { throw CoreError.message("模型没有返回有效文字，请检查接口协议与模型能力。") }
+            return content
+        }
+        let data = try await collectData(from: bytes, limit: 16_000_000, config: config, operation: "模型请求")
+        try Task.checkCancellation()
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw CoreError.message("服务响应过大或不是有效 JSON。")
+        }
+        let content = try extractChatContent(from: object)
+        if !content.isEmpty { await onDelta(content) }
+        return content
+    }
+    private func collectData(from bytes: URLSession.AsyncBytes, limit: Int, config: EngineConfig, operation: String) async throws -> Data {
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                if data.count >= limit { throw CoreError.message("服务响应过大或不是有效 JSON。") }
+                data.append(byte)
+            }
+        } catch let error as URLError {
+            throw mappedNetworkError(error, config: config, operation: operation)
+        }
+        return data
     }
     private func session(for url: URL?) -> URLSession {
         guard let host = url?.host, EndpointPolicy.isLoopbackHost(host) else { return session }
         return loopbackSession
     }
+    private func mappedNetworkError(_ error: URLError, config: EngineConfig, operation: String) -> Error {
+        if error.code == .cancelled { return CancellationError() }
+        let advice = config.mode == .localService
+            ? "请在 LM Studio 的 Developer 页面启动本地 API 服务，并核对服务地址（默认为 http://127.0.0.1:1234/v1）。模型已下载不代表 API 已启动。"
+            : "请检查服务地址、网络连接及 API 服务状态。"
+        let reason: String
+        switch error.code {
+        case .timedOut: reason = "\(operation)超时。"
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet, .networkConnectionLost:
+            reason = config.mode == .localService ? "无法连接本地模型服务。" : "无法连接模型服务。"
+        default: reason = "\(operation)失败（网络错误 \(error.code.rawValue)）。"
+        }
+        return CoreError.message(reason + advice)
+    }
+    private func mappedHTTPError(statusCode: Int, data: Data) -> Error {
+        let detail = Self.extractErrorDetail(from: data)
+        let advice: String
+        switch statusCode {
+        case 401, 403: advice = "请检查凭据。"
+        case 429: advice = "请求达到限额，请稍后重试。"
+        case 300..<400: advice = "已阻止服务重定向，请填写最终接口地址。"
+        default: advice = "请检查服务状态与模型是否已加载。"
+        }
+        let summary = detail.map { "（\($0)）" } ?? ""
+        return CoreError.message("接口返回 HTTP \(statusCode)\(summary)。\(advice)")
+    }
 
     private func json(_ request: URLRequest, config: EngineConfig, operation: String) async throws -> [String: Any] {
         let data: Data, response: URLResponse
         do { (data, response) = try await session(for: request.url).data(for: request) }
-        catch let error as URLError {
-            if error.code == .cancelled { throw CancellationError() }
-            let advice = config.mode == .localService
-                ? "请在 LM Studio 的 Developer 页面启动本地 API 服务，并核对服务地址（默认为 http://127.0.0.1:1234/v1）。模型已下载不代表 API 已启动。"
-                : "请检查服务地址、网络连接及 API 服务状态。"
-            let reason: String
-            switch error.code {
-            case .timedOut: reason = "\(operation)超时。"
-            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet, .networkConnectionLost:
-                reason = config.mode == .localService ? "无法连接本地模型服务。" : "无法连接模型服务。"
-            default: reason = "\(operation)失败（网络错误 \(error.code.rawValue)）。"
-            }
-            throw CoreError.message(reason + advice)
-        }
+        catch let error as URLError { throw mappedNetworkError(error, config: config, operation: operation) }
         guard let response = response as? HTTPURLResponse else { throw CoreError.message("服务未返回 HTTP 响应。") }
-        guard (200..<300).contains(response.statusCode) else {
-            let detail = Self.extractErrorDetail(from: data)
-            let advice: String
-            switch response.statusCode {
-            case 401, 403: advice = "请检查凭据。"
-            case 429: advice = "请求达到限额，请稍后重试。"
-            case 300..<400: advice = "已阻止服务重定向，请填写最终接口地址。"
-            default: advice = "请检查服务状态与模型是否已加载。"
-            }
-            let summary = detail.map { "（\($0)）" } ?? ""
-            throw CoreError.message("接口返回 HTTP \(response.statusCode)\(summary)。\(advice)")
-        }
+        guard (200..<300).contains(response.statusCode) else { throw mappedHTTPError(statusCode: response.statusCode, data: data) }
         guard data.count < 16_000_000 else { throw CoreError.message("服务响应过大或不是有效 JSON。") }
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw CoreError.message("服务响应过大或不是有效 JSON。") }
         return object

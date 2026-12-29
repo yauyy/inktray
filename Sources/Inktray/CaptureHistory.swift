@@ -4,6 +4,39 @@ import ImageIO
 import UniformTypeIdentifiers
 import InktrayCore
 
+struct CaptureHistorySearchIndex: Sendable {
+    let normalized: String
+    let compact: String
+    let pinyin: String
+    let initials: String
+
+    init(text: String) {
+        let lower = text.lowercased()
+        normalized = lower
+        compact = lower.filter { !$0.isWhitespace }
+        if lower.unicodeScalars.contains(where: Self.isHan) {
+            let latin = Self.toPinyin(lower)
+            pinyin = latin.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            initials = String(latin.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).compactMap(\.first))
+        } else {
+            pinyin = ""
+            initials = ""
+        }
+    }
+
+    private static func isHan(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+
+    private static func toPinyin(_ text: String) -> String {
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+        CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
+        return (mutable as String).lowercased()
+    }
+}
+
 struct CaptureHistoryEntry: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let date: Date
@@ -15,11 +48,41 @@ struct CaptureHistoryEntry: Identifiable, Codable, Equatable, Sendable {
     var recognitionFailed = false
 
     func matches(_ query: String) -> Bool {
-        let search = query.filter { !$0.isWhitespace }
-        if search.isEmpty { return true }
-        guard let text else { return false }
-        return text.localizedStandardContains(search) ||
-            text.filter { !$0.isWhitespace }.localizedStandardContains(search)
+        searchScore(for: query) != nil
+    }
+
+    /// Ranks multi-term, phrase, and offline Chinese pinyin matches in memory.
+    /// Higher scores represent stronger matches; nil means no match.
+    func searchScore(for query: String, index: CaptureHistorySearchIndex? = nil) -> Int? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return 0 }
+        guard let text, !text.isEmpty else { return nil }
+        let terms = trimmed.split(whereSeparator: \.isWhitespace).map { String($0).lowercased() }
+        guard !terms.isEmpty else { return 0 }
+
+        let idx = index ?? CaptureHistorySearchIndex(text: text)
+        let compactQuery = terms.joined()
+        if text.localizedStandardContains(trimmed) { return 300 }
+        if idx.compact.contains(compactQuery) { return 260 }
+
+        var directHits = 0
+        var pinyinHits = 0
+        for term in terms {
+            if idx.normalized.contains(term) || idx.compact.contains(term) {
+                directHits += 1
+            } else if term.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                if !idx.pinyin.isEmpty && idx.pinyin.contains(term) {
+                    pinyinHits += 2
+                } else if term.count >= 2 && !idx.initials.isEmpty && idx.initials.contains(term) {
+                    pinyinHits += 1
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        }
+        return directHits == terms.count ? 200 : 100 + pinyinHits
     }
 }
 
@@ -122,15 +185,15 @@ struct CaptureHistoryStore: Sendable {
         var entries: [CaptureHistoryEntry] = []
         for url in urls {
             guard let id = UUID(uuidString: url.lastPathComponent) else { continue }
-            let info = try url.resourceValues(forKeys: [.creationDateKey, .isSymbolicLinkKey])
-            guard info.isSymbolicLink != true else { continue }
+            guard let info = try? url.resourceValues(forKeys: [.creationDateKey, .isSymbolicLinkKey]),
+                  info.isSymbolicLink != true else { continue }
             guard let data = try? Data(contentsOf: metadata(id)),
                   let entry = try? JSONDecoder().decode(CaptureHistoryEntry.self, from: data),
                   entry.id == id, (0...Self.byteLimit).contains(entry.bytes),
                   manager.fileExists(atPath: url.appendingPathComponent("image.png").path)
             else {
                 // A second instance might still be writing a new capture.
-                if let created = info.creationDate, created < cutoff { try remove(id) }
+                if let created = info.creationDate, created < cutoff { try? remove(id) }
                 continue
             }
             entries.append(entry)
@@ -207,6 +270,35 @@ struct CaptureHistoryStore: Sendable {
     private var expiry: Task<Void, Never>?
     private var generation = 0
     private var writeGeneration = 0
+    private var searchIndexes: [UUID: (text: String, index: CaptureHistorySearchIndex)] = [:]
+
+    func search(_ query: String) -> [CaptureHistoryEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return entries }
+        var activeIDs = Set<UUID>()
+        var scored: [(entry: CaptureHistoryEntry, score: Int)] = []
+        for entry in entries {
+            activeIDs.insert(entry.id)
+            guard let text = entry.text, !text.isEmpty else { continue }
+            let index: CaptureHistorySearchIndex
+            if let cached = searchIndexes[entry.id], cached.text == text {
+                index = cached.index
+            } else {
+                index = CaptureHistorySearchIndex(text: text)
+                searchIndexes[entry.id] = (text, index)
+            }
+            if let score = entry.searchScore(for: trimmed, index: index) {
+                scored.append((entry, score))
+            }
+        }
+        if searchIndexes.count > activeIDs.count {
+            searchIndexes = searchIndexes.filter { activeIDs.contains($0.key) }
+        }
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.entry.date > rhs.entry.date
+        }.map(\.entry)
+    }
 
     deinit {
         indexing?.cancel()

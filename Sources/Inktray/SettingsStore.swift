@@ -105,51 +105,51 @@ struct UserSettings: Codable {
     enum CodingKeys: String, CodingKey { case ocr, translation, speech, localOnly, appearance, smartPrivacyEnabled, captureHistoryEnabled, captureHistoryDays, captureToolbarSkin, captureCursor, captureInfo, captureMagnifier, captureWindowDetection, captureMainToolbar, captureSideToolbar, captureToolbar, captureSelectionColor, annotationLineWidth, annotationPenLineWidth, annotationArrowLineWidth, annotationBrushSize, annotationNumberDiameter, copyClosesCapture, imageFormat, colorValueFormat, scrollCaptureAxis, scrollCaptureAutomaticCrop, shortcuts, shortcutDefaultsVersion, pinAppearance, confirmBeforeClosingPins, confirmBeforeDiscardingRecording }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        ocr = try c.decodeIfPresent(EngineConfig.self, forKey: .ocr) ?? .ocr
-        translation = try c.decodeIfPresent(EngineConfig.self, forKey: .translation) ?? .translation
+        ocr = (try? c.decodeIfPresent(EngineConfig.self, forKey: .ocr)) ?? .ocr
+        translation = (try? c.decodeIfPresent(EngineConfig.self, forKey: .translation)) ?? .translation
         // Earlier versions saved an empty local service even when no engine was configured.
         if translation.mode == .localService, translation.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             translation.mode = .systemTranslation
         }
         speech = ((try? c.decode(TranslationSpeechSettings.self, forKey: .speech)) ?? TranslationSpeechSettings()).normalized
-        localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly) ?? true
-        appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? "system"
+        localOnly = (try? c.decodeIfPresent(Bool.self, forKey: .localOnly)) ?? true
+        appearance = (try? c.decodeIfPresent(String.self, forKey: .appearance)) ?? "system"
         captureToolbarSkin = (try? c.decode(CaptureSkin.self, forKey: .captureToolbarSkin)) ?? .system
         smartPrivacyEnabled = (try? c.decode(Bool.self, forKey: .smartPrivacyEnabled)) ?? false
         captureHistoryEnabled = (try? c.decode(Bool.self, forKey: .captureHistoryEnabled)) ?? false
         if let days = try? c.decode(Int.self, forKey: .captureHistoryDays), [1, 7, 30].contains(days) {
             captureHistoryDays = days
         }
-        captureCursor = try c.decodeIfPresent(Bool.self, forKey: .captureCursor) ?? false
-        captureInfo = try c.decodeIfPresent(Bool.self, forKey: .captureInfo) ?? true
-        captureMagnifier = try c.decodeIfPresent(Bool.self, forKey: .captureMagnifier) ?? true
-        captureWindowDetection = try c.decodeIfPresent(Bool.self, forKey: .captureWindowDetection) ?? true
-        captureMainToolbar = try c.decodeIfPresent(Bool.self, forKey: .captureMainToolbar) ?? true
-        captureSideToolbar = try c.decodeIfPresent(Bool.self, forKey: .captureSideToolbar) ?? true
-        captureToolbar = (try c.decodeIfPresent(CaptureToolbarConfiguration.self, forKey: .captureToolbar) ?? CaptureToolbarConfiguration()).normalized
-        captureSelectionColor = try c.decodeIfPresent(String.self, forKey: .captureSelectionColor) ?? "#2F80E7"
+        captureCursor = (try? c.decodeIfPresent(Bool.self, forKey: .captureCursor)) ?? false
+        captureInfo = (try? c.decodeIfPresent(Bool.self, forKey: .captureInfo)) ?? true
+        captureMagnifier = (try? c.decodeIfPresent(Bool.self, forKey: .captureMagnifier)) ?? true
+        captureWindowDetection = (try? c.decodeIfPresent(Bool.self, forKey: .captureWindowDetection)) ?? true
+        captureMainToolbar = (try? c.decodeIfPresent(Bool.self, forKey: .captureMainToolbar)) ?? true
+        captureSideToolbar = (try? c.decodeIfPresent(Bool.self, forKey: .captureSideToolbar)) ?? true
+        captureToolbar = ((try? c.decodeIfPresent(CaptureToolbarConfiguration.self, forKey: .captureToolbar)) ?? CaptureToolbarConfiguration()).normalized
+        captureSelectionColor = (try? c.decodeIfPresent(String.self, forKey: .captureSelectionColor)) ?? "#2F80E7"
         // Settings saved before per-tool widths had one shared width: every tool starts from it.
-        let sharedWidth = try c.decodeIfPresent(CGFloat.self, forKey: .annotationLineWidth) ?? 5
+        let sharedWidth = (try? c.decodeIfPresent(CGFloat.self, forKey: .annotationLineWidth)) ?? 5
         annotationDefaults = AnnotationDefaults(shapeLineWidth: sharedWidth,
-                                                penLineWidth: try c.decodeIfPresent(CGFloat.self, forKey: .annotationPenLineWidth) ?? sharedWidth,
-                                                arrowLineWidth: try c.decodeIfPresent(CGFloat.self, forKey: .annotationArrowLineWidth) ?? sharedWidth,
-                                                brushSize: try c.decodeIfPresent(CGFloat.self, forKey: .annotationBrushSize) ?? 28,
-                                                numberDiameter: try c.decodeIfPresent(CGFloat.self, forKey: .annotationNumberDiameter) ?? 30)
-        copyClosesCapture = try c.decodeIfPresent(Bool.self, forKey: .copyClosesCapture) ?? true
-        imageFormat = try c.decodeIfPresent(String.self, forKey: .imageFormat) ?? "png"
+                                                penLineWidth: (try? c.decodeIfPresent(CGFloat.self, forKey: .annotationPenLineWidth)) ?? sharedWidth,
+                                                arrowLineWidth: (try? c.decodeIfPresent(CGFloat.self, forKey: .annotationArrowLineWidth)) ?? sharedWidth,
+                                                brushSize: (try? c.decodeIfPresent(CGFloat.self, forKey: .annotationBrushSize)) ?? 28,
+                                                numberDiameter: (try? c.decodeIfPresent(CGFloat.self, forKey: .annotationNumberDiameter)) ?? 30)
+        copyClosesCapture = (try? c.decodeIfPresent(Bool.self, forKey: .copyClosesCapture)) ?? true
+        imageFormat = (try? c.decodeIfPresent(String.self, forKey: .imageFormat)) ?? "png"
         colorValueFormat = (try? c.decode(ColorValueFormat.self, forKey: .colorValueFormat)) ?? .hex
-        scrollCaptureAxis = try c.decodeIfPresent(ScrollCaptureAxis.self, forKey: .scrollCaptureAxis) ?? .vertical
-        scrollCaptureAutomaticCrop = try c.decodeIfPresent(Bool.self, forKey: .scrollCaptureAutomaticCrop) ?? false
-        shortcuts = try c.decodeIfPresent([String: ShortcutBinding].self, forKey: .shortcuts) ?? ShortcutBinding.defaults
+        scrollCaptureAxis = (try? c.decodeIfPresent(ScrollCaptureAxis.self, forKey: .scrollCaptureAxis)) ?? .vertical
+        scrollCaptureAutomaticCrop = (try? c.decodeIfPresent(Bool.self, forKey: .scrollCaptureAutomaticCrop)) ?? false
+        shortcuts = (try? c.decodeIfPresent([String: ShortcutBinding].self, forKey: .shortcuts)) ?? ShortcutBinding.defaults
         // A missing key in newer settings means the user explicitly cleared it.
         let clear = ShortcutBinding.recordingClear
         if !c.contains(.shortcutDefaultsVersion), shortcuts[ShortcutAction.clearRecordingAnnotations.rawValue] == nil,
            !shortcuts.values.contains(where: { $0.keyCode == clear.keyCode && $0.modifiers == clear.modifiers }) {
             shortcuts[ShortcutAction.clearRecordingAnnotations.rawValue] = clear
         }
-        pinAppearance = (try c.decodeIfPresent(PinAppearance.self, forKey: .pinAppearance) ?? PinAppearance()).normalized
-        confirmBeforeClosingPins = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeClosingPins) ?? true
-        confirmBeforeDiscardingRecording = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDiscardingRecording) ?? true
+        pinAppearance = ((try? c.decodeIfPresent(PinAppearance.self, forKey: .pinAppearance)) ?? PinAppearance()).normalized
+        confirmBeforeClosingPins = (try? c.decodeIfPresent(Bool.self, forKey: .confirmBeforeClosingPins)) ?? true
+        confirmBeforeDiscardingRecording = (try? c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDiscardingRecording)) ?? true
     }
 }
 
@@ -160,6 +160,7 @@ final class SettingsStore {
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Inktray", isDirectory: true)
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
         guard sqlite3_open(self.directory.appendingPathComponent("inktray.sqlite3").path, &db) == SQLITE_OK else { throw StoreError.database }
+        sqlite3_busy_timeout(db, 2000)
         var versionStatement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &versionStatement, nil) == SQLITE_OK, sqlite3_step(versionStatement) == SQLITE_ROW else { throw StoreError.database }
         let version = sqlite3_column_int(versionStatement, 0); sqlite3_finalize(versionStatement)
