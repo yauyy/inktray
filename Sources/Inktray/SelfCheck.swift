@@ -176,6 +176,7 @@ import Carbon
             let captureLifecycleReport = try CaptureLifecycleChecks.run(directory:directory)
             let captureOutputReport = try CaptureReviewChecks.rendering(directory:directory)
             let captureInteractionReport = try CaptureInteractionChecks.run()
+            let captureTextSelectionReport = try CaptureTextSelectionChecks.run(directory: directory)
             let captureEscapeReport = try CaptureEscapeChecks.run()
             let captureRenderReport = try CaptureRenderChecks.run()
             let windowDetectionReport = try CaptureWindowDetectionChecks.run(directory: directory)
@@ -221,6 +222,7 @@ import Carbon
             finalReport["applicationLifetime"] = applicationLifetimeReport
             finalReport["captureRoundedOutput"] = captureOutputReport
             finalReport["captureInteraction"] = captureInteractionReport
+            finalReport["captureTextSelection"] = captureTextSelectionReport
             finalReport["captureEscape"] = captureEscapeReport
             finalReport["annotationGestures"] = annotationGestureReport
             finalReport["shapeResize"] = shapeResizeReport

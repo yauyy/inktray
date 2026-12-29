@@ -183,6 +183,7 @@ enum ScreenshotOCRDestination {
         capture.onAnnotationDefaultsChange = { [weak self] defaults in self?.rememberAnnotationDefaults(defaults) }
         capture.onCopiedImage = { [weak self] in self?.captureHistory.record($0) }
         capture.onCopySampledColor = { [weak self] color in self?.copyText(color) ?? false }
+        capture.onCopySelectedText = { [weak self] text in self?.copyText(text) ?? false }
         capture.onCopyTranslation = { [weak self] in self?.copyText($0) ?? false }
         capture.onTranslateInPlace = { [weak self, weak capture] image in
             guard let self else { throw CancellationError() }

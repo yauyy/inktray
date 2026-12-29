@@ -12,6 +12,14 @@ struct RecognizedTextBlock: Equatable, Sendable {
     var sourceLineRects: [CGRect] { lineRects.isEmpty ? [normalizedRect] : lineRects }
 }
 
+struct RecognizedTextLine: Equatable, Sendable {
+    /// Normalized line bounding box in top-left origin coordinates [0, 1].
+    let normalizedRect: CGRect
+    let text: String
+    /// One normalized top-left bounding box per Character in `text`.
+    let characterRects: [CGRect]
+}
+
 /// Local Vision OCR. Preparation never edits the document or retrieves pixels
 /// from before annotations/redactions were composited.
 enum SystemOCR {
@@ -71,7 +79,7 @@ enum SystemOCR {
         try? VNImageRequestHandler(cgImage: image).perform([request])
     }
 
-    private static func recognizeLines(_ image: CGImage, languageHint: String, usesLanguageCorrection: Bool) throws -> [RecognizedTextBlock] {
+    private static func performRecognition(_ image: CGImage, languageHint: String, usesLanguageCorrection: Bool) throws -> (observations: [VNRecognizedTextObservation], imageSize: CGSize, scale: Int) {
         try Task.checkCancellation()
         warmUpLock.withLock { hasRecognized = true }
         let request = VNRecognizeTextRequest()
@@ -87,14 +95,117 @@ enum SystemOCR {
         let prepared = preparedImage(image)
         try VNImageRequestHandler(cgImage: prepared).perform([request])
         try Task.checkCancellation()
-        let imageSize = CGSize(width: image.width, height: image.height)
-        return (request.results ?? []).compactMap { observation in
+        return (request.results ?? [], CGSize(width: image.width, height: image.height), scale)
+    }
+
+    private static func recognizeLines(_ image: CGImage, languageHint: String, usesLanguageCorrection: Bool) throws -> [RecognizedTextBlock] {
+        let (observations, imageSize, scale) = try performRecognition(image, languageHint: languageHint, usesLanguageCorrection: usesLanguageCorrection)
+        return observations.compactMap { observation in
             guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
                   !text.isEmpty else { return nil }
             let rect = normalizedTopLeftRect(fromVisionBox: observation.boundingBox, originalSize: imageSize, scale: scale, padding: preparationPadding)
             guard !rect.isNull, rect.width > 0.001, rect.height > 0.001 else { return nil }
             return RecognizedTextBlock(normalizedRect: rect, text: text)
         }
+    }
+
+    /// Recognizes text lines with per-character bounding boxes in reading order
+    /// for interactive text selection over a screenshot selection.
+    static func recognizeSelectableLines(_ image: CGImage, languageHint: String = "auto") throws -> [RecognizedTextLine] {
+        let (observations, imageSize, scale) = try performRecognition(image, languageHint: languageHint, usesLanguageCorrection: true)
+        let lines: [RecognizedTextLine] = observations.compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let raw = candidate.string
+            guard let first = raw.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }),
+                  let last = raw.lastIndex(where: { !$0.isWhitespace && !$0.isNewline }) else { return nil }
+            let end = raw.index(after: last)
+            let text = String(raw[first..<end])
+            let trimmedBox = (try? candidate.boundingBox(for: first..<end))?.boundingBox ?? observation.boundingBox
+            let lineRect = normalizedTopLeftRect(fromVisionBox: trimmedBox, originalSize: imageSize, scale: scale, padding: preparationPadding)
+            guard !lineRect.isNull, lineRect.width > 0.001, lineRect.height > 0.001 else { return nil }
+
+            var rawRects: [CGRect?] = []
+            var index = first
+            while index < end {
+                let next = raw.index(after: index)
+                let char = raw[index]
+                if !char.isWhitespace && !char.isNewline,
+                   let box = (try? candidate.boundingBox(for: index..<next))?.boundingBox {
+                    let mapped = normalizedTopLeftRect(fromVisionBox: box, originalSize: imageSize, scale: scale, padding: preparationPadding)
+                    if !mapped.isNull, mapped.width > 0.0001, mapped.height > 0.0001 {
+                        rawRects.append(CGRect(x: mapped.minX, y: lineRect.minY, width: mapped.width, height: lineRect.height))
+                    } else {
+                        rawRects.append(nil)
+                    }
+                } else {
+                    rawRects.append(nil)
+                }
+                index = next
+            }
+            let characterRects = fillCharacterRects(rawRects, lineRect: lineRect)
+            guard !characterRects.isEmpty else { return nil }
+            return RecognizedTextLine(normalizedRect: lineRect, text: text, characterRects: characterRects)
+        }
+        return sortLinesInReadingOrder(lines)
+    }
+
+    static func fillCharacterRects(_ rawRects: [CGRect?], lineRect: CGRect) -> [CGRect] {
+        guard !rawRects.isEmpty else { return [] }
+        var resolved = Array(repeating: CGRect.zero, count: rawRects.count)
+        var i = 0
+        while i < rawRects.count {
+            if let rect = rawRects[i] {
+                resolved[i] = rect
+                i += 1
+                continue
+            }
+            let runStart = i
+            while i < rawRects.count && rawRects[i] == nil { i += 1 }
+            let runEnd = i
+            let leftX = runStart > 0 ? resolved[runStart - 1].maxX : lineRect.minX
+            let rightX = runEnd < rawRects.count ? rawRects[runEnd]!.minX : lineRect.maxX
+            let count = CGFloat(runEnd - runStart)
+            if rightX > leftX + 0.0001 {
+                let width = (rightX - leftX) / count
+                for k in 0..<(runEnd - runStart) {
+                    resolved[runStart + k] = CGRect(x: leftX + CGFloat(k) * width, y: lineRect.minY, width: width, height: lineRect.height)
+                }
+            } else {
+                let x = min(max(0, leftX), 1)
+                let width = min(0.0005, max(0, 1 - x))
+                for k in runStart..<runEnd {
+                    resolved[k] = CGRect(x: x, y: lineRect.minY, width: width, height: lineRect.height)
+                }
+            }
+        }
+        return resolved
+    }
+
+    static func sortLinesInReadingOrder(_ lines: [RecognizedTextLine]) -> [RecognizedTextLine] {
+        guard lines.count > 1 else { return lines }
+        let byY = lines.sorted { lhs, rhs in
+            if lhs.normalizedRect.midY != rhs.normalizedRect.midY {
+                return lhs.normalizedRect.midY < rhs.normalizedRect.midY
+            }
+            return lhs.normalizedRect.minX < rhs.normalizedRect.minX
+        }
+        var rows: [[RecognizedTextLine]] = []
+        for line in byY {
+            if let anchor = rows.last?.first, isSameVisualRow(anchor.normalizedRect, line.normalizedRect) {
+                rows[rows.count - 1].append(line)
+            } else {
+                rows.append([line])
+            }
+        }
+        return rows.flatMap { row in
+            row.sorted { $0.normalizedRect.minX < $1.normalizedRect.minX }
+        }
+    }
+
+    static func isSameVisualRow(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        let minHeight = min(lhs.height, rhs.height)
+        guard minHeight > 0 else { return false }
+        return abs(lhs.midY - rhs.midY) <= minHeight * 0.5
     }
 
     static func hasFilePathsToValidate(_ text: String) -> Bool {
