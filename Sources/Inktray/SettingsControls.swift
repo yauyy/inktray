@@ -52,8 +52,8 @@ struct SettingsTabs<Value: Hashable>: View {
 
     var body: some View {
         let segmentWidth = fittedSegmentWidth
-        let radius: CGFloat = compact ? (controls.skin == .glass ? 14 : 6) : AppStyle.Radius.control - 3
-        let height = compact ? AppStyle.Size.iconButton - 4 : AppStyle.Size.control - 6
+        let radius: CGFloat = compact ? (controls.skin == .glass ? 14 : AppStyle.Radius.inner) : AppStyle.Radius.inner
+        let height = AppStyle.Size.control - 4
         HStack(spacing: compact ? 2 : 0) {
             ForEach(Array(options.enumerated()), id: \.element.value) { index, option in
                 let selected = selection == option.value
@@ -99,16 +99,16 @@ struct SettingsTabs<Value: Hashable>: View {
             }
         }
         .background { if !compact { selectionSlide } }
-        .padding(compact ? 2 : 3)
+        .padding(2)
         .background {
             if compact {
                 RoundedRectangle(cornerRadius: radius + 2)
                     .fill(Color.primary.opacity(controls.skin == .glass ? 0.035 : 0.065))
             } else {
                 let track = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
-                track.fill(Color.primary.opacity(scheme == .dark ? 0.085 : 0.055))
+                track.fill(Color.primary.opacity(scheme == .dark ? 0.09 : 0.055))
                     .overlay {
-                        if contrast == .increased { track.strokeBorder(Color.primary.opacity(0.44), lineWidth: 1) }
+                        if contrast == .increased { track.strokeBorder(AppStyle.Border.control(contrast), lineWidth: 1) }
                     }
             }
         }
@@ -122,12 +122,12 @@ struct SettingsTabs<Value: Hashable>: View {
         GeometryReader { geometry in
             if let index = options.firstIndex(where: { $0.value == selection }) {
                 let width = geometry.size.width / CGFloat(options.count)
-                let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control - 3, style: .continuous)
-                shape.fill(scheme == .dark ? Color(white: 0.33) : Color.white)
+                let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.inner, style: .continuous)
+                shape.fill(scheme == .dark ? Color(white: 0.30) : Color.white)
                     .overlay {
-                        shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.58 : 0.085), lineWidth: 1)
+                        shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.58 : 0.08), lineWidth: 1)
                     }
-                    .shadow(color: .black.opacity(scheme == .dark ? 0.18 : 0.09), radius: 1.3, y: 0.7)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.08), radius: 1.5, y: 1)
                     .frame(width: width, height: geometry.size.height)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .offset(x: (direction == .leftToRight ? 1 : -1) * CGFloat(index) * width)
@@ -148,14 +148,14 @@ struct SettingsDisclosure<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expanded.toggle() } label: {
-                HStack(spacing: 6) {
-                    InterfaceIcon(symbol: "chevron.down", size: 14)
+                HStack(spacing: AppStyle.Space.sm) {
+                    InterfaceIcon(symbol: "chevron.down", size: AppStyle.Size.iconSmall)
                         .rotationEffect(.degrees(expanded ? 0 : -90))
                         .foregroundStyle(.secondary)
                     Text(title).font(AppStyle.Fonts.body)
                     Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -208,38 +208,38 @@ private struct SettingsColorPalette: View {
                 Text(title).font(AppStyle.Fonts.heading)
                 Spacer()
                 Button { dismiss() } label: {
-                    InterfaceIcon(symbol: "xmark", size: 12).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
-                }.buttonStyle(.plain).appControlFocus(radius: 5).interactivePointer().accessibilityLabel("关闭调色板")
+                    InterfaceIcon(symbol: "xmark", size: AppStyle.Size.iconSmall)
+                        .frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton)
+                }.buttonStyle(.plain).appControlFocus(radius: AppStyle.Radius.small).interactivePointer().accessibilityLabel("关闭调色板")
             }
-            HStack(spacing: 8) {
+            HStack(spacing: AppStyle.Space.sm) {
                 ForEach(presets, id: \.self) { preset in
                     Button { hex = preset; draft = preset; invalidInput = false } label: {
-                        RoundedRectangle(cornerRadius: 5)
+                        RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous)
                             .fill(Color(nsColor: PinAppearance.color(preset)))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous).strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
                             .overlay {
                                 if hex.uppercased() == preset {
-                                    InterfaceIcon(symbol: "checkmark")
-                                        .font(.system(size: 11, weight: .semibold))
+                                    InterfaceIcon(symbol: "checkmark", size: AppStyle.Size.iconSmall)
                                         .foregroundStyle(preset == "#EBCB45" || preset == "#FFFFFF" ? Color.black : Color.white)
                                 }
                             }
                             .frame(width: 24, height: 24)
-                            .contentShape(RoundedRectangle(cornerRadius: 5))
-                    }.buttonStyle(.plain).appControlFocus(radius: 5).interactivePointer().accessibilityLabel("选择颜色 \(preset)")
+                            .contentShape(RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous))
+                    }.buttonStyle(.plain).appControlFocus(radius: AppStyle.Radius.small).interactivePointer().accessibilityLabel("选择颜色 \(preset)")
                 }
             }
             Divider()
             channel("红", index: 0)
             channel("绿", index: 1)
             channel("蓝", index: 2)
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 5)
+            HStack(spacing: AppStyle.Space.sm) {
+                RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous)
                     .fill(Color(nsColor: PinAppearance.color(hex)))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-                    .frame(width: 34, height: 26)
+                    .overlay(RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous).strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+                    .frame(width: AppStyle.Size.control, height: AppStyle.Size.control)
                 TextField("#RRGGBB", text: $draft)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: AppStyle.Fonts.compactPointSize, design: .monospaced))
                     .appFormField()
                     .accessibilityLabel("十六进制颜色")
                     .onSubmit { applyDraft() }
@@ -256,15 +256,15 @@ private struct SettingsColorPalette: View {
                     .font(AppStyle.Fonts.caption).foregroundStyle(.red)
             }
         }
-        .padding(16)
+        .padding(AppStyle.Space.lg)
         .frame(width: 280)
         .onAppear { draft = hex.uppercased() }
         .onChange(of: hex) { draft = hex.uppercased() }
     }
 
     private func channel(_ label: String, index: Int) -> some View {
-        HStack(spacing: 10) {
-            Text(label).font(.system(size: 11)).frame(width: 12)
+        HStack(spacing: AppStyle.Space.sm) {
+            Text(label).font(AppStyle.Fonts.caption).frame(width: 16, alignment: .leading)
             Slider(value: Binding(get: { components[index] }, set: { value in
                 var channels = components
                 channels[index] = value
@@ -274,8 +274,8 @@ private struct SettingsColorPalette: View {
             .interactivePointer()
             .accessibilityLabel("\(label)色通道")
             Text("\(Int(components[index].rounded()))")
-                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                .frame(width: 26, alignment: .trailing)
+                .font(.system(size: AppStyle.Fonts.captionPointSize, design: .monospaced)).foregroundStyle(.secondary)
+                .frame(width: 28, alignment: .trailing)
         }
     }
     private var components: [Double] {

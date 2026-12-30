@@ -50,7 +50,11 @@ import Vision
             let result = try await workflow(name: name, rect: rect, skin: skin, screen: screen, fixture: fixture, directory: directory)
             cases.append(result)
         }
-        return ["cases": cases, "capture": "ScreenCaptureKit included owned windows only in evidence; recorded from opaque fixture via RecordingController"]
+        let copyClose: Any = (!flat && !CommandLine.arguments.contains("--glass-options-only"))
+            ? try await checkPreviewCopyCloses(rect: center, screen: screen, fixture: fixture)
+            : "skipped: glass-only mode"
+        return ["cases": cases, "previewCopyCloses": copyClose,
+                "capture": "ScreenCaptureKit included owned windows only in evidence; recorded from opaque fixture via RecordingController"]
     }
 
     private static func workflow(name: String, rect: CGRect, skin: CaptureSkin, screen: NSScreen, fixture: NSWindow,
@@ -70,7 +74,10 @@ import Vision
         }
         settings.showsCursor = false
         settings.fps = .fps24
-        let controller = RecordingController(region: region, annotationDocument: document, options: settings, toolbarSkin: skin)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let controller = RecordingController(region: region, annotationDocument: document, options: settings,
+                                             toolbarSkin: skin, pasteboard: pasteboard)
         let checkShortcut = checkMask && CommandLine.arguments.contains("--check-clear-shortcut")
         let shortcuts = GlobalShortcuts()
         if checkShortcut {
@@ -297,6 +304,19 @@ import Vision
         try save(first, to: directory.appendingPathComponent(name + "-decoded-frame.png"))
         let edges = try await checkPreviewBorder(controller, preview: preview, frame: first, toolbar: playback, fixture: fixture,
                                                  screen: screen, directory: directory, name: name)
+        if name == "glass-center" {
+            let expectedData = try Data(contentsOf: artifact.url)
+            controller.copyArtifact()
+            try await wait("已贴图复制完成", controller) { !controller.isCopying }
+            guard preview.isVisible, controller.isPinned,
+                  let copied = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL else {
+                throw failure("已贴图录制复制后意外关闭或未写入剪贴板。")
+            }
+            defer { RecordingClipboard.removeStage(copied) }
+            guard try Data(contentsOf: copied) == expectedData else {
+                throw failure("已贴图录制复制的文件内容与录制成品不一致。")
+            }
+        }
         return ["previewEdges": edges, "format": artifact.format.rawValue, "name": name, "states": results, "duration": artifact.duration, "frames": artifact.frameCount,
                 "verifiedClearShortcutWithAnotherAppActive": checkShortcut,
                 "mouseHitAndNumberAfterClear": "passed: WindowServer hit checks and local mouse events",
@@ -376,6 +396,61 @@ import Vision
             throw failure("固定图钉未在右上角显示或未在播放时隐藏。")
         }
         return edges
+    }
+
+    private static func checkPreviewCopyCloses(rect: CGRect, screen: NSScreen, fixture: NSWindow) async throws -> [String: Any] {
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await settle()
+        let region = try CaptureMediaRegion(globalFrame: rect)
+        let background = try await pixels(in: rect, screen: screen, windows: [fixture])
+        let document = ImageDocument(image: background)
+        var settings = RecordingOptions()
+        settings.showsCursor = false
+        settings.fps = .fps24
+        let pasteboard = NSPasteboard.withUniqueName()
+        let controller = RecordingController(region: region, annotationDocument: document, options: settings,
+                                             toolbarSkin: .glass, pasteboard: pasteboard)
+        var closed = false
+        controller.onClose = { closed = true }
+        defer { controller.closeForApplicationTermination(); pasteboard.releaseGlobally() }
+        func window(_ title: String) -> NSWindow? {
+            NSApp.windows.compactMap { $0 as? RecordingControlPanel }.first {
+                $0.controller === controller && $0.title == title && $0.isVisible
+            }
+        }
+        controller.show()
+        try await settle()
+        guard let primary = window("InkTray 录制") else { throw failure("复制关闭检查缺少录制准备栏。") }
+        try await press("开始录制", in: primary)
+        try await wait("开始录制以验证复制关闭", controller) { controller.session.state == .recording && !controller.isWorking }
+        try await Task.sleep(for: .milliseconds(300))
+        try await press("结束录制并预览", in: primary)
+        try await wait("生成录制预览以验证复制关闭", controller) {
+            controller.session.state == .finished && window("录制预览") != nil && window("录制预览工具栏") != nil
+        }
+        try await settle()
+        guard let artifact = controller.session.artifact,
+              let preview = window("录制预览"),
+              let playback = window("录制预览工具栏") else {
+            throw failure("复制关闭检查缺少录制预览窗口或工具栏。")
+        }
+        let expected = try Data(contentsOf: artifact.url)
+        try click("复制录制并关闭", in: playback)
+        try await wait("复制录制后自动关闭预览", controller) { closed && !controller.isCopying }
+        guard !preview.isVisible, !playback.isVisible, window("录制预览") == nil, window("录制预览工具栏") == nil else {
+            throw failure("复制录制完成后预览窗口或工具栏未关闭。")
+        }
+        guard !FileManager.default.fileExists(atPath: artifact.url.path) else {
+            throw failure("复制关闭后原录制临时文件未清理。")
+        }
+        guard let copied = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL else {
+            throw failure("复制关闭后剪贴板缺少录制文件 URL。")
+        }
+        defer { RecordingClipboard.removeStage(copied) }
+        guard try Data(contentsOf: copied) == expected else {
+            throw failure("复制关闭后剪贴板中的录制文件已失效或内容不符。")
+        }
+        return ["closedOnCopy": true, "pinnedCopyKeepsOpen": true, "copiedBytes": expected.count, "temporaryRemoved": true]
     }
 
     private static func clearByShortcut(_ controller: RecordingController, directory: URL) async throws {

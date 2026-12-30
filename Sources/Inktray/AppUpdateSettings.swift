@@ -106,12 +106,14 @@ struct AppUpdateSettings: View {
         SettingsCard {
             HStack(spacing: AppStyle.Space.lg) {
                 Image(nsImage: NSImage(named: NSImage.applicationIconName) ?? NSImage())
-                    .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
+                    .resizable().frame(width: 48, height: 48).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                     Text("InkTray").font(AppStyle.Fonts.heading)
-                    Text("版本 \(AppVersion.number)").font(AppStyle.Fonts.compact).foregroundStyle(.secondary)
+                    Text("版本 \(AppVersion.number)")
+                        .font(AppStyle.Fonts.compact.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: AppStyle.Space.md)
                 if !updates.isWorking {
                     Button("检查更新", action: updates.check)
                         .appActionButton()
@@ -145,11 +147,17 @@ struct AppUpdateSettings: View {
         case .cancelling: busy("正在取消下载…")
         case .preparing(.verifying): busy("正在验证安装包和应用签名…")
         case .restarting: busy("正在安装，即将重新打开 InkTray…")
-        case .completed: Label("已更新至 \(AppVersion.number)", systemImage: "checkmark.circle")
+        case .completed:
+            HStack(spacing: AppStyle.Space.sm) {
+                InterfaceIcon(symbol: "checkmark.circle.fill", size: AppStyle.Size.iconMedium).foregroundStyle(.green)
+                Text("已更新至 \(AppVersion.number)").font(AppStyle.Fonts.body)
+            }
         case .failed(let message):
             VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
-                Label(message, systemImage: "exclamationmark.circle")
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: AppStyle.Space.sm) {
+                    InterfaceIcon(symbol: "exclamationmark.circle", size: AppStyle.Size.iconMedium).foregroundStyle(.orange)
+                    Text(message).font(AppStyle.Fonts.body).fixedSize(horizontal: false, vertical: true)
+                }
                 if case .result(.available(_, let page, _)) = updates.state {
                     HStack(spacing: AppStyle.Space.md) {
                         Button("重试安装", action: updates.install).appActionButton()
@@ -161,10 +169,13 @@ struct AppUpdateSettings: View {
             switch updates.state {
             case .idle: EmptyView()
             case .checking: busy("正在检查更新…")
-            case .result(.current): Text("当前已是最新版本。").foregroundStyle(.secondary)
-            case .result(.noRelease): Text("暂无正式版本。").foregroundStyle(.secondary)
+            case .result(.current): Text("当前已是最新版本。").font(AppStyle.Fonts.body).foregroundStyle(.secondary)
+            case .result(.noRelease): Text("暂无正式版本。").font(AppStyle.Fonts.body).foregroundStyle(.secondary)
             case .failed(let message):
-                Label(message, systemImage: "exclamationmark.circle")
+                HStack(alignment: .top, spacing: AppStyle.Space.sm) {
+                    InterfaceIcon(symbol: "exclamationmark.circle", size: AppStyle.Size.iconMedium).foregroundStyle(.orange)
+                    Text(message).font(AppStyle.Fonts.body).fixedSize(horizontal: false, vertical: true)
+                }
             case .result(.available(let version, let page, let package)):
                 HStack(spacing: AppStyle.Space.md) {
                     VStack(alignment: .leading, spacing: AppStyle.Space.xs) {

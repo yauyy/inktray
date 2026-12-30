@@ -39,8 +39,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
     private var defaultOrder: [Item] { CaptureToolbarConfiguration()[keyPath: order] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
+            HStack(spacing: AppStyle.Space.md) {
                 Text(isHorizontal ? "左右拖动图标排序，点按可隐藏或恢复。" : "上下拖动图标排序，点按可隐藏或恢复。")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -54,7 +54,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
                 toolbar
                 hiddenTray
             } else {
-                HStack(spacing: 16) {
+                HStack(spacing: AppStyle.Space.lg) {
                     hiddenTray
                     VStack(alignment: .trailing, spacing: spacing) {
                         ForEach(visibleItems) { item in
@@ -75,7 +75,7 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
         .onPreferenceChange(ToolbarEditorFrames<Item>.self) { frames = $0 }
         .onDisappear { drag = nil; hoveredItem = nil }
         .onChange(of: configuration) { _, _ in hoveredItem = nil }
-        .padding(.bottom, 16)
+        .padding(.bottom, AppStyle.Space.lg)
     }
 
     private var toolbar: some View {
@@ -92,8 +92,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             }
             if isHorizontal { fixedIcon("ellipsis", width: itemWidth, title: "更多操作") }
         }
-        .padding(.horizontal, isHorizontal ? 8 : 5)
-        .padding(.vertical, isHorizontal ? 8 : 10)
+        .padding(.horizontal, isHorizontal ? AppStyle.Space.sm : AppStyle.Space.xs)
+        .padding(.vertical, AppStyle.Space.sm)
         .modifier(CaptureToolbarSurface())
         .background(regionFrame(.toolbar))
         .accessibilityElement(children: .contain)
@@ -102,12 +102,12 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
 
     private var hiddenTray: some View {
         let isTarget = drag.map { destination(for: $0) == .hidden && !hiddenItems.contains($0.item) } ?? false
-        return HStack(spacing: 8) {
+        return HStack(spacing: AppStyle.Space.sm) {
             Text("已隐藏").font(AppStyle.Fonts.caption.weight(.medium))
             if hiddenItems.isEmpty {
                 Text("拖到这里隐藏").font(AppStyle.Fonts.caption).foregroundStyle(.secondary)
             } else {
-                HStack(spacing: 2) {
+                HStack(spacing: AppStyle.Space.xs) {
                     ForEach(items.filter { hiddenItems.contains($0) }) { item in
                         tile(item, isHidden: true)
                     }
@@ -115,8 +115,8 @@ struct CaptureToolbarEditor<Item: Identifiable & Hashable>: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(minHeight: 42)
-        .padding(.horizontal, 8)
+        .frame(minHeight: 48)
+        .padding(.horizontal, AppStyle.Space.md)
         .background(isTarget ? AppStyle.accent.opacity(0.10) : Color.primary.opacity(0.025),
                     in: RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
         .overlay {

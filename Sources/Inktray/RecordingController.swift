@@ -19,7 +19,6 @@ import UniformTypeIdentifiers
     @Published private(set) var isWorking = false
     @Published private(set) var isSaving = false
     @Published private(set) var isCopying = false
-    @Published private(set) var didCopy = false
     @Published private(set) var notice: String? {
         didSet { scheduleToolbarLayout() }
     }
@@ -57,12 +56,15 @@ import UniformTypeIdentifiers
     private var dragOrigin = CGPoint.zero
     private var toolbarOffset: CGPoint?
     private var toolbarLayoutPending = false
+    private let pasteboard: NSPasteboard
 
     init(region: CaptureMediaRegion, annotationDocument: ImageDocument, options: RecordingOptions = RecordingOptions(),
-         pinAppearance: PinAppearance = PinAppearance(), toolbarSkin: CaptureSkin = .system) {
+         pinAppearance: PinAppearance = PinAppearance(), toolbarSkin: CaptureSkin = .system,
+         pasteboard: NSPasteboard = .general) {
         self.region = region; self.options = options; self.annotationDocument = annotationDocument
         self.pinAppearance = pinAppearance.normalized
         self.toolbarSkin = toolbarSkin
+        self.pasteboard = pasteboard
         super.init()
         session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         session.$state.dropFirst().sink { [weak self] _ in
@@ -339,13 +341,21 @@ import UniformTypeIdentifiers
         isCopying = true; notice = nil
         let filename = defaultFilename(for: artifact)
         let source = artifact.url
+        let pasteboard = self.pasteboard
         Task { @MainActor in
-            defer { isCopying = false }
             do {
                 let file = try await Task.detached(priority: .userInitiated) { try RecordingClipboard.stage(source, named: filename) }.value
-                try RecordingClipboard.publish(file)
-                didCopy = true
+                guard !isClosed else {
+                    isCopying = false
+                    RecordingClipboard.removeStage(file)
+                    return
+                }
+                try RecordingClipboard.publish(file, to: pasteboard)
+                isCopying = false
+                if !isPinned { closePanels() }
             } catch {
+                isCopying = false
+                guard !isClosed else { return }
                 showArtifactError("无法复制录制。\(error.localizedDescription)")
             }
         }

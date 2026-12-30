@@ -69,8 +69,16 @@ struct TranslationTextArea: NSViewRepresentable {
         input.textContainer?.heightTracksTextView = false
         input.textContainer?.lineFragmentPadding = 0
         input.textContainerInset = NSSize(width: AppStyle.Space.lg, height: AppStyle.Space.sm)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = AppStyle.Fonts.readingLineSpacing
+        input.defaultParagraphStyle = paragraphStyle
         input.font = .systemFont(ofSize: AppStyle.Fonts.readingPointSize)
         input.textColor = .labelColor
+        input.typingAttributes = [
+            .font: NSFont.systemFont(ofSize: AppStyle.Fonts.readingPointSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraphStyle
+        ]
         input.insertionPointColor = .controlAccentColor
         input.backgroundColor = .clear
         input.drawsBackground = false
@@ -151,9 +159,12 @@ struct TranslationTextArea: NSViewRepresentable {
         guard string.isEmpty, !placeholder.isEmpty else { return }
         // Drawing with the same text system also shares its font metrics and
         // first-line origin; a SwiftUI overlay has a different baseline.
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = AppStyle.Fonts.readingLineSpacing
         let storage = NSTextStorage(string: placeholder, attributes: [
             .font: font ?? NSFont.systemFont(ofSize: AppStyle.Fonts.readingPointSize),
-            .foregroundColor: NSColor.placeholderTextColor
+            .foregroundColor: NSColor.placeholderTextColor,
+            .paragraphStyle: paragraphStyle
         ])
         let layout = NSLayoutManager()
         let container = NSTextContainer(size: textContainer?.containerSize ?? bounds.size)

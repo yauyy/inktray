@@ -205,15 +205,36 @@ import ImageIO
     }
 
     private static func checkClipboard(_ artifact: RecordingArtifact) throws {
+        let manager = FileManager.default
         let pasteboard = NSPasteboard.withUniqueName()
+        let stageRoot = manager.temporaryDirectory.appendingPathComponent("inktray-clipboard-check-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: stageRoot, withIntermediateDirectories: true)
         let expected = try Data(contentsOf: artifact.url)
-        let staged = try RecordingClipboard.stage(artifact.url, named: "录制.\(artifact.format.fileExtension)")
-        defer { pasteboard.releaseGlobally(); RecordingClipboard.removeStage(staged) }
-        try RecordingClipboard.publish(staged, to: pasteboard)
+        let first = try RecordingClipboard.stage(artifact.url, named: "录制-1.\(artifact.format.fileExtension)", in: stageRoot)
+        let second = try RecordingClipboard.stage(artifact.url, named: "录制-2.\(artifact.format.fileExtension)", in: stageRoot)
+        let expired = try RecordingClipboard.stage(artifact.url, named: "录制-旧.\(artifact.format.fileExtension)", in: stageRoot)
+        let unrelated = stageRoot.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        defer {
+            pasteboard.releaseGlobally()
+            try? manager.removeItem(at: stageRoot)
+        }
+        try RecordingClipboard.publish(first, to: pasteboard)
+        try RecordingClipboard.publish(second, to: pasteboard)
         guard let file = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL,
-              file.standardizedFileURL == staged.standardizedFileURL else { throw failure("Recording did not copy as a file URL") }
+              file.resolvingSymlinksInPath().standardizedFileURL == second.resolvingSymlinksInPath().standardizedFileURL else {
+            throw failure("Recording did not copy as a file URL")
+        }
         try artifact.removeTemporaryFiles()
-        try require(try Data(contentsOf: file) == expected, "Closing the recording invalidated its clipboard copy")
+        let now = Date()
+        let expiredDate = now.addingTimeInterval(-RecordingClipboard.retentionInterval - 60)
+        try manager.setAttributes([.modificationDate: expiredDate], ofItemAtPath: expired.deletingLastPathComponent().path)
+        try manager.setAttributes([.modificationDate: expiredDate], ofItemAtPath: second.deletingLastPathComponent().path)
+        RecordingClipboard.pruneExpiredStages(in: stageRoot, keeping: second.deletingLastPathComponent(), now: now)
+        try require(try Data(contentsOf: first) == expected, "Subsequent copy or prune invalidated an earlier clipboard recording within retention")
+        try require(try Data(contentsOf: second) == expected, "Prune removed the protected latest clipboard recording")
+        try require(!manager.fileExists(atPath: expired.deletingLastPathComponent().path), "Expired clipboard recording stage was not pruned")
+        try require(manager.fileExists(atPath: unrelated.path), "Prune touched an unrelated file")
     }
 
     private static func samplePixel(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {

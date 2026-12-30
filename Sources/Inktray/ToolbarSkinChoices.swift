@@ -6,13 +6,10 @@ struct ToolbarSkinChoices: View {
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: AppStyle.Space.sm) {
-            Text("操作栏样式").font(AppStyle.Fonts.heading).accessibilityAddTraits(.isHeader)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: AppStyle.Space.sm) { choices(compactRow: false) }
-                    .frame(minWidth: 352)
-                VStack(spacing: 6) { choices(compactRow: true) }
-            }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: AppStyle.Space.md) { choices(compactRow: false) }
+                .frame(minWidth: 352)
+            VStack(spacing: AppStyle.Space.sm) { choices(compactRow: true) }
         }
         .padding(.vertical, AppStyle.Space.lg)
         .accessibilityElement(children: .contain)
@@ -28,24 +25,24 @@ struct ToolbarSkinChoices: View {
                 layout {
                     ToolbarThumbnail(skin: skin)
                         .frame(maxWidth: compactRow ? 176 : .infinity)
-                        .frame(height: compactRow ? 53 : 72)
-                    HStack(spacing: 4) {
+                        .frame(height: compactRow ? 56 : 72)
+                    HStack(spacing: AppStyle.Space.xs) {
                         Text(skin.title)
                             .font(AppStyle.Fonts.compact.weight(selected ? .semibold : .regular))
                             .foregroundStyle(.primary).fixedSize()
                         Spacer(minLength: 0)
                         if selected {
-                            Image(systemName: "checkmark.circle.fill").font(.system(size: 14, weight: .semibold))
+                            InterfaceIcon(symbol: "checkmark.circle.fill", size: AppStyle.Size.iconMedium)
                                 .foregroundStyle(AppStyle.accent)
                         }
                     }
-                    .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 31)
+                    .padding(.horizontal, AppStyle.Space.md).frame(maxWidth: .infinity, minHeight: AppStyle.Size.control)
                 }
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(AppStyle.Surface.card)
                 .clipShape(shape)
                 .overlay {
-                    shape.strokeBorder(selected ? AppStyle.accent : Color.primary.opacity(0.16),
-                                       lineWidth: selected ? 1.7 : 0.7)
+                    shape.strokeBorder(selected ? AppStyle.accent : AppStyle.Border.control(),
+                                       lineWidth: selected ? 1.5 : 1)
                         .allowsHitTesting(false)
                 }
                 .contentShape(shape)

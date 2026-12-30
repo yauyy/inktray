@@ -13,12 +13,44 @@ private struct AppControlPlate: View {
         let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
         if prominent && enabled {
             shape.fill(AppStyle.accent)
-                .overlay { shape.fill(.black.opacity(pressed ? 0.24 : highlighted ? 0.17 : 0.11)) }
+                .overlay { shape.fill(.black.opacity(pressed ? 0.22 : highlighted ? 0.12 : 0.04)) }
         } else {
-            let fill = enabled && pressed ? 0.12 : enabled && highlighted ? 0.08 : 0.045
-            shape.fill(Color.primary.opacity(fill))
-                .overlay { shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.4 : 0.10), lineWidth: 1) }
+            shape.fill(AppStyle.Surface.control(highlighted: highlighted, pressed: pressed, enabled: enabled))
+                .overlay { shape.strokeBorder(AppStyle.Border.control(contrast), lineWidth: 1) }
         }
+    }
+}
+
+enum AppPanelRole {
+    case card
+    case editable
+    case recessed
+}
+
+/// Shared surface container across Settings, Translation, and History panels.
+struct AppPanelSurface: ViewModifier {
+    let role: AppPanelRole
+    var focused = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous)
+        let fill: Color = switch role {
+        case .card: AppStyle.Surface.card
+        case .editable: AppStyle.Surface.input
+        case .recessed: AppStyle.Surface.recessed(scheme)
+        }
+        let strokeColor: Color = focused
+            ? AppStyle.Border.focused
+            : (role == .editable ? AppStyle.Border.control(contrast) : AppStyle.Border.subtle(contrast))
+        content
+            .background(fill, in: shape)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(strokeColor, lineWidth: focused ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -33,11 +65,12 @@ struct AppMenuLabel: View {
             if let swatch {
                 Circle().fill(swatch)
                     .overlay { Circle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 1) }
-                    .frame(width: 15, height: 15).accessibilityHidden(true)
+                    .frame(width: AppStyle.Size.iconMedium, height: AppStyle.Size.iconMedium)
+                    .accessibilityHidden(true)
             }
             Text(verbatim: value).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
-            InterfaceIcon(symbol: "chevron.down", size: 12)
+            InterfaceIcon(symbol: "chevron.down", size: AppStyle.Size.iconSmall)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
         }
@@ -66,6 +99,117 @@ struct AppChoiceMenu<Items: View>: View {
             .accessibilityLabel(title)
             .accessibilityValue(value)
             .help(value)
+    }
+}
+
+struct AppSearchField: View {
+    let placeholder: String
+    @Binding var text: String
+    var focused: FocusState<Bool>.Binding
+    var onSubmit: () -> Void = {}
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        HStack(spacing: AppStyle.Space.sm) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(AppStyle.Fonts.body)
+                .focused(focused)
+                .onSubmit(onSubmit)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    focused.wrappedValue = true
+                } label: {
+                    InterfaceIcon(symbol: "close", size: AppStyle.Size.iconSmall)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .interactivePointer()
+                .help("清除搜索")
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, AppStyle.Space.md)
+        .frame(height: AppStyle.Size.control)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
+            shape.fill(focused.wrappedValue ? AppStyle.Surface.input : AppStyle.Surface.control())
+                .overlay {
+                    shape.strokeBorder(
+                        focused.wrappedValue ? AppStyle.Border.focused : AppStyle.Border.control(contrast),
+                        lineWidth: focused.wrappedValue ? 1.5 : 1
+                    )
+                }
+        }
+    }
+}
+
+struct AppToolbarActionButton: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: AppStyle.Space.xs) {
+                InterfaceIcon(symbol: symbol, size: AppStyle.Size.iconMedium)
+                Text(verbatim: title).font(AppStyle.Fonts.body).lineLimit(1)
+            }
+            .padding(.horizontal, AppStyle.Space.sm)
+            .frame(height: AppStyle.Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(IconButtonStyle())
+        .appControlFocus(radius: AppStyle.Radius.control)
+    }
+}
+
+struct AppPrimaryCapsuleButton: View {
+    let title: String
+    var shortcutHint: String? = nil
+    let action: () -> Void
+    @FormState private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: AppStyle.Space.sm) {
+                Text(verbatim: title).font(AppStyle.Fonts.button)
+                if let shortcutHint {
+                    Text(verbatim: shortcutHint)
+                        .font(AppStyle.Fonts.caption)
+                        .opacity(0.8)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .buttonStyle(AppPrimaryCapsuleButtonStyle(hovering: hovering))
+        .onHover { hovering = $0 }
+        .interactivePointer()
+        .appControlFocus(radius: AppStyle.Radius.pill)
+    }
+}
+
+private struct AppPrimaryCapsuleButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    let hovering: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
+            .padding(.horizontal, AppStyle.Space.lg)
+            .frame(height: AppStyle.Size.control)
+            .background {
+                if enabled {
+                    Capsule().fill(AppStyle.accent)
+                        .overlay { Capsule().fill(.black.opacity(configuration.isPressed ? 0.22 : hovering ? 0.12 : 0.04)) }
+                } else {
+                    Capsule().fill(Color.primary.opacity(0.06))
+                }
+            }
+            .contentShape(Capsule())
     }
 }
 
@@ -102,5 +246,9 @@ extension View {
             .frame(maxWidth: .infinity, minHeight: AppStyle.Size.control, alignment: .leading)
             .background { AppControlPlate() }
             .appControlFocus(radius: AppStyle.Radius.control, focus: focus)
+    }
+
+    func appPanelSurface(_ role: AppPanelRole, focused: Bool = false) -> some View {
+        modifier(AppPanelSurface(role: role, focused: focused))
     }
 }

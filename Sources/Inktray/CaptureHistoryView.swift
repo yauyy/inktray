@@ -13,7 +13,6 @@ struct CaptureHistoryView: View {
     @HistoryState private var confirmation: Deletion?
     @HistoryState private var feedback: String?
     @HistoryState private var actionTask: Task<Void, Never>?
-    @HistoryState private var copyHovered = false
 
     private enum Deletion: Identifiable {
         case one(UUID), all
@@ -39,28 +38,32 @@ struct CaptureHistoryView: View {
         let matches = history.search(query)
         let selected = matches.first(where: { $0.id == selection }) ?? matches.first
         VStack(spacing: 0) {
-            topBar
-            controlsBar(matches, hasSelection: selected != nil)
+            topBar(matches, hasSelection: selected != nil)
             if let error = history.error {
-                HStack(alignment: .top, spacing: 8) {
-                    InterfaceIcon(symbol: "warning").foregroundStyle(.orange)
+                HStack(alignment: .top, spacing: AppStyle.Space.sm) {
+                    InterfaceIcon(symbol: "warning", size: AppStyle.Size.iconMedium).foregroundStyle(.orange)
                     Text("截图历史读写失败。\(error)").font(AppStyle.Fonts.compact).textSelection(.enabled)
-                    Spacer(minLength: 4)
+                    Spacer(minLength: AppStyle.Space.xs)
                 }
                 .padding(AppStyle.Space.md)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous))
-                .padding(.horizontal, AppStyle.Space.xl)
+                .overlay {
+                    RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .padding(.horizontal, AppStyle.Space.lg)
                 .padding(.bottom, AppStyle.Space.sm)
             }
             mainPanels(matches: matches, selected: selected)
-                .padding(.horizontal, AppStyle.Space.xl)
+                .padding(.horizontal, AppStyle.Space.lg)
             footer(selected: selected)
-                .padding(.horizontal, AppStyle.Space.xl)
+                .padding(.horizontal, AppStyle.Space.lg)
                 .padding(.vertical, AppStyle.Space.md)
         }
         .background(AppStyle.canvas)
         .modifier(KeyboardFocusPresentation())
-        .onAppear { history.refresh(); searching = true }
+        .onAppear { history.refresh() }
         .onChange(of: selected?.id) { actionTask?.cancel(); feedback = nil }
         .onDisappear { actionTask?.cancel() }
         .background {
@@ -83,19 +86,35 @@ struct CaptureHistoryView: View {
         }
     }
 
-    // MARK: - Top Bar & Controls (aligned with TranslationView)
+    // MARK: - Unified Top Bar
 
-    private var topBar: some View {
-        HStack(spacing: AppStyle.Space.xs) {
-            Spacer().frame(height: 44)
+    private func topBar(_ items: [CaptureHistoryEntry], hasSelection: Bool) -> some View {
+        let retentionTitle = history.enabled ? "历史设置（保留 \(history.days) 天 · 仅本机）" : "历史设置（已关闭）"
+        return HStack(spacing: AppStyle.Space.sm) {
+            AppSearchField(placeholder: "搜索截图中的文字", text: $query, focused: $searching) {
+                selection = items.first?.id
+                searching = false
+            }
+            .frame(width: 240)
+
+            Spacer(minLength: AppStyle.Space.md)
+
             if history.enabled && history.entries.contains(where: { $0.text == nil && !$0.recognitionFailed }) {
-                ProgressView().controlSize(.small).help("正在识别截图中的文字…")
+                ProgressView()
+                    .controlSize(.small)
+                    .help("正在识别截图中的文字…")
             }
-            IconButton(symbol: "settings", title: "截图历史设置") {
-                model.openSettings(.capture)
+
+            if hasSelection {
+                SettingsTabs(title: "预览内容", selection: $showingText, options: [
+                    SettingsTab(value: false, title: "图片"),
+                    SettingsTab(value: true, title: "文字")
+                ])
+                .frame(width: 128)
             }
+
             Menu {
-                Button("截图历史设置") { model.openSettings(.capture) }
+                Button(retentionTitle) { model.openSettings(.capture) }
                 Divider()
                 Button("清空全部历史", role: .destructive) { confirmation = .all }
                     .disabled(history.entries.isEmpty && history.error == nil)
@@ -107,86 +126,22 @@ struct CaptureHistoryView: View {
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
             .appControlFocus(radius: AppStyle.Radius.control)
             .modifier(IconHoverBackground())
-            .help("更多操作").accessibilityLabel("更多操作")
+            .help("更多操作")
+            .accessibilityLabel("更多操作")
         }
-        .padding(.leading, 84)
+        .padding(.leading, 80)
         .padding(.trailing, AppStyle.Space.lg)
-        .frame(height: 44)
+        .frame(height: AppStyle.Size.header)
+        .padding(.bottom, AppStyle.Space.sm)
     }
 
-    private func controlsBar(_ items: [CaptureHistoryEntry], hasSelection: Bool) -> some View {
-        HStack(spacing: AppStyle.Space.sm) {
-            searchField(items)
-                .frame(width: 248)
-            Button(history.enabled ? "保留 \(history.days) 天 · 仅本机" : "截图历史已关闭") {
-                model.openSettings(.capture)
-            }
-            .buttonStyle(.plain)
-            .font(AppStyle.Fonts.compact)
-            .foregroundStyle(.secondary)
-            .interactivePointer()
-            .help("最多保留 \(CaptureHistoryStore.countLimit) 张或 512 MB · 点击前往设置")
-            Spacer(minLength: 0)
-            if hasSelection {
-                SettingsTabs(title: "预览内容", selection: $showingText, options: [
-                    SettingsTab(value: false, title: "图片"),
-                    SettingsTab(value: true, title: "文字")
-                ])
-                .frame(width: 128)
-            }
-        }
-        .padding(.horizontal, AppStyle.Space.xl)
-        .padding(.top, AppStyle.Space.xs)
-        .padding(.bottom, AppStyle.Space.md)
-    }
-
-    private func searchField(_ items: [CaptureHistoryEntry]) -> some View {
-        HStack(spacing: 6) {
-            TextField("搜索截图中的文字", text: $query)
-                .textFieldStyle(.plain)
-                .font(AppStyle.Fonts.body)
-                .focused($searching)
-                .onSubmit {
-                    selection = items.first?.id
-                    searching = false
-                }
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                    searching = true
-                } label: {
-                    InterfaceIcon(symbol: "close", size: 12)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .interactivePointer()
-                .help("清除搜索")
-                .accessibilityLabel("清除搜索")
-            }
-        }
-        .padding(.horizontal, AppStyle.Space.md)
-        .frame(height: AppStyle.Size.control)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
-            shape.fill(Color.primary.opacity(0.045))
-                .overlay {
-                    shape.strokeBorder(
-                        searching ? Color(nsColor: .keyboardFocusIndicatorColor) : Color.primary.opacity(0.10),
-                        lineWidth: searching ? 1.5 : 1
-                    )
-                }
-        }
-    }
-
-    // MARK: - Main Panels (aligned with TranslationPanelSurface)
+    // MARK: - Main Panels
 
     @ViewBuilder private func mainPanels(matches: [CaptureHistoryEntry], selected: CaptureHistoryEntry?) -> some View {
         if let selected {
             HStack(spacing: AppStyle.Space.md) {
                 listPanel(matches, selected: selected.id)
-                    .frame(width: 248)
+                    .frame(width: 240)
                 previewPanel(selected)
                     .id(selected.id)
             }
@@ -201,7 +156,10 @@ struct CaptureHistoryView: View {
         let isFiltered = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 0) {
             HStack {
-                panelTitle(isFiltered ? "匹配结果（\(items.count)）" : "截图列表（\(items.count)）")
+                Text(isFiltered ? "匹配 \(items.count) 张" : "\(items.count) 张截图")
+                    .font(AppStyle.Fonts.section.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
             }
             .frame(height: AppStyle.Size.iconButton)
@@ -210,7 +168,7 @@ struct CaptureHistoryView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 2) {
+                    LazyVStack(spacing: AppStyle.Space.xs) {
                         ForEach(items) { item in
                             CaptureHistoryRow(
                                 entry: item,
@@ -238,13 +196,17 @@ struct CaptureHistoryView: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .modifier(HistoryPanelSurface(editable: true))
+        .appPanelSurface(.editable)
     }
 
     private func previewPanel(_ item: CaptureHistoryEntry) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: AppStyle.Space.sm) {
-                panelTitle("\(item.date.formatted(date: .abbreviated, time: .shortened)) · \(item.width) × \(item.height) px · \(Self.formatBytes(item.bytes))")
+                Text("\(item.date.formatted(date: .abbreviated, time: .shortened)) · \(item.width) × \(item.height) px · \(Self.formatBytes(item.bytes))")
+                    .font(AppStyle.Fonts.compact.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 IconButton(symbol: "trash", title: "删除这张截图") {
                     confirmation = .one(item.id)
@@ -252,18 +214,19 @@ struct CaptureHistoryView: View {
             }
             .frame(height: AppStyle.Size.iconButton)
             .padding(.leading, AppStyle.Space.lg)
-            .padding(.trailing, AppStyle.Space.md)
+            .padding(.trailing, AppStyle.Space.sm)
             .padding(.top, AppStyle.Space.xs)
 
             if showingText {
                 textContent(item)
             } else if let store = history.store {
                 CaptureHistoryImage(store: store, id: item.id, thumbnail: false)
-                    .clipShape(RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous))
                     .overlay {
-                        RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
+                            .strokeBorder(AppStyle.Border.subtle(), lineWidth: 1)
                     }
+                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                     .padding(.horizontal, AppStyle.Space.lg)
                     .padding(.top, AppStyle.Space.sm)
                     .padding(.bottom, AppStyle.Space.lg)
@@ -272,7 +235,7 @@ struct CaptureHistoryView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .modifier(HistoryPanelSurface(editable: false))
+        .appPanelSurface(.recessed)
     }
 
     @ViewBuilder private func textContent(_ entry: CaptureHistoryEntry) -> some View {
@@ -280,7 +243,7 @@ struct CaptureHistoryView: View {
             ScrollView {
                 Text(highlightedText(text))
                     .font(AppStyle.Fonts.reading)
-                    .lineSpacing(4)
+                    .lineSpacing(AppStyle.Fonts.readingLineSpacing)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                     .padding(.horizontal, AppStyle.Space.lg)
@@ -305,92 +268,70 @@ struct CaptureHistoryView: View {
         return VStack(spacing: AppStyle.Space.sm) {
             if isSearchingEmpty {
                 Text("没有找到匹配的截图").font(AppStyle.Fonts.heading)
-                Text("试试图中的其他文字、多词组合或拼音。").font(AppStyle.Fonts.body).foregroundStyle(.secondary)
+                Text("试试图中的其他文字、多词组合或拼音。")
+                    .font(AppStyle.Fonts.compact)
+                    .foregroundStyle(.secondary)
                 Button("清除搜索") { query = ""; searching = true }
                     .appActionButton()
                     .padding(.top, AppStyle.Space.xs)
             } else if history.enabled {
                 Text("暂无截图").font(AppStyle.Fonts.heading)
-                Text("复制、保存或贴图后，就能在这里搜索图中文字。").font(AppStyle.Fonts.body).foregroundStyle(.secondary)
+                Text("复制、保存或贴图后，即可在这里按图中文字快速检索。")
+                    .font(AppStyle.Fonts.compact)
+                    .foregroundStyle(.secondary)
             } else {
                 Text("截图历史已关闭").font(AppStyle.Fonts.heading)
-                Text("开启后，截图和识别文字仅保存在这台 Mac 上。").font(AppStyle.Fonts.body).foregroundStyle(.secondary)
+                Text("开启后，截图和识别文字仅保存在这台 Mac 上。")
+                    .font(AppStyle.Fonts.compact)
+                    .foregroundStyle(.secondary)
                 Button("前往设置") { model.openSettings(.capture) }
                     .appActionButton()
                     .padding(.top, AppStyle.Space.xs)
             }
         }
         .multilineTextAlignment(.center)
-        .padding(AppStyle.Space.page)
+        .padding(AppStyle.Space.xxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(HistoryPanelSurface(editable: false))
+        .appPanelSurface(.recessed)
     }
 
-    // MARK: - Footer (aligned with TranslationView.footer)
+    // MARK: - Footer
 
     private func footer(selected: CaptureHistoryEntry?) -> some View {
         let canCopy = selected != nil && (!showingText || selected?.text?.isEmpty == false)
-        return HStack(spacing: AppStyle.Space.xs) {
+        return HStack(spacing: AppStyle.Space.sm) {
             if let selected {
-                toolbarAction("贴图", symbol: "pin") { perform(.pin, selected) }
+                AppToolbarActionButton(title: "贴图", symbol: "pin") { perform(.pin, selected) }
                     .disabled(model.pinImage == nil || model.mediaActive || model.isCapturing)
-                toolbarAction("编辑", symbol: "crop-rotate") { perform(.edit, selected) }
+                AppToolbarActionButton(title: "编辑", symbol: "crop-rotate") { perform(.edit, selected) }
                     .help("在编辑器中继续标注这张截图")
                     .disabled(model.isBusy || model.mediaActive || model.isCapturing)
                 if let feedback {
                     Text(feedback)
                         .font(AppStyle.Fonts.compact)
                         .foregroundStyle(.secondary)
-                        .padding(.leading, AppStyle.Space.sm)
+                        .padding(.leading, AppStyle.Space.xs)
                 }
+                Spacer(minLength: AppStyle.Space.sm)
+                AppPrimaryCapsuleButton(title: showingText ? "复制文字" : "复制图片", shortcutHint: "⌘↩") {
+                    if showingText {
+                        feedback = model.copyText(selected.text ?? "") ? "文字已复制" : "写入剪贴板失败"
+                    } else {
+                        perform(.copy, selected)
+                    }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canCopy)
             } else {
-                Text("仅本机 · 最多 \(CaptureHistoryStore.countLimit) 张或 512 MB")
-                    .font(AppStyle.Fonts.compact)
+                Text(history.enabled
+                     ? "仅保存在本机 · 保留 \(history.days) 天，最多 \(CaptureHistoryStore.countLimit) 张或 512 MB"
+                     : "仅保存在本机 · 最多 \(CaptureHistoryStore.countLimit) 张或 512 MB")
+                    .font(AppStyle.Fonts.caption)
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: AppStyle.Space.sm)
-            Button {
-                guard let selected else { return }
-                if showingText {
-                    feedback = model.copyText(selected.text ?? "") ? "文字已复制" : "写入剪贴板失败"
-                } else {
-                    perform(.copy, selected)
-                }
-            } label: {
-                HStack(spacing: AppStyle.Space.sm) {
-                    Text(showingText ? "复制文字" : "复制图片").font(AppStyle.Fonts.button)
-                    Text(verbatim: "⌘↩").font(AppStyle.Fonts.caption).opacity(0.8).accessibilityHidden(true)
-                }
-            }
-            .buttonStyle(HistoryPrimaryCapsuleStyle(hovering: copyHovered))
-            .onHover { copyHovered = $0 }
-            .interactivePointer()
-            .appControlFocus(radius: AppStyle.Size.control / 2)
-            .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!canCopy)
         }
-    }
-
-    private func panelTitle(_ title: String) -> some View {
-        Text(verbatim: title)
-            .font(AppStyle.Fonts.compact.weight(.medium))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func toolbarAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: AppStyle.Space.xs) {
-                InterfaceIcon(symbol: symbol)
-                Text(verbatim: title).font(AppStyle.Fonts.body).lineLimit(1)
-            }
-            .padding(.horizontal, AppStyle.Space.sm)
-            .frame(height: AppStyle.Size.iconButton)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(IconButtonStyle())
-        .appControlFocus(radius: AppStyle.Radius.control)
+        .frame(minHeight: AppStyle.Size.control)
     }
 
     private func stepSelection(_ delta: Int, in items: [CaptureHistoryEntry], current: UUID, proxy: ScrollViewProxy) {
@@ -501,18 +442,18 @@ private struct CaptureHistoryRow: View {
             HStack(spacing: AppStyle.Space.sm) {
                 if let store {
                     CaptureHistoryImage(store: store, id: entry.id, thumbnail: true)
-                        .frame(width: 58, height: 42)
+                        .frame(width: 56, height: 40)
                         .background(Color.primary.opacity(0.04))
                         .clipShape(RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: AppStyle.Radius.small, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                .strokeBorder(AppStyle.Border.subtle(), lineWidth: 1)
                         }
                         .accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AppStyle.Space.xs) {
                     Text(Self.friendlyDate(entry.date))
-                        .font(AppStyle.Fonts.compact.weight(.medium))
+                        .font(AppStyle.Fonts.compact.weight(isSelected ? .semibold : .medium).monospacedDigit())
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(snippet)
@@ -523,11 +464,15 @@ private struct CaptureHistoryRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, AppStyle.Space.sm)
-            .padding(.vertical, 6)
+            .padding(AppStyle.Space.sm)
             .background {
-                RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
-                    .fill(isSelected ? Color.primary.opacity(0.085) : hovering ? Color.primary.opacity(0.04) : .clear)
+                let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.control, style: .continuous)
+                shape.fill(AppStyle.Surface.rowSelection(selected: isSelected, hovered: hovering))
+                    .overlay {
+                        if isSelected {
+                            shape.strokeBorder(AppStyle.accent.opacity(0.28), lineWidth: 1)
+                        }
+                    }
             }
             .contentShape(Rectangle())
         }
@@ -542,41 +487,6 @@ private struct CaptureHistoryRow: View {
         if calendar.isDateInToday(date) { return "今天 \(time)" }
         if calendar.isDateInYesterday(date) { return "昨天 \(time)" }
         return date.formatted(.dateTime.month().day().hour().minute())
-    }
-}
-
-private struct HistoryPrimaryCapsuleStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    let hovering: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(enabled ? Color.white : Color.secondary)
-            .padding(.horizontal, AppStyle.Space.lg)
-            .frame(height: AppStyle.Size.iconButton)
-            .background {
-                if enabled {
-                    Capsule().fill(AppStyle.accent)
-                        .overlay { Capsule().fill(.black.opacity(configuration.isPressed ? 0.28 : hovering ? 0.18 : 0.12)) }
-                } else {
-                    Capsule().fill(Color.primary.opacity(0.075))
-                }
-            }
-            .contentShape(Capsule())
-    }
-}
-
-private struct HistoryPanelSurface: ViewModifier {
-    let editable: Bool
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AppStyle.Radius.panel, style: .continuous)
-        let fill = editable ? Color(nsColor: .textBackgroundColor) : Color.primary.opacity(0.035)
-        let outline = Color.primary.opacity(editable ? 0.18 : 0.12)
-        content
-            .background(fill, in: shape)
-            .clipShape(shape)
-            .overlay { shape.strokeBorder(outline, lineWidth: 1).allowsHitTesting(false) }
     }
 }
 

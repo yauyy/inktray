@@ -166,9 +166,8 @@ struct RecordingPreviewToolbar: View {
             if controller.isCopying {
                 ProgressView().controlSize(.small).frame(width: AppStyle.Size.iconButton, height: AppStyle.Size.iconButton).accessibilityLabel("正在复制录制")
             } else {
-                CaptureChromeButton(symbol: controller.didCopy ? "checkmark" : "document.on.document", title: "复制录制") { controller.copyArtifact() }
+                CaptureChromeButton(symbol: "document.on.document", title: "复制录制并关闭") { controller.copyArtifact() }
                     .disabled(controller.isSaving)
-                    .accessibilityValue(controller.didCopy ? "已复制" : "")
             }
             CaptureChromeButton(symbol: "xmark", title: "关闭录制预览") { controller.closeSafely() }
                 .disabled(controller.isExporting)

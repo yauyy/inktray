@@ -199,20 +199,34 @@ struct ShortcutRecorder: NSViewRepresentable {
     @Environment(\.isEnabled) private var enabled
     func makeNSView(context: Context) -> ShortcutRecorderControl { let v = ShortcutRecorderControl(); v.onRecord = onRecord; v.onRecording = onRecording; return v }
     func updateNSView(_ v: ShortcutRecorderControl, context: Context) {
-        v.value = binding?.display ?? "点击录制快捷键"; v.enabled = enabled; v.needsDisplay = true
+        v.hasBinding = binding != nil
+        v.value = binding?.display ?? "点击录制"
+        v.enabled = enabled
+        v.needsDisplay = true
         v.window?.invalidateCursorRects(for: v)
     }
     static func dismantleNSView(_ view: ShortcutRecorderControl, coordinator: ()) { view.finish() }
 }
 @MainActor final class ShortcutRecorderControl: NSView {
     var enabled = true { didSet { if !enabled { finish() }; setAccessibilityEnabled(enabled) } }
-    var value = "点击录制快捷键"
+    var hasBinding = false
+    var value = "点击录制"
     var onRecord: ((ShortcutBinding) -> Void)?
     var onRecording: ((Bool) -> Void)?
     private var recording = false
+    private var hovering = false
     private var warning = ""
+    private var tracking: NSTrackingArea?
     override var acceptsFirstResponder: Bool { enabled }
     override func resetCursorRects() { super.resetCursorRects(); if enabled { addCursorRect(bounds, cursor: .pointingHand) } }
+    override func updateTrackingAreas() {
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area); tracking = area
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
     override init(frame frameRect: NSRect) { super.init(frame:frameRect); setAccessibilityElement(true); setAccessibilityRole(.button) }
     required init?(coder: NSCoder) { nil }
     override func mouseDown(with event: NSEvent) { guard enabled else { return }; window?.makeFirstResponder(self); recording = true; warning = ""; onRecording?(true); needsDisplay = true }
@@ -233,13 +247,26 @@ struct ShortcutRecorder: NSViewRepresentable {
         finish(); onRecord?(.init(keyCode: UInt32(event.keyCode), modifiers: carbon, key: key)); window?.makeFirstResponder(nil)
     }
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx: 1, dy: 1), path = NSBezierPath(roundedRect: r, xRadius: AppStyle.Radius.control, yRadius: AppStyle.Radius.control)
-        (recording ? NSColor.controlAccentColor.withAlphaComponent(0.08) : NSColor.controlBackgroundColor).setFill(); path.fill()
-        (recording ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke(); path.lineWidth = recording ? 1.5 : 1; path.stroke()
-        let text = recording ? (warning.isEmpty ? "按下快捷键 · Esc 取消" : warning) : value
-        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: AppStyle.Fonts.bodyPointSize, weight: .medium),.foregroundColor: recording ? NSColor.controlAccentColor : NSColor.labelColor]
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: AppStyle.Radius.control, yRadius: AppStyle.Radius.control)
+        let fill: NSColor = recording
+            ? NSColor.controlAccentColor.withAlphaComponent(0.10)
+            : NSColor.labelColor.withAlphaComponent(hovering ? 0.08 : 0.045)
+        let stroke: NSColor = recording
+            ? NSColor.controlAccentColor
+            : NSColor.labelColor.withAlphaComponent(hovering ? 0.18 : 0.12)
+        fill.setFill(); path.fill()
+        stroke.setStroke(); path.lineWidth = recording ? 1.5 : 1; path.stroke()
+        let text = recording ? (warning.isEmpty ? "按下组合键 · Esc 取消" : warning) : value
+        let font: NSFont = recording || hasBinding
+            ? .systemFont(ofSize: AppStyle.Fonts.bodyPointSize, weight: .medium)
+            : .systemFont(ofSize: AppStyle.Fonts.compactPointSize, weight: .regular)
+        let color: NSColor = recording
+            ? .controlAccentColor
+            : (hasBinding ? .labelColor : .tertiaryLabelColor)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let size = (text as NSString).size(withAttributes: attrs)
-        (text as NSString).draw(at: CGPoint(x:(bounds.width-size.width)/2,y:(bounds.height-size.height)/2),withAttributes:attrs)
+        (text as NSString).draw(at: CGPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2), withAttributes: attrs)
         setAccessibilityRole(.button); setAccessibilityLabel("快捷键：\(value)"); setAccessibilityHelp("点击后按下组合键，Escape 取消")
     }
     override func accessibilityPerformPress() -> Bool { guard enabled else { return false }; window?.makeFirstResponder(self); recording = true; onRecording?(true); needsDisplay = true; return true }
